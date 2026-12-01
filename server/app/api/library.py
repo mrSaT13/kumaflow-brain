@@ -87,7 +87,8 @@ def overview(db: Session = Depends(get_db)):
         "active_server": active,
         "disk_tracks": disk_tracks,
         "navidrome_tracks": navidrome_tracks,
-        "analyzed_tracks": db.query(TrackFeatures).count(),
+        "analyzed_tracks": db.query(TrackFeatures).filter(TrackFeatures.skip_reason.is_(None)).count(),
+        "skipped_tracks": db.query(TrackFeatures).filter(TrackFeatures.skip_reason.is_not(None)).count(),
     }
 
 
@@ -105,7 +106,8 @@ def library_health(db: Session = Depends(get_db)):
     no_cover = db.query(Track).filter(
         or_(Track.cover_art_id.is_(None), Track.cover_art_id == "")).count()
     with_lyrics = db.query(Lyrics.track_id).distinct().count()
-    analyzed = db.query(TrackFeatures).count()
+    analyzed = db.query(TrackFeatures).filter(TrackFeatures.skip_reason.is_(None)).count()
+    skipped = db.query(TrackFeatures).filter(TrackFeatures.skip_reason.is_not(None)).count()
     no_genre = db.query(Track).filter(
         or_(Track.genre.is_(None), Track.genre == "")).count()
     groups = _dd.find_duplicate_groups(db, limit_groups=10000)
@@ -126,7 +128,8 @@ def library_health(db: Session = Depends(get_db)):
         "low_bitrate": low_bitrate,
         "no_cover": no_cover,
         "no_lyrics": max(0, total - with_lyrics),
-        "not_analyzed": max(0, total - analyzed),
+        "not_analyzed": max(0, total - analyzed - skipped),
+        "skipped_analysis": skipped,
         "no_genre": no_genre,
         "duplicate_groups": len(groups),
         "duplicate_tracks": dup_tracks,

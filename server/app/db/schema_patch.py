@@ -44,6 +44,9 @@ COLUMNS: list[tuple[str, str, str]] = [
     ("artist_metadata", "mood_valence", "FLOAT"),
     ("artist_metadata", "mood_energy", "FLOAT"),
     ("artist_metadata", "mood_label", "VARCHAR(32)"),
+    # Постоянный пропуск sonic-анализа (слишком длинный/большой/нет файла и т.п.):
+    # без этого трек вечно остаётся "непроанализированным" и воркер крутит его по кругу.
+    ("track_features", "skip_reason", "VARCHAR(64)"),
 ]
 
 

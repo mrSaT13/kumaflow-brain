@@ -1100,12 +1100,22 @@ def sonic_analysis(run_id: str, *args, **kwargs) -> dict:
                             kind, src, _tmp_got, feats = _fut_obj.result(timeout=per_track_timeout)
                         except _fut.TimeoutError:
                             fail += 1
+                            total_processed += 1
                             _append_log(run_id, "warn", f"Пропущен зависший (>{per_track_timeout}с): {artist} — {title}")
                             logger.warning("Skip slow track >{}s: {} — {}", per_track_timeout, artist, title)
+                            try:
+                                with session_scope() as db:
+                                    run = db.get(ScanRun, run_id)
+                                    if run:
+                                        run.processed_items = total_processed
+                            except Exception:
+                                pass
                             try:
                                 _ex.shutdown(wait=False, cancel_futures=True)
                             except Exception:
                                 pass
+                            if total_processed % 25 == 0:
+                                _append_log(run_id, "info", f"Обработано {total_processed}/{total_pending_initial} (ок: {ok}, ошибок: {fail}, пачка {chunk_size})")
                             continue
                     finally:
                         # зависший поток librosa может ещё жить в фоне — следующий трек всё равно пойдёт;
@@ -1199,7 +1209,31 @@ def sonic_analysis(run_id: str, *args, **kwargs) -> dict:
                         pass
                 except Exception as e:  # noqa: BLE001
                     fail += 1
+                    err = str(e)
                     _append_log(run_id, "warn", f"Не проанализирован: {artist} — {title}: {e}")
+                    # Постоянные пропуски помечаем в TrackFeatures, иначе трек
+                    # вечно остаётся без features и воркер крутит его по кругу.
+                    _permanent = (
+                        "skip_long_track" in err
+                        or "Файл больше лимита" in err
+                        or "Оценка размера" in err
+                        or "нет external_id и нет локального файла" in err
+                        or "локальный файл не найден" in err
+                    )
+                    if _permanent:
+                        _reason = "long_track" if "skip_long_track" in err else "unavailable"
+                        if "Файл больше лимита" in err or "Оценка размера" in err:
+                            _reason = "too_large"
+                        try:
+                            with session_scope() as db:
+                                f = db.get(TrackFeatures, tid)
+                                if f is None:
+                                    f = TrackFeatures(track_id=tid)
+                                    db.add(f)
+                                f.skip_reason = _reason
+                                f.analyzed_at = datetime.utcnow()
+                        except Exception as _se:
+                            logger.warning("Не удалось пометить skip для {}: {}", tid, _se)
                 finally:
                     if tmp_to_clean is not None:
                         try:
@@ -1207,6 +1241,13 @@ def sonic_analysis(run_id: str, *args, **kwargs) -> dict:
                         except OSError:
                             pass
                 total_processed += 1
+                try:
+                    with session_scope() as db:
+                        run = db.get(ScanRun, run_id)
+                        if run:
+                            run.processed_items = total_processed
+                except Exception:
+                    pass
                 if total_processed % 25 == 0:
                     _append_log(run_id, "info", f"Обработано {total_processed}/{total_pending_initial} (ок: {ok}, ошибок: {fail}, пачка {chunk_size})")
             # если запрошен только один chunk — выходим
