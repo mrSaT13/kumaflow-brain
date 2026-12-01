@@ -146,7 +146,7 @@ def _openai_compatible(
         "max_tokens": max_tokens,
     }
     try:
-        r = httpx.post(url, headers=headers, json=payload, timeout=60.0)
+        r = httpx.post(url, headers=headers, json=payload, timeout=300.0)
     except httpx.HTTPError as e:
         raise AIUnavailable(f"network error: {e}") from e
     if r.status_code >= 400:
@@ -178,7 +178,7 @@ def _ollama_local(
         "options": {"temperature": temperature, "num_predict": max_tokens},
     }
     try:
-        r = httpx.post(url, headers=headers, json=payload, timeout=120.0)
+        r = httpx.post(url, headers=headers, json=payload, timeout=300.0)
     except httpx.HTTPError as e:
         raise AIUnavailable(f"network error: {e}") from e
     if r.status_code == 401:
@@ -189,7 +189,7 @@ def _ollama_local(
             try:
                 gen_url = base + "/api/generate"
                 gen_payload = {"model": model, "prompt": "\n".join(m.get("content","") for m in messages), "stream": False, "options": {"temperature": temperature, "num_predict": max_tokens}}
-                rg = httpx.post(gen_url, headers=headers, json=gen_payload, timeout=120.0)
+                rg = httpx.post(gen_url, headers=headers, json=gen_payload, timeout=300.0)
                 if rg.status_code == 200:
                     return (rg.json().get("response") or "").strip()
             except Exception:
