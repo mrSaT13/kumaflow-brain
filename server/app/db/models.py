@@ -137,6 +137,7 @@ class TrackFeatures(Base):
     mood_vector: Mapped[Optional[dict]] = mapped_column(JSONCol(), nullable=True)
     mood_labels: Mapped[Optional[list]] = mapped_column(JSONCol(), nullable=True)
     analyzed_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    skip_reason: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
 
 
 class TrackEmbedding(Base):
