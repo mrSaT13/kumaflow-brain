@@ -134,6 +134,8 @@ export default function SettingsPage() {
   const [opencodeUrl, setOpencodeUrl] = useState("https://opencode.ai/zen/v1");
   const [opencodeKey, setOpencodeKey] = useState("");
   const [opencodeChatUrl, setOpencodeChatUrl] = useState("https://opencode.ai/inference/openai/v1/chat/completions");
+  const [lmstudioUrl, setLmstudioUrl] = useState("http://localhost:1234/v1/chat/completions");
+  const [lmstudioKey, setLmstudioKey] = useState("");
   const [opencodeFree, setOpencodeFree] = useState<{ id: string; name: string; free: boolean; context?: number | null; description?: string }[]>([]);
   const [aiBusy, setAiBusy] = useState(false);
   const [modelsBusy, setModelsBusy] = useState(false);
@@ -194,6 +196,8 @@ export default function SettingsPage() {
     if (s.opencode_server_url) setOpencodeUrl(s.opencode_server_url);
     if (s.opencode_api_key) setOpencodeKey(s.opencode_api_key);
     if (s.opencode_chat_url) setOpencodeChatUrl(s.opencode_chat_url);
+    if (s.lmstudio_server_url) setLmstudioUrl(s.lmstudio_server_url);
+    if (s.lmstudio_api_key) setLmstudioKey(s.lmstudio_api_key);
   }, [aiCfg]);
 
   async function saveMedia() {
@@ -242,6 +246,8 @@ export default function SettingsPage() {
         opencode_server_url: opencodeUrl.trim() || "https://opencode.ai/zen/v1",
         opencode_chat_url: opencodeChatUrl.trim() || "https://opencode.ai/inference/openai/v1/chat/completions",
         opencode_api_key: opencodeKey.trim(),
+        lmstudio_server_url: lmstudioUrl.trim() || "http://localhost:1234/v1/chat/completions",
+        lmstudio_api_key: lmstudioKey.trim(),
       });
       if (!r.ok) { toast(r.error ?? "Ошибка сохранения", "err"); return; }
       await Promise.all([mutate(), mutateAi()]);
@@ -272,6 +278,13 @@ export default function SettingsPage() {
       setModelsBusy(false);
     }
   }
+
+  useEffect(() => {
+    if (aiProvider === "LMSTUDIO" && aiCfg?.effective?.provider === "LMSTUDIO") {
+      void loadModels();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [aiProvider, aiCfg?.effective?.provider]);
 
   async function pullModel() {
     setModelsBusy(true);
@@ -490,6 +503,7 @@ export default function SettingsPage() {
                 <option value="OLLAMA">Ollama (локальная)</option>
                 <option value="OLLAMA_CLOUD">Ollama Cloud</option>
                 <option value="OPENAI">OpenAI-совместимый</option>
+                <option value="LMSTUDIO">LM Studio (локальная)</option>
                 <option value="GEMINI">Google Gemini</option>
                 <option value="MISTRAL">Mistral</option>
                 <option value="OPENCODE">OpenCode Zen (Free)</option>
@@ -536,6 +550,15 @@ export default function SettingsPage() {
               <>
                 <Field label="API-ключ" value={openaiKey} onChange={setOpenaiKey} type="password" placeholder="sk-…" />
                 <Field label="Server URL (опционально)" value={openaiUrl} onChange={setOpenaiUrl} placeholder="https://api.openai.com/v1/chat/completions" />
+              </>
+            )}
+            {aiProvider === "LMSTUDIO" && (
+              <>
+                <Field label="LM Studio URL" value={lmstudioUrl} onChange={setLmstudioUrl} placeholder="http://localhost:1234/v1/chat/completions" />
+                <Field label="API-ключ (опционально)" value={lmstudioKey} onChange={setLmstudioKey} type="password" placeholder="обычно не нужен" />
+                <div className="text-xs text-muted -mt-2">
+                  Запустите LM Studio и включите Local Server. Кнопка «Загрузить список моделей» подтянет доступные модели автоматически.
+                </div>
               </>
             )}
             {aiProvider === "OLLAMA" && (

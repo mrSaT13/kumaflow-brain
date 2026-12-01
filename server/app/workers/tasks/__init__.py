@@ -1105,6 +1105,12 @@ def sonic_analysis(run_id: str, *args, **kwargs) -> dict:
                             logger.warning("Skip slow track >{}s: {} — {}", per_track_timeout, artist, title)
                             try:
                                 with session_scope() as db:
+                                    f = db.get(TrackFeatures, tid)
+                                    if f is None:
+                                        f = TrackFeatures(track_id=tid)
+                                        db.add(f)
+                                    f.skip_reason = "timeout"
+                                    f.analyzed_at = datetime.utcnow()
                                     run = db.get(ScanRun, run_id)
                                     if run:
                                         run.processed_items = total_processed
@@ -1151,6 +1157,7 @@ def sonic_analysis(run_id: str, *args, **kwargs) -> dict:
                         f.chroma_summary = feats["chroma_summary"]
                         f.mood_vector = feats["mood_vector"]
                         f.mood_labels = feats["mood_labels"]
+                        f.skip_reason = None
                         f.analyzed_at = datetime.utcnow()
                         if feats.get("duration_sec") and not dur:
                             t = db.get(Track, tid)
@@ -1601,6 +1608,7 @@ def analyze_single(run_id: str, track_id: str) -> dict:
                       "spectral_rolloff", "zero_crossing_rate", "mfcc_summary",
                       "chroma_summary", "mood_vector", "mood_labels"):
                 setattr(f, k, feats.get(k))
+            f.skip_reason = None
             f.analyzed_at = datetime.utcnow()
             run = db.get(ScanRun, run_id)
             if run:

@@ -47,6 +47,8 @@ def is_configured() -> bool:
         # Ключ может быть не нужен для списка моделей; для чата он передаётся,
         # если задан. Достаточно базового URL и выбранной модели.
         return bool(e.get("opencode_server_url") and (e.get("model") or e.get("opencode_model")))
+    if p == "LMSTUDIO":
+        return bool(e.get("lmstudio_server_url"))
     return False
 
 
@@ -109,6 +111,16 @@ def chat(
             e.get("opencode_chat_url") or "https://opencode.ai/inference/openai/v1/chat/completions",
             e.get("opencode_api_key") or "",
             model or e.get("model") or "mimo-v2.6-flash-free",
+            messages,
+            temperature,
+            max_tokens,
+        )
+    if provider == "LMSTUDIO":
+        # LM Studio: локальный OpenAI-совместимый сервер, обычно без API key.
+        return _openai_compatible(
+            e.get("lmstudio_server_url") or "http://localhost:1234/v1/chat/completions",
+            e.get("lmstudio_api_key") or "",
+            model or e.get("model") or e.get("lmstudio_model") or "",
             messages,
             temperature,
             max_tokens,
@@ -329,4 +341,20 @@ def available_models() -> list[str]:
     elif provider == "OPENCODE":
         # По просьбе UX: по умолчанию показываем только Free-модели.
         out = [m["id"] for m in opencode_models(free_only=True)]
+    elif provider == "LMSTUDIO":
+        # LM Studio: локальный OpenAI-совместимый /v1/models, обычно без ключа.
+        try:
+            base = (e.get("lmstudio_server_url") or "").rsplit("/chat/completions", 1)[0]
+            headers = {"content-type": "application/json"}
+            api_key = (e.get("lmstudio_api_key") or "").strip()
+            if api_key:
+                headers["authorization"] = f"Bearer {api_key}"
+            r = httpx.get(f"{base}/models", headers=headers, timeout=15)
+            if r.status_code == 200:
+                for m in r.json().get("data", []) or []:
+                    mid = m.get("id") if isinstance(m, dict) else None
+                    if mid:
+                        out.append(mid)
+        except httpx.HTTPError as exc:
+            logger.warning("lmstudio models fetch failed: {}", exc)
     return out

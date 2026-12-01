@@ -53,6 +53,7 @@ def list_settings(db: Session = Depends(get_db)):
         "ollama_cloud_model": s.ollama_cloud_model,
         "openai_model_name": s.openai_model_name,
         "ollama_model_name": s.ollama_model_name,
+        "lmstudio_model_name": s.lmstudio_model_name,
         "database_url": (s.database_url.split("@")[-1] if "@" in s.database_url else s.database_url),
     }
     db_settings = {row.key: row.value for row in db.query(AppSetting).all()}
