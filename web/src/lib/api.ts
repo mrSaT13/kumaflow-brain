@@ -210,11 +210,13 @@ function authHeaders(): Record<string, string> {
 // Раньше запрос висел до бесконечности и падал сырым
 // «NetworkError when attempting to fetch resource» — невозможно было понять,
 // backend это упал, перезапускается или просто не слушает.
+// Долгие AI-эндпоинты (генерация плейлистов и т.п.) передают timeoutMs явно.
 const HTTP_TIMEOUT_MS = 30000;
 
-async function http<T>(path: string, init?: RequestInit): Promise<T> {
+async function http<T>(path: string, init?: RequestInit & { timeoutMs?: number }): Promise<T> {
+  const timeoutMs = init?.timeoutMs ?? HTTP_TIMEOUT_MS;
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), HTTP_TIMEOUT_MS);
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   let res: Response;
   try {
     res = await fetch(`${BASE}${path}`, {
@@ -227,7 +229,7 @@ async function http<T>(path: string, init?: RequestInit): Promise<T> {
     const aborted = e instanceof DOMException && e.name === "AbortError";
     throw new Error(
       aborted
-        ? `Сервер не ответил за ${HTTP_TIMEOUT_MS / 1000} c (${path}). Проверь, что backend запущен: docker compose ps backend`
+        ? `Сервер не ответил за ${timeoutMs / 1000} c (${path}). Проверь, что backend запущен: docker compose ps backend`
         : `Сервер недоступен (${path}). Проверь, что backend запущен и доступен: docker compose ps backend, docker compose logs backend --tail=50`,
     );
   } finally {
@@ -418,7 +420,7 @@ export const api = {
   aiGenerate: (query: string, n = 30, user_id?: string) =>
     http<{ playlist_id: string; name: string; comment?: string; tracks: number; from_fallback?: boolean; pushed?: boolean; push?: PushResult }>(
       `/api/playlists/ai-generate`,
-      { method: "POST", body: JSON.stringify({ query, n, user_id }) },
+      { method: "POST", body: JSON.stringify({ query, n, user_id }), timeoutMs: 300000 },
     ),
   listPlaylists: (show_hidden = false) => http<{ playlists: Playlist[]; hidden_count?: number }>(`/api/playlists/${show_hidden ? "?show_hidden=true" : ""}`),
   getPlaylist: (id: string) => http<Playlist & { tracks: PlaylistTrackDetail[] }>(`/api/playlists/${id}`),
