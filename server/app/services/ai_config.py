@@ -25,6 +25,8 @@ _DEFAULTS: dict[str, Any] = {
     "opencode_server_url": "",
     "opencode_chat_url": "",
     "opencode_api_key": "",
+    "lmstudio_server_url": "",
+    "lmstudio_api_key": "",
 }
 
 
@@ -71,6 +73,9 @@ def effective_ai() -> dict[str, Any]:
         "opencode_server_url": s.opencode_server_url or "",
         "opencode_chat_url": s.opencode_chat_url or "",
         "opencode_api_key": s.opencode_api_key or "",
+        "lmstudio_server_url": s.lmstudio_server_url or "",
+        "lmstudio_model": s.lmstudio_model_name or "",
+        "lmstudio_api_key": s.lmstudio_api_key or "",
     }
     try:
         from app.db.database import session_scope
@@ -84,15 +89,18 @@ def effective_ai() -> dict[str, Any]:
             eff["model"] = saved["model"]
             eff["ollama_model"] = saved["model"]
             eff["ollama_cloud_model"] = saved["model"]
+            eff["lmstudio_model"] = saved["model"]
         for k in ("openai_api_key", "openai_server_url", "ollama_server_url",
                   "ollama_cloud_api_key", "gemini_api_key", "mistral_api_key",
-                  "opencode_server_url", "opencode_chat_url", "opencode_api_key"):
+                  "opencode_server_url", "opencode_chat_url", "opencode_api_key",
+                  "lmstudio_server_url", "lmstudio_api_key"):
             if saved.get(k):
                 eff[k] = saved[k]
         if not eff["model"]:
             eff["model"] = (
                 eff["ollama_cloud_model"] if eff["provider"] == "OLLAMA_CLOUD"
                 else eff["ollama_model"] if eff["provider"] == "OLLAMA"
+                else eff["lmstudio_model"] if eff["provider"] == "LMSTUDIO"
                 else ""
             )
     except Exception:

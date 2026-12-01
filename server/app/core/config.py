@@ -8,7 +8,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 MediaServerType = Literal["navidrome", "jellyfin", "emby", "lyrion", "none"]
-AiProvider = Literal["NONE", "OLLAMA", "OLLAMA_CLOUD", "OPENAI", "GEMINI", "MISTRAL", "OPENCODE"]
+AiProvider = Literal["NONE", "OLLAMA", "OLLAMA_CLOUD", "OPENAI", "GEMINI", "MISTRAL", "OPENCODE", "LMSTUDIO"]
 
 
 class Settings(BaseSettings):
@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "KumaFlow Brain"
-    app_version: str = "0.3.49"
+    app_version: str = "0.3.50"
     env: Literal["dev", "prod"] = "dev"
     log_level: str = "INFO"
     # Часовой пояс «домашнего» времени: границы суток для daily-плейлистов,
@@ -74,6 +74,10 @@ class Settings(BaseSettings):
     opencode_server_url: str = "https://opencode.ai/zen/v1"
     opencode_chat_url: str = "https://opencode.ai/inference/openai/v1/chat/completions"
     opencode_api_key: str = ""
+    # LM Studio: локальный OpenAI-совместимый сервер (по умолчанию http://localhost:1234/v1).
+    lmstudio_server_url: str = "http://localhost:1234/v1/chat/completions"
+    lmstudio_model_name: str = ""
+    lmstudio_api_key: str = ""
 
     clap_enabled: bool = False
     # Аудио-эмбеддинги CPU ONNX (DCLAP-audio / MusiCNN) — opt-in для динозавров.
@@ -159,6 +163,7 @@ class Settings(BaseSettings):
         "gemini_api_key",
         "mistral_api_key",
         "opencode_api_key",
+        "lmstudio_api_key",
         "yandex_music_token",
         "jellyfin_token",
         "emby_token",
