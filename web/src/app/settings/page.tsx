@@ -200,19 +200,19 @@ export default function SettingsPage() {
   useEffect(() => {
     if (!aiCfg?.saved) return;
     const s = aiCfg.saved;
-    if (s.provider) setAiProvider(s.provider);
-    if (s.model) setAiModel(s.model);
-    if (s.openai_api_key) setOpenaiKey(s.openai_api_key);
-    if (s.openai_server_url) setOpenaiUrl(s.openai_server_url);
-    if (s.ollama_server_url) setOllamaUrl(s.ollama_server_url);
-    if (s.ollama_cloud_api_key) setOllamaCloudKey(s.ollama_cloud_api_key);
-    if (s.gemini_api_key) setGeminiKey(s.gemini_api_key);
-    if (s.mistral_api_key) setMistralKey(s.mistral_api_key);
-    if (s.opencode_server_url) setOpencodeUrl(s.opencode_server_url);
-    if (s.opencode_api_key) setOpencodeKey(s.opencode_api_key);
-    if (s.opencode_chat_url) setOpencodeChatUrl(s.opencode_chat_url);
-    if (s.lmstudio_server_url) setLmstudioUrl(s.lmstudio_server_url);
-    if (s.lmstudio_api_key) setLmstudioKey(s.lmstudio_api_key);
+    if (typeof s.provider === "string" && s.provider) setAiProvider(s.provider);
+    if (typeof s.model === "string" && s.model) setAiModel(s.model);
+    if (typeof s.openai_api_key === "string" && s.openai_api_key) setOpenaiKey(s.openai_api_key);
+    if (typeof s.openai_server_url === "string" && s.openai_server_url) setOpenaiUrl(s.openai_server_url);
+    if (typeof s.ollama_server_url === "string" && s.ollama_server_url) setOllamaUrl(s.ollama_server_url);
+    if (typeof s.ollama_cloud_api_key === "string" && s.ollama_cloud_api_key) setOllamaCloudKey(s.ollama_cloud_api_key);
+    if (typeof s.gemini_api_key === "string" && s.gemini_api_key) setGeminiKey(s.gemini_api_key);
+    if (typeof s.mistral_api_key === "string" && s.mistral_api_key) setMistralKey(s.mistral_api_key);
+    if (typeof s.opencode_server_url === "string" && s.opencode_server_url) setOpencodeUrl(s.opencode_server_url);
+    if (typeof s.opencode_api_key === "string" && s.opencode_api_key) setOpencodeKey(s.opencode_api_key);
+    if (typeof s.opencode_chat_url === "string" && s.opencode_chat_url) setOpencodeChatUrl(s.opencode_chat_url);
+    if (typeof s.lmstudio_server_url === "string" && s.lmstudio_server_url) setLmstudioUrl(s.lmstudio_server_url);
+    if (typeof s.lmstudio_api_key === "string" && s.lmstudio_api_key) setLmstudioKey(s.lmstudio_api_key);
   }, [aiCfg]);
 
   async function saveMedia() {
