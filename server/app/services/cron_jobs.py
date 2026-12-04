@@ -80,6 +80,39 @@ def is_valid_cron(expr: str | None) -> bool:
     return True
 
 
+def dedupe_defaults(db) -> int:
+    """Удалить дубли дефолтных cron-задач (один kind -> одна запись).
+
+    Оставляем "лучшую" запись: больше run_count, потом enabled, потом есть last_run_at.
+    Пользовательские kind'ы, которых нет в DEFAULTS, не трогаем.
+    """
+    from app.db.models import CronJob
+
+    default_kinds = {kind for _, kind, _ in DEFAULTS}
+    rows = db.query(CronJob).filter(CronJob.kind.in_(default_kinds)).all()
+    by_kind: dict[str, list] = {}
+    for r in rows:
+        by_kind.setdefault(str(r.kind), []).append(r)
+    removed = 0
+    for kind, items in by_kind.items():
+        if len(items) <= 1:
+            continue
+        items.sort(
+            key=lambda r: (
+                int(getattr(r, "run_count", 0) or 0),
+                1 if bool(getattr(r, "enabled", False)) else 0,
+                1 if getattr(r, "last_run_at", None) else 0,
+            ),
+            reverse=True,
+        )
+        for r in items[1:]:
+            db.delete(r)
+            removed += 1
+    if removed:
+        db.commit()
+    return removed
+
+
 def ensure_defaults(db) -> int:
     """Создать недостающие дефолтные задачи. Возвращает число добавленных.
 
@@ -89,6 +122,9 @@ def ensure_defaults(db) -> int:
     import uuid
 
     from app.db.models import CronJob
+
+    # Сначала убираем дубли дефолтных задач (исторический мусор).
+    dedupe_defaults(db)
 
     have = {r[0] for r in db.query(CronJob.kind).all()}
     added = 0

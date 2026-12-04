@@ -264,7 +264,10 @@ def wave_continue(payload: dict, request: Request, db: Session = Depends(get_db)
         # Помечаем слот: с этого момента очередь, которую он опубликует, —
         # Моя волна с конкретными пилюлями. Настройки отдаём словарём, а не
         # строкой: подписи формирует клиент своими же waveLabel.
-        if dev and result.get('tracks'):
+        if result.get('rebuild') and dev:
+            # Крупное изменение вкуса/сессии — сбрасываем старый слот, чтобы клиент пересобрал очередь.
+            _live_pop(str(u.id), dev)
+        elif dev and result.get('tracks'):
             _live_patch(str(u.id), {
                 'is_wave': True,
                 'playlist_name': 'Моя волна',

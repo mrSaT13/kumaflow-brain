@@ -57,10 +57,29 @@ def list_settings(db: Session = Depends(get_db)):
         "database_url": (s.database_url.split("@")[-1] if "@" in s.database_url else s.database_url),
     }
     db_settings = {row.key: row.value for row in db.query(AppSetting).all()}
-    # секрет сейфа наружу не отдаём — только факт наличия
+    # секреты наружу не отдаём — только факт наличия
     if isinstance(db_settings.get("taste_vault_key"), dict):
         _v = db_settings["taste_vault_key"]
         db_settings["taste_vault_key"] = {"configured": bool(_v.get("key")), "auto": bool(_v.get("auto"))}
+    if isinstance(db_settings.get("media_server"), dict):
+        _m = dict(db_settings["media_server"])
+        _m["has_password"] = bool(_m.get("password"))
+        _m["has_token"] = bool(_m.get("token"))
+        _m.pop("password", None)
+        _m.pop("token", None)
+        db_settings["media_server"] = _m
+    if isinstance(db_settings.get("library_sync"), dict):
+        _ls = dict(db_settings["library_sync"])
+        _ls["token_configured"] = bool(_ls.get("token"))
+        _ls.pop("token", None)
+        db_settings["library_sync"] = _ls
+    if isinstance(db_settings.get("ai"), dict):
+        _ai = dict(db_settings["ai"])
+        for _k in list(_ai.keys()):
+            if "key" in _k or "token" in _k or "password" in _k:
+                _ai[f"has_{_k}"] = bool(_ai.get(_k))
+                _ai[_k] = ""
+        db_settings["ai"] = _ai
     return {"runtime": runtime, "db": db_settings}
 
 
@@ -160,8 +179,14 @@ def get_ai(db: Session = Depends(get_db)):
     from app.services import ai as _ai
     from app.services.ai_config import effective_ai, get_ai_config
 
+    saved = get_ai_config(db)
+    secret_keys = {"openai_api_key", "ollama_cloud_api_key", "gemini_api_key", "mistral_api_key", "opencode_api_key", "lmstudio_api_key"}
+    saved_masked = dict(saved)
+    for k in secret_keys:
+        saved_masked[f"has_{k}"] = bool(saved.get(k))
+        saved_masked[k] = ""
     return {
-        "saved": get_ai_config(db),
+        "saved": saved_masked,
         "effective": {k: (v if "key" not in k else ("***" if v else "")) for k, v in effective_ai().items()},
         "configured": _ai.is_configured(),
     }
@@ -190,7 +215,7 @@ def save_media_server(payload: dict, db: Session = Depends(get_db)):
 def get_media_server(db: Session = Depends(get_db)):
     from app.services.media_server import get_media_server_config
 
-    return get_media_server_config(db)
+    return get_media_server_config(db, include_secrets=False)
 
 
 @router.post("/media-server/test")
@@ -200,7 +225,17 @@ async def test_media_server(payload: dict | None = None, db: Session = Depends(g
     import httpx
     import hashlib, secrets
 
-    cfg = payload if payload and payload.get("url") else get_media_server_config(db)
+    saved = get_media_server_config(db, include_secrets=True)
+    if payload and payload.get("url"):
+        cfg = dict(saved)
+        cfg["url"] = payload.get("url") or cfg.get("url")
+        cfg["user"] = payload.get("user") or cfg.get("user")
+        if payload.get("password"):
+            cfg["password"] = payload.get("password")
+        if payload.get("token"):
+            cfg["token"] = payload.get("token")
+    else:
+        cfg = saved
     url = (cfg.get("url") or "").strip().rstrip("/")
     user = (cfg.get("user") or "").strip()
     password = cfg.get("password") or ""
@@ -211,7 +246,6 @@ async def test_media_server(payload: dict | None = None, db: Session = Depends(g
 
     # пробуем ping
     try:
-        # Navidrome принимает как token так и пароль; пробуем оба варианта
         salt = secrets.token_hex(6)
         tok = hashlib.md5(f"{password}{salt}".encode()).hexdigest()
         params = {
@@ -221,7 +255,6 @@ async def test_media_server(payload: dict | None = None, db: Session = Depends(g
             "f": "json",
         }
         if token:
-            # если передан готовый токен — используем его как t, иначе считаем из пароля
             params["t"] = token
             params["s"] = salt
         else:
@@ -231,11 +264,9 @@ async def test_media_server(payload: dict | None = None, db: Session = Depends(g
         target = f"{url}/rest/ping.view"
         async with httpx.AsyncClient(timeout=10) as client:
             r = await client.get(target, params=params)
-            # Navidrome возвращает xml или json в зависимости от f
             text = r.text
             if r.status_code == 200 and ("ok" in text.lower() or "ping" in text.lower()):
                 return {"ok": True, "status": r.status_code, "body": text[:500]}
-            # попробуем json путь
             try:
                 j = r.json()
                 sr = j.get("subsonic-response", {})

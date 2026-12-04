@@ -42,8 +42,19 @@ def get_ai_config(db: Session) -> dict[str, Any]:
     return out
 
 
+_SECRET_KEYS = {"openai_api_key", "ollama_cloud_api_key", "gemini_api_key", "mistral_api_key", "opencode_api_key", "lmstudio_api_key"}
+
+
 def save_ai_config(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
-    value = {k: str(payload.get(k) or "").strip() for k in _DEFAULTS}
+    existing = get_ai_config(db)
+    value: dict[str, Any] = {}
+    for k in _DEFAULTS:
+        incoming = str(payload.get(k) or "").strip()
+        if k in _SECRET_KEYS and not incoming:
+            # Пустое значение = оставить прежний секрет (маскировка в API).
+            value[k] = existing.get(k) or ""
+        else:
+            value[k] = incoming
     # provider нормализуем к верхнему регистру
     value["provider"] = value["provider"].upper()
     row = db.get(AppSetting, "ai")

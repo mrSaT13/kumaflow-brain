@@ -18,35 +18,53 @@ def _norm_url(u: str | None) -> str:
     return u
 
 
-def get_media_server_config(db: Session) -> dict[str, str]:
-    """Сначала пробуем AppSetting.media_server, иначе fallback на .env."""
+def get_media_server_config(db: Session, *, include_secrets: bool = True) -> dict[str, Any]:
+    """Сначала пробуем AppSetting.media_server, иначе fallback на .env.
+
+    По умолчанию возвращает секреты (для внутреннего использования).
+    Для ответов API передавай include_secrets=False — вернёт has_password/has_token.
+    """
     row = db.get(AppSetting, "media_server")
     if row and isinstance(row.value, dict) and row.value.get("url"):
         v = row.value
-        return {
+        cfg = {
             "type": (v.get("type") or "navidrome").strip().lower(),
             "url": _norm_url(v.get("url")),
             "user": (v.get("user") or "").strip(),
             "password": v.get("password") or "",
             "token": (v.get("token") or "").strip(),
         }
-    s = get_settings()
+    else:
+        s = get_settings()
+        cfg = {
+            "type": (s.media_server_type or "navidrome").strip().lower(),
+            "url": _norm_url(s.navidrome_url),
+            "user": (s.navidrome_user or "").strip(),
+            "password": s.navidrome_password or "",
+            "token": "",
+        }
+    if include_secrets:
+        return cfg
     return {
-        "type": (s.media_server_type or "navidrome").strip().lower(),
-        "url": _norm_url(s.navidrome_url),
-        "user": (s.navidrome_user or "").strip(),
-        "password": s.navidrome_password or "",
-        "token": "",
+        "type": cfg["type"],
+        "url": cfg["url"],
+        "user": cfg["user"],
+        "has_password": bool(cfg.get("password")),
+        "has_token": bool(cfg.get("token")),
     }
 
 
-def save_media_server_config(db: Session, payload: dict[str, Any]) -> dict[str, str]:
+def save_media_server_config(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
+    existing = get_media_server_config(db, include_secrets=True)
+    password = payload.get("password")
+    token = payload.get("token")
     value = {
         "type": (payload.get("type") or "navidrome").strip().lower(),
         "url": _norm_url(payload.get("url")),
         "user": (payload.get("user") or "").strip(),
-        "password": payload.get("password") or "",
-        "token": (payload.get("token") or "").strip(),
+        # Пустое значение = оставить прежний секрет (маскировка в API).
+        "password": password if isinstance(password, str) and password else existing.get("password") or "",
+        "token": token.strip() if isinstance(token, str) and token.strip() else existing.get("token") or "",
     }
     row = db.get(AppSetting, "media_server")
     if row is None:
@@ -58,7 +76,7 @@ def save_media_server_config(db: Session, payload: dict[str, Any]) -> dict[str, 
     # также заводим/обновляем строку в media_servers
     ensure_media_server_row(db, value)
     db.commit()
-    return value
+    return get_media_server_config(db, include_secrets=False)
 
 
 def is_real_config(cfg: dict[str, str]) -> bool:

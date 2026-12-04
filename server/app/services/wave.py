@@ -750,6 +750,12 @@ def session_drift(db, recent_events: list[dict] | None,
 
     skip_ids: list[str] = []
     genre_hits: Counter = Counter()
+    recent_skip_ids: list[str] = []
+    recent_skip_genres: set[str] = set()
+    recent_skip_artists: set[str] = set()
+    recent_pos_ids: list[str] = []
+    recent_pos_genres: set[str] = set()
+    recent_pos_artists: set[str] = set()
     if events:
         raws = [str(e.get("track_id") or "") for e in events]
         tids = _resolve_ids(db, raws)
@@ -762,21 +768,71 @@ def session_drift(db, recent_events: list[dict] | None,
             if tid and tid not in seen:
                 seen.add(tid)
                 skip_ids.append(tid)
-        if skip_ids:
+        # Последняя серия подряд идущих скипов — самая важная для "реакции в моменте".
+        trailing_raw: list[str] = []
+        for e in reversed(events):
+            if str(e.get("action") or "") == "skip":
+                tid = id_by_raw.get(str(e.get("track_id") or ""))
+                if tid:
+                    trailing_raw.append(tid)
+            else:
+                break
+        seen2: set[str] = set()
+        for tid in trailing_raw:
+            if tid not in seen2:
+                seen2.add(tid)
+                recent_skip_ids.append(tid)
+        # Последняя серия позитивных действий — для усиления похожего.
+        pos_raw: list[str] = []
+        for e in reversed(events):
+            if str(e.get("action") or "") in _POS_ACTS:
+                tid = id_by_raw.get(str(e.get("track_id") or ""))
+                if tid:
+                    pos_raw.append(tid)
+            else:
+                break
+        seenp: set[str] = set()
+        for tid in pos_raw:
+            if tid not in seenp:
+                seenp.add(tid)
+                recent_pos_ids.append(tid)
+        lookup_ids = list(dict.fromkeys(skip_ids[:100] + recent_pos_ids[:20]))
+        if lookup_ids:
             try:
                 from app.db.models import Track as _T
 
-                for t in db.query(_T).filter(_T.id.in_(skip_ids[:100])).all():
-                    if t.genre:
-                        genre_hits[str(t.genre).lower()] += 1
+                for t in db.query(_T).filter(_T.id.in_(lookup_ids)).all():
+                    tid_s = str(t.id)
+                    if tid_s in seen or tid_s in seen2:
+                        if t.genre:
+                            genre_hits[str(t.genre).lower()] += 1
+                    if tid_s in seen2:
+                        if t.genre:
+                            recent_skip_genres.add(str(t.genre).lower())
+                        if t.artist_name:
+                            recent_skip_artists.add(str(t.artist_name))
+                    if tid_s in seenp:
+                        if t.genre:
+                            recent_pos_genres.add(str(t.genre).lower())
+                        if t.artist_name:
+                            recent_pos_artists.add(str(t.artist_name))
             except Exception:
                 pass
     _ban_n = _tun_int(tun, 'skips', 'genre_ban_skips', 3)
     temp_banned = sorted([g for g, n in genre_hits.items() if n >= _ban_n])
+    # Живая реакция: 2+ скипа подряд — сильнее давим похожие жанры/артистов.
+    if trailing >= 2:
+        temp_banned = sorted(set(temp_banned) | set(recent_skip_genres))
     return {"severity": severity, "energy_shift": energy_shift,
             "tempo_shift": tempo_shift, "consecutive_skips": trailing,
             "warmth": warmth, "positive_streak": warm_streak,
-            "temp_banned_genres": temp_banned, "skip_ids": skip_ids}
+            "temp_banned_genres": temp_banned, "skip_ids": skip_ids,
+            "recent_skip_ids": recent_skip_ids,
+            "recent_skip_genres": sorted(recent_skip_genres),
+            "recent_skip_artists": sorted(recent_skip_artists),
+            "recent_pos_ids": recent_pos_ids,
+            "recent_pos_genres": sorted(recent_pos_genres),
+            "recent_pos_artists": sorted(recent_pos_artists)}
 
 
 def _mood_of(feat) -> str | None:
@@ -2044,6 +2100,16 @@ def score_candidates(db, user_id: str, candidate_ids: list[str],
                 pen += _fpw[1]
             elif _fp >= _ft[0]:
                 pen += _fpw[0]
+        # Живая реакция на серию скипов: сразу давим похожих артистов/жанров.
+        _csk = int((drift or {}).get("consecutive_skips") or 0)
+        if _csk >= 2:
+            _rskip_a = set((drift or {}).get("recent_skip_artists") or [])
+            _rskip_g = set(str(x).lower() for x in ((drift or {}).get("recent_skip_genres") or []))
+            if t.artist_name and t.artist_name in _rskip_a:
+                pen += 0.45 if _csk >= 3 else 0.25
+            _tg = (t.genre or "").lower()
+            if _tg and _tg in _rskip_g:
+                pen += 0.35 if _csk >= 3 else 0.20
 
         # CLAP-семантика: косинус к центроиду сидов + сессия (как audio).
         # Нет эмбеддинга у трека/сидов → 0, волна 1в1 как раньше.
@@ -2136,8 +2202,10 @@ def score_candidates(db, user_id: str, candidate_ids: list[str],
         # Свежий лайк якорит пачку: тот же артист — скромно (дубли режет
         # кап артиста), тот же жанр — чуть, похожее по вайбу — основной
         # драйвер. Ранний скип жанра — вниз.
-        _cand_an = (t.artist_name or '').strip().lower()
-        _cand_gn = (t.genre or '').strip().lower()
+        _cand_an_raw = (t.artist_name or '').strip()
+        _cand_gn_raw = (t.genre or '').strip()
+        _cand_an = _cand_an_raw.lower()
+        _cand_gn = _cand_gn_raw.lower()
         anchor_a = _b_anchor_a if (_cand_an and _cand_an in anchor_artists) else 0.0
         anchor_g = _b_anchor_g if (not anchor_a and _cand_gn and _cand_gn in anchor_genres) else 0.0
         vibe_b = 0.0
@@ -2154,7 +2222,17 @@ def score_candidates(db, user_id: str, candidate_ids: list[str],
             except Exception:
                 vibe_b = 0.0
         skip_g_pen = _p_skip_g if (_cand_gn and _cand_gn in skip_anchor_genres) else 0.0
-        anchor_b = anchor_a + anchor_g + vibe_b
+        # Живая реакция на серию лайков/позитива: усиливаем похожих артистов/жанры.
+        pos_boost = 0.0
+        _pst = int((drift or {}).get("positive_streak") or 0)
+        if _pst >= 2:
+            _rpos_a = set((drift or {}).get("recent_pos_artists") or [])
+            _rpos_g = set(str(x).lower() for x in ((drift or {}).get("recent_pos_genres") or []))
+            if _cand_an_raw and _cand_an_raw in _rpos_a:
+                pos_boost += 0.25 if _pst >= 3 else 0.15
+            elif _cand_gn and _cand_gn in _rpos_g:
+                pos_boost += 0.15 if _pst >= 3 else 0.10
+        anchor_b = anchor_a + anchor_g + vibe_b + pos_boost
         total_raw = (w['audio'] * audio + w['genre'] * genre_s +
                      w['artist'] * artist_s + w['behavior'] * behavior +
                      w['collab'] * collab + w['novelty'] * novelty +
@@ -4687,6 +4765,31 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     # Целевая точка пилюли в муд-пространстве (если пилюля выбрана) —
     # плеер и разборы видят, ЧТО именно означает выбранное настроение.
     _eff_target = MOOD_TARGETS.get(_eff_mood_norm or '') or None
+    # Авто-пересборка: при заметном изменении вкуса/сессии сигнализируем клиенту
+    # и поднимаем version волны, чтобы очередь перестроилась.
+    rebuild = False
+    rebuild_reason = None
+    try:
+        rd = [r for r in list(ratings_delta or []) if isinstance(r, dict)]
+        revents = [e for e in list(recent_events or []) if isinstance(e, dict)]
+        like_dislike = [r for r in rd if r.get("like") is not None]
+        neg_events = [e for e in revents if str(e.get("action")) in ("dislike", "skip", "abandon")]
+        pos_events = [e for e in revents if str(e.get("action")) in ("like", "favorite", "complete", "replay")]
+        if len(like_dislike) >= 2:
+            rebuild = True
+            rebuild_reason = "taste_change"
+        elif len(neg_events) >= 3 or len(pos_events) >= 3:
+            rebuild = True
+            rebuild_reason = "session_feedback"
+        elif drift.get("severity") in ("moderate", "strong") or drift.get("warmth") in ("moderate", "strong"):
+            rebuild = True
+            rebuild_reason = "session_drift"
+        if rebuild and rebuild_reason in ("taste_change", "session_feedback"):
+            from app.services import wave_settings as _ws
+            _ws.touch_settings(db, str(user_id))
+    except Exception:
+        rebuild = False
+        rebuild_reason = None
     return {'tracks': top, 'seeds': seeds,
             'applied': applied,
             'current_mood': start_mood,
@@ -4703,4 +4806,6 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                       ("severity", "consecutive_skips", "temp_banned_genres",
                        "warmth", "positive_streak")}
             if (drift.get("severity") or drift.get("warmth")) else None,
+            'rebuild': rebuild,
+            'rebuild_reason': rebuild_reason,
             'profile_version': datetime.utcnow().isoformat() + 'Z'}
