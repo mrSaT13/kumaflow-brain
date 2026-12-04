@@ -77,6 +77,20 @@ def reset_settings(db, user_id: str) -> dict:
     return save_settings(db, user_id, {})
 
 
+def touch_settings(db, user_id: str) -> dict:
+    """Поднять version без изменения настроек (сигнал клиентам: пересобрать волну)."""
+    from app.db.models import WaveSettings as _WS
+
+    row = db.get(_WS, str(user_id))
+    if row is None:
+        row = _WS(user_id=str(user_id), settings={}, version=1)
+        db.add(row)
+    row.version = int(row.version or 1) + 1
+    row.updated_at = datetime.utcnow()
+    db.commit()
+    return _shape(row)
+
+
 def effective_settings(db, user_id: str, request_settings: dict | None) -> dict:
     """Итоговые настройки для одного waveContinue: stored + override запроса."""
     stored = get_settings(db, user_id)["settings"]

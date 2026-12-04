@@ -39,6 +39,15 @@ function DiagRow({ k, v }: { k: string; v: string }) {
   );
 }
 
+function MetricBox({ label, value }: { label: string; value: string | number }) {
+  return (
+    <div className="rounded-lg border border-border p-3">
+      <div className="text-xs text-muted">{label}</div>
+      <div className="text-lg font-semibold">{value}</div>
+    </div>
+  );
+}
+
 function TimezoneCard() {
   const { data, mutate } = useSWR("/api/settings/timezone", () => api.getTimezone());
   const [val, setVal] = useState("");
@@ -106,6 +115,10 @@ export default function SettingsPage() {
     refreshInterval: 15000,
     shouldRetryOnError: false,
   });
+  const { data: recMetrics } = useSWR("/api/rec-metrics?days=30", () => api.recMetrics(30), {
+    refreshInterval: 60000,
+    shouldRetryOnError: false,
+  });
   // Проверка «а не открыт ли API наружу». Пока нет ни BRAIN_API_TOKEN, ни
   // токенов в БД — require_admin пропускает любого, кто дотянулся до порта 8000.
   const { data: whoami } = useSWR("/api/settings/whoami", () => api.whoami(), {
@@ -122,6 +135,8 @@ export default function SettingsPage() {
   const [user, setUser] = useState("");
   const [password, setPassword] = useState("");
   const [token, setToken] = useState("");
+  const [hasPassword, setHasPassword] = useState(false);
+  const [hasToken, setHasToken] = useState(false);
   const [aiProvider, setAiProvider] = useState("NONE");
   const [aiModel, setAiModel] = useState("");
   const [aiModels, setAiModels] = useState<string[]>([]);
@@ -165,8 +180,8 @@ export default function SettingsPage() {
     if (media.type) setType(media.type);
     if (media.url) setUrl(media.url);
     if (media.user) setUser(media.user);
-    if (media.password) setPassword(media.password);
-    if (media.token) setToken(media.token);
+    setHasPassword(Boolean(media.has_password));
+    setHasToken(Boolean(media.has_token));
   }, [media]);
 
   useEffect(() => {
@@ -446,8 +461,8 @@ export default function SettingsPage() {
             </label>
             <Field label="URL сервера *" value={url} onChange={setUrl} placeholder="https://navidrome.example.com" />
             <Field label="Пользователь *" value={user} onChange={setUser} placeholder="admin" />
-            <Field label="Пароль" value={password} onChange={setPassword} type="password" placeholder="••••••••" />
-            <Field label="Subsonic токен (опционально)" value={token} onChange={setToken} placeholder="если используете token вместо пароля" />
+            <Field label="Пароль" value={password} onChange={setPassword} type="password" placeholder={hasPassword ? "Сохранён — введите новый, чтобы заменить" : "••••••••"} />
+            <Field label="Subsonic токен (опционально)" value={token} onChange={setToken} placeholder={hasToken ? "Сохранён — введите новый, чтобы заменить" : "если используете token вместо пароля"} />
           </div>
           <div className="mt-4 flex gap-2 flex-wrap">
             <Button onClick={saveMedia} disabled={busy}>
@@ -548,14 +563,14 @@ export default function SettingsPage() {
             </div>
             {(aiProvider === "OPENAI") && (
               <>
-                <Field label="API-ключ" value={openaiKey} onChange={setOpenaiKey} type="password" placeholder="sk-…" />
+                <Field label="API-ключ" value={openaiKey} onChange={setOpenaiKey} type="password" placeholder={aiCfg?.saved?.has_openai_api_key ? "Сохранён — введите новый, чтобы заменить" : "sk-…"} />
                 <Field label="Server URL (опционально)" value={openaiUrl} onChange={setOpenaiUrl} placeholder="https://api.openai.com/v1/chat/completions" />
               </>
             )}
             {aiProvider === "LMSTUDIO" && (
               <>
                 <Field label="LM Studio URL" value={lmstudioUrl} onChange={setLmstudioUrl} placeholder="http://localhost:1234/v1/chat/completions" />
-                <Field label="API-ключ (опционально)" value={lmstudioKey} onChange={setLmstudioKey} type="password" placeholder="обычно не нужен" />
+                <Field label="API-ключ (опционально)" value={lmstudioKey} onChange={setLmstudioKey} type="password" placeholder={aiCfg?.saved?.has_lmstudio_api_key ? "Сохранён — введите новый, чтобы заменить" : "обычно не нужен"} />
                 <div className="text-xs text-muted -mt-2">
                   Запустите LM Studio и включите Local Server. Кнопка «Загрузить список моделей» подтянет доступные модели автоматически.
                 </div>
@@ -565,19 +580,19 @@ export default function SettingsPage() {
               <Field label="Ollama URL" value={ollamaUrl} onChange={setOllamaUrl} placeholder="http://localhost:11434" />
             )}
             {aiProvider === "OLLAMA_CLOUD" && (
-              <Field label="Ollama Cloud API key" value={ollamaCloudKey} onChange={setOllamaCloudKey} type="password" placeholder="взять на ollama.com/settings → API keys" />
+              <Field label="Ollama Cloud API key" value={ollamaCloudKey} onChange={setOllamaCloudKey} type="password" placeholder={aiCfg?.saved?.has_ollama_cloud_api_key ? "Сохранён — введите новый, чтобы заменить" : "взять на ollama.com/settings → API keys"} />
             )}
             {aiProvider === "GEMINI" && (
-              <Field label="Gemini API key" value={geminiKey} onChange={setGeminiKey} type="password" placeholder="AIza…" />
+              <Field label="Gemini API key" value={geminiKey} onChange={setGeminiKey} type="password" placeholder={aiCfg?.saved?.has_gemini_api_key ? "Сохранён — введите новый, чтобы заменить" : "AIza…"} />
             )}
             {aiProvider === "MISTRAL" && (
-              <Field label="Mistral API key" value={mistralKey} onChange={setMistralKey} type="password" placeholder="…" />
+              <Field label="Mistral API key" value={mistralKey} onChange={setMistralKey} type="password" placeholder={aiCfg?.saved?.has_mistral_api_key ? "Сохранён — введите новый, чтобы заменить" : "…"} />
             )}
             {aiProvider === "OPENCODE" && (
               <>
                 <Field label="Каталог моделей" value={opencodeUrl} onChange={setOpencodeUrl} placeholder="https://opencode.ai/zen/v1" />
                 <Field label="Chat URL" value={opencodeChatUrl} onChange={setOpencodeChatUrl} placeholder="https://opencode.ai/inference/openai/v1/chat/completions" />
-                <Field label="API-ключ (опционально)" value={opencodeKey} onChange={setOpencodeKey} type="password" placeholder="если нужен для инференса" />
+                <Field label="API-ключ (опционально)" value={opencodeKey} onChange={setOpencodeKey} type="password" placeholder={aiCfg?.saved?.has_opencode_api_key ? "Сохранён — введите новый, чтобы заменить" : "если нужен для инференса"} />
                 {!!opencodeFree.length && (
                   <div className="text-[11px] text-muted mt-1 flex flex-wrap gap-1">
                     <span className="font-semibold">Free ({opencodeFree.length}):</span>
@@ -773,6 +788,91 @@ export default function SettingsPage() {
               Диагностика крона доступна только админу. Проверить вручную:{" "}
               <code className="kuma-pill">curl -H &quot;Authorization: Bearer $TOKEN&quot; http://&lt;host&gt;:8000/api/cron/health</code>
             </div>
+          )}
+        </Card>
+        <Card>
+          <div className="text-sm flex items-center gap-2 flex-wrap mb-3">
+            <span className="text-xs uppercase tracking-wider text-muted">Метрики рекомендаций (30 дней)</span>
+            {recMetrics ? <Badge tone="ok">обновлено</Badge> : <span className="text-xs text-muted">загрузка…</span>}
+          </div>
+          {recMetrics ? (
+            <div className="space-y-4 text-sm">
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                <MetricBox label="Лайки" value={recMetrics.likes} />
+                <MetricBox label="Дизлайки" value={recMetrics.dislikes} />
+                <MetricBox label="Ранние скипы <30с" value={recMetrics.early_skips} />
+                <MetricBox label="Доля ранних скипов" value={recMetrics.early_skip_rate == null ? "—" : `${Math.round(recMetrics.early_skip_rate * 100)}%`} />
+                <MetricBox label="Дослушивания" value={recMetrics.events?.complete ?? 0} />
+                <MetricBox label="Доля дослушиваний" value={recMetrics.completion_rate == null ? "—" : `${Math.round(recMetrics.completion_rate * 100)}%`} />
+                <MetricBox label="Скипы" value={recMetrics.events?.skip ?? 0} />
+                <MetricBox label="Плей" value={recMetrics.events?.play ?? 0} />
+              </div>
+
+              <div>
+                <div className="text-xs uppercase tracking-wider text-muted mb-2">По пользователям</div>
+                <div className="overflow-auto">
+                  <table className="w-full text-xs">
+                    <thead><tr className="text-muted"><th className="text-left py-1 pr-2">Пользователь</th><th className="text-right py-1 pr-2">Плей</th><th className="text-right py-1 pr-2">Скипы</th><th className="text-right py-1 pr-2">Ранние</th><th className="text-right py-1 pr-2">Дослуш.</th><th className="text-right py-1 pr-2">Лайки</th><th className="text-right py-1">Дизлайки</th></tr></thead>
+                    <tbody>
+                      {(recMetrics.by_user ?? []).map((u) => (
+                        <tr key={u.user_id} className="border-t border-border/50">
+                          <td className="py-1 pr-2">{u.username || u.user_id.slice(0, 8)}</td>
+                          <td className="py-1 pr-2 text-right">{u.plays}</td>
+                          <td className="py-1 pr-2 text-right">{u.skips}</td>
+                          <td className="py-1 pr-2 text-right">{u.early_skips}</td>
+                          <td className="py-1 pr-2 text-right">{u.completes}</td>
+                          <td className="py-1 pr-2 text-right">{u.likes}</td>
+                          <td className="py-1 text-right">{u.dislikes}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div>
+                  <div className="text-xs uppercase tracking-wider text-muted mb-2">Топ отвергаемых жанров</div>
+                  <div className="space-y-1">
+                    {(recMetrics.top_rejected_genres ?? []).length ? recMetrics.top_rejected_genres.map((g) => (
+                      <div key={g.genre} className="flex justify-between text-xs"><span>{g.genre}</span><span className="text-muted">{g.skips} скипов / {g.early_skips} ранних</span></div>
+                    )) : <div className="text-xs text-muted">Нет данных</div>}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs uppercase tracking-wider text-muted mb-2">Топ отвергаемых артистов</div>
+                  <div className="space-y-1">
+                    {(recMetrics.top_rejected_artists ?? []).length ? recMetrics.top_rejected_artists.map((a) => (
+                      <div key={a.artist} className="flex justify-between text-xs gap-2"><span className="truncate">{a.artist}</span><span className="text-muted shrink-0">{a.skips} / {a.early_skips}</span></div>
+                    )) : <div className="text-xs text-muted">Нет данных</div>}
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <div className="text-xs uppercase tracking-wider text-muted mb-2">По дням (последние)</div>
+                <div className="overflow-auto max-h-48">
+                  <table className="w-full text-xs">
+                    <thead><tr className="text-muted"><th className="text-left py-1 pr-2">Дата</th><th className="text-right py-1 pr-2">Плей</th><th className="text-right py-1 pr-2">Скипы</th><th className="text-right py-1 pr-2">Ранние</th><th className="text-right py-1 pr-2">Дослуш.</th><th className="text-right py-1 pr-2">Лайки</th><th className="text-right py-1">Дизлайки</th></tr></thead>
+                    <tbody>
+                      {(recMetrics.by_day ?? []).slice(-14).map((d) => (
+                        <tr key={d.date} className="border-t border-border/50">
+                          <td className="py-1 pr-2">{d.date}</td>
+                          <td className="py-1 pr-2 text-right">{d.plays}</td>
+                          <td className="py-1 pr-2 text-right">{d.skips}</td>
+                          <td className="py-1 pr-2 text-right">{d.early_skips}</td>
+                          <td className="py-1 pr-2 text-right">{d.completes}</td>
+                          <td className="py-1 pr-2 text-right">{d.likes}</td>
+                          <td className="py-1 text-right">{d.dislikes}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="text-xs text-muted">Нет данных или нет доступа.</div>
           )}
         </Card>
       </Section>}

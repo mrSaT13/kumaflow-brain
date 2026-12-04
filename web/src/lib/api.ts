@@ -668,6 +668,17 @@ export const api = {
       missing_kinds: string[];
       hint: string;
     }>(`/api/cron/health`),
+  recMetrics: (days = 30, user_id?: string) =>
+    http<{
+      ok: boolean; days: number; since: string;
+      events: Record<string, number>;
+      likes: number; dislikes: number; early_skips: number;
+      early_skip_rate: number | null; completion_rate: number | null;
+      by_day: { date: string; plays: number; skips: number; early_skips: number; completes: number; likes: number; dislikes: number }[];
+      by_user: { user_id: string; username?: string; plays: number; skips: number; early_skips: number; completes: number; likes: number; dislikes: number; early_skip_rate: number | null; completion_rate: number | null }[];
+      top_rejected_genres: { genre: string; skips: number; early_skips: number }[];
+      top_rejected_artists: { artist: string; skips: number; early_skips: number }[];
+    }>(`/api/rec-metrics?days=${days}${user_id ? `&user_id=${encodeURIComponent(user_id)}` : ""}`),
   updateCron: (id: string, body: { enabled?: boolean; cron_expr?: string; name?: string }) =>
     http<{ ok: boolean }>(`/api/cron/${id}`, { method: "PUT", body: JSON.stringify(body) }),
   runCron: (id: string) =>
@@ -806,7 +817,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
-  getMediaServer: () => http<Record<string, string>>(`/api/settings/media-server`),
+  getMediaServer: () => http<{ type?: string; url?: string; user?: string; has_password?: boolean; has_token?: boolean }>(`/api/settings/media-server`),
   testMediaServer: (body?: Record<string, string>) =>
     http<{ ok: boolean; error?: string; status?: number; body?: string }>(`/api/settings/media-server/test`, {
       method: "POST",
@@ -826,7 +837,7 @@ export const api = {
     }>(`/api/settings/ai/opencode-models?free_only=${freeOnly}&refresh=${refresh}`),
   getAi: () =>
     http<{
-      saved: Record<string, string>;
+      saved: Record<string, string | boolean>;
       effective: Record<string, string>;
       configured: boolean;
     }>(`/api/settings/ai`),
