@@ -54,6 +54,13 @@ class BanIn(BaseModel):
     artist_id: str = ""
 
 
+
+class CooldownIn(BaseModel):
+    """Временное охлаждение артиста ("не предлагать N дней")."""
+    artist_name: str | None = None
+    artist_id: str | None = None
+    days: int = 30
+
 class VaultIn(BaseModel):
     password: str
 
@@ -563,6 +570,72 @@ def unban_auto_bans(user_id: str, db: Session = Depends(get_db)):
         raise HTTPException(500, "unban-auto failed")
     return {"ok": True, "removed": len(removed), "artists": removed}
 
+
+
+@router.post("/{user_id}/cooldown-artist")
+def cooldown_artist(user_id: str, payload: CooldownIn, db: Session = Depends(get_db)):
+    """Временное охлаждение артиста: не предлагать N дней (без постоянного бана)."""
+    from datetime import datetime, timedelta
+    from app.db.models import ArtistBan as _AB
+    from app.db.models import Track as _T
+
+    u = _require_user(db, user_id)
+    name = (payload.artist_name or "").strip()
+    aid = (payload.artist_id or "").strip()
+    days = max(1, min(int(payload.days or 30), 365))
+    if not name and aid:
+        try:
+            hit = db.query(_T.artist_name).filter(_T.artist_external_id == aid).first()
+            name = str((hit[0] if hit else "") or "").strip() or aid
+        except Exception:
+            name = aid
+    if not name:
+        raise HTTPException(400, "artist_name required")
+    now = datetime.utcnow()
+    expires = now + timedelta(days=days)
+    row = db.query(_AB).filter_by(user_id=u.id, artist_name=name[:512]).first()
+    if row is None:
+        db.add(_AB(user_id=u.id, artist_name=name[:512], artist_external_id=(aid[:128] or None),
+                   reason="cooldown_manual", expires_at=expires))
+    else:
+        # Ручной постоянный бан не понижаем до временного.
+        if (row.reason or "").lower() == "manual" and row.expires_at is None:
+            return {"ok": True, "artist_name": name[:512], "permanent": True, "reason": "manual"}
+        row.reason = "cooldown_manual"
+        row.expires_at = expires
+        if aid and not getattr(row, "artist_external_id", None):
+            row.artist_external_id = aid[:128]
+    db.commit()
+    return {"ok": True, "artist_name": name[:512], "reason": "cooldown_manual", "expires_at": expires.isoformat() + "Z"}
+
+
+@router.post("/{user_id}/uncooldown-artist")
+def uncooldown_artist(user_id: str, payload: BanIn, db: Session = Depends(get_db)):
+    """Снять временное охлаждение артиста (ручной постоянный бан не трогает)."""
+    from app.db.models import ArtistBan as _AB
+
+    u = _require_user(db, user_id)
+    name = (payload.artist_name or "").strip()
+    aid = (payload.artist_id or "").strip()
+    if not name and not aid:
+        raise HTTPException(400, "artist_name required")
+    from sqlalchemy import or_ as _or
+    q = db.query(_AB).filter(_AB.user_id == u.id)
+    if name and aid:
+        rows = q.filter(_or_(_AB.artist_name == name, _AB.artist_external_id == aid)).all()
+    elif name:
+        rows = q.filter(_AB.artist_name == name).all()
+    else:
+        rows = q.filter(_AB.artist_external_id == aid).all()
+    removed = 0
+    for r in rows:
+        is_permanent = (r.reason or "").lower() == "manual" and r.expires_at is None
+        if is_permanent:
+            continue
+        db.delete(r)
+        removed += 1
+    db.commit()
+    return {"ok": True, "removed": removed}
 
 @router.get("/{user_id}/profile")
 def taste_profile(user_id: str, top_n: int = 50, db: Session = Depends(get_db)):

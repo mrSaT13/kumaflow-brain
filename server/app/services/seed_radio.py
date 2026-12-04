@@ -52,8 +52,11 @@ def _filter_dislikes_bans(db, user_id: str, pool: list[str]) -> list[str]:
     try:
         dis = {str(r[0]) for r in
                db.query(TrackDislike.track_id).filter_by(user_id=user_id).all()}
+        from datetime import datetime as _dt
+        _now = _dt.utcnow()
         bans = {str(r.artist_name or "").lower() for r in
-                db.query(ArtistBan).filter_by(user_id=user_id).all()}
+                db.query(ArtistBan).filter_by(user_id=user_id)
+                .filter((ArtistBan.expires_at.is_(None)) | (ArtistBan.expires_at > _now)).all()}
         try:
             from app.services.artist_names import load_bans as _lb
 
@@ -628,8 +631,24 @@ def track_radio(db, user_id: str, track_ref: str, n: int = 30) -> dict:
         from app.services import wave_settings as _wset
 
         settings = _wset.effective_settings(db, user_id, None)
+        recent_events = []
+        drift = None
+        try:
+            from app.db.models import PlayEvent as _PE
+            _rows = (db.query(_PE).filter(_PE.user_id == user_id)
+                     .order_by(_PE.created_at.desc()).limit(20).all())
+            recent_events = [
+                {"track_id": str(e.track_id), "action": str(e.action), "position_sec": e.position_sec}
+                for e in reversed(_rows)
+            ]
+            drift = _wave.session_drift(db, recent_events)
+        except Exception:
+            recent_events = []
+            drift = None
         ranked = _wave.score_candidates(
             db, user_id, base, [seed_id], settings,
+            recent_events=recent_events,
+            drift=drift,
             jitter_seed=f"{user_id}:seed:{seed_id}",
         )
         got = [str(r.get("track_id") or r.get("id")) for r in ranked]
@@ -895,8 +914,25 @@ def artist_radio(db, user_id: str, artist_name: str, n: int = 30) -> dict:
         settings = _wset.effective_settings(db, user_id, None)
     except Exception:
         settings = {}
+    # Живая адаптация внутри радио: seed-якорь сохраняем, но реакция на скипы/лайки учитывается.
+    recent_events = []
+    drift = None
+    try:
+        from app.db.models import PlayEvent as _PE
+        _rows = (db.query(_PE).filter(_PE.user_id == user_id)
+                 .order_by(_PE.created_at.desc()).limit(20).all())
+        recent_events = [
+            {"track_id": str(e.track_id), "action": str(e.action), "position_sec": e.position_sec}
+            for e in reversed(_rows)
+        ]
+        drift = _wave.session_drift(db, recent_events)
+    except Exception:
+        recent_events = []
+        drift = None
     ranked = _wave.score_candidates(
         db, user_id, pool, seed_ids, settings,
+        recent_events=recent_events,
+        drift=drift,
         jitter_seed=f"{user_id}:seed:{artist_name}",
     )
     # Скоринг может отсеять часть пула (баны/дизлайки/фильтры): добиваем

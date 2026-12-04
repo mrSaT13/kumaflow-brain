@@ -386,6 +386,16 @@ def _maybe_autoban(db, user_id: str, artist_name: str | None) -> bool:
         .first()
     )
     if exists:
+        # Активный ручной бан или активный cooldown — не создаём новый.
+        if exists.expires_at is None:
+            return False
+        if exists.expires_at > datetime.utcnow():
+            # активный cooldown уже есть; дадим шанс продлить ниже по логике
+            pass
+        else:
+            # истёкший cooldown — можно пересоздать/продлить
+            exists = None
+    if exists and (exists.reason or "").lower() == "manual" and exists.expires_at is None:
         return False
     # Ручной разбан — окончательный: надгробие ban ставится в unban_artist.
     # Иначе синк с устройств (старый список у плеера) и автобан
@@ -444,26 +454,29 @@ def _maybe_autoban(db, user_id: str, artist_name: str | None) -> bool:
         except Exception:
             pass
         try:
-            with db.begin_nested():
+            from datetime import timedelta
+            now = datetime.utcnow()
+            expires = now + timedelta(days=14)
+            existing = db.query(ArtistBan).filter_by(user_id=user_id, artist_name=artist_name).first()
+            if existing:
+                # Ручной постоянный бан не трогаем.
+                if (existing.reason or "").lower() == "manual" and existing.expires_at is None:
+                    return False
+                existing.reason = "cooldown_auto"
+                existing.expires_at = expires
+                if _aid and not existing.artist_external_id:
+                    existing.artist_external_id = _aid
+            else:
                 db.add(ArtistBan(user_id=user_id, artist_name=artist_name,
-                                 artist_external_id=_aid, reason="auto3"))
-                db.flush()
+                                 artist_external_id=_aid, reason="cooldown_auto",
+                                 expires_at=expires))
+            db.flush()
         except Exception:
-            # Гонка/дубль в том же пакете (autoflush=False не видит pending) —
-            # это не ошибка синка, бан уже есть.
             try:
                 db.rollback()
             except Exception:
                 pass
-            # Проверяем, что строка действительно есть (мог быть откат savepoint)
-            try:
-                if db.query(ArtistBan).filter_by(
-                        user_id=user_id, artist_name=artist_name).first() is None:
-                    db.add(ArtistBan(user_id=user_id, artist_name=artist_name,
-                                     artist_external_id=_aid, reason="auto3"))
-            except Exception:
-                pass
-        logger.info("autoban artist '{}' for user {}", artist_name, user_id[:8])
+        logger.info("auto-cooldown artist '{}' for user {} (14d)", artist_name, user_id[:8])
         return True
     return False
 
@@ -897,8 +910,17 @@ def user_profile(db, user_id: str, top_n: int = 50) -> dict[str, Any]:
             "last_played": a["last_played"].isoformat() if a["last_played"] else None,
         })
 
-    bans = [str(r.artist_name) for r in
-            db.query(ArtistBan).filter_by(user_id=user_id).order_by(ArtistBan.created_at.desc()).all()]
+    from datetime import datetime as _dt
+    _now = _dt.utcnow()
+    _ban_rows = db.query(ArtistBan).filter_by(user_id=user_id).order_by(ArtistBan.created_at.desc()).all()
+    _active_ban_rows = [r for r in _ban_rows if (r.expires_at is None or r.expires_at > _now)]
+    bans = [str(r.artist_name) for r in _active_ban_rows]
+    bans_detailed = [{
+        "artist_name": str(r.artist_name),
+        "reason": str(r.reason or "manual"),
+        "expires_at": r.expires_at.isoformat() + "Z" if r.expires_at else None,
+        "permanent": r.expires_at is None,
+    } for r in _active_ban_rows]
     # счётчики дизлайков по артистам (порт artistDislikeCounts)
     artist_dislike_counts: dict[str, int] = {}
     for row in db.query(TrackDislike).filter(TrackDislike.user_id == user_id).all():

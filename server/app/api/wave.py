@@ -367,6 +367,56 @@ def wave_settings_delete(user_id: str, request: Request, db: Session = Depends(g
             **_wset.reset_settings(db, str(u.id))}
 
 
+
+@router.post('/preset')
+def wave_preset(payload: dict, request: Request, db: Session = Depends(get_db)):
+    """Простой пресет настроения/активности для голосового клиента/колонки.
+
+    payload: {user_id, preset: "calm|energetic|happy|sad|work|road|sport|sleep|party|auto"}
+    Маппит пресет на wave settings (mood/activity) и поднимает version (клиент пересоберёт волну).
+    """
+    from app.services import wave_settings as _ws
+
+    uid = str((payload or {}).get('user_id') or '')
+    if not uid:
+        raise HTTPException(400, 'user_id required')
+    check_body_user(getattr(request.state, "brain_token", None), uid)
+    _require_user(db, uid)
+
+    preset = str((payload or {}).get('preset') or '').strip().lower()
+    aliases = {
+        'calm': 'calm', 'спокойнее': 'calm', 'спокойная': 'calm', 'спокойно': 'calm', 'тише': 'calm',
+        'energetic': 'energetic', 'энергичнее': 'energetic', 'энергия': 'energetic', 'бодрее': 'energetic',
+        'happy': 'happy', 'веселее': 'happy', 'весело': 'happy',
+        'sad': 'sad', 'грустнее': 'sad', 'грустно': 'sad',
+        'work': 'work', 'focus': 'work', 'работа': 'work', 'для работы': 'work',
+        'study': 'study', 'учеба': 'study', 'для учебы': 'study',
+        'road': 'commute', 'drive': 'commute', 'дорога': 'commute', 'для дороги': 'commute', 'в дороге': 'commute',
+        'sport': 'workout', 'workout': 'workout', 'тренировка': 'workout', 'спорт': 'workout',
+        'sleep': 'sleep', 'сон': 'sleep', 'для сна': 'sleep',
+        'party': 'party', 'вечеринка': 'party',
+        'rest': 'rest', 'отдых': 'rest',
+        'auto': 'auto', 'reset': 'auto', 'как сейчас': 'auto', 'обычно': 'auto',
+    }
+    key = aliases.get(preset, preset)
+    mood_map = {'calm': 'calm', 'energetic': 'energetic', 'happy': 'happy', 'sad': 'sad'}
+    activity_map = {
+        'work': 'work', 'study': 'study', 'commute': 'commute', 'workout': 'workout',
+        'sleep': 'sleep', 'party': 'party', 'rest': 'rest',
+    }
+    patch = {}
+    if key in mood_map:
+        patch = {'mood': mood_map[key], 'activity': ''}
+    elif key in activity_map:
+        patch = {'activity': activity_map[key]}
+    elif key == 'auto':
+        patch = {'mood': '', 'activity': ''}
+    else:
+        raise HTTPException(400, f'unknown preset: {preset}')
+
+    saved = _ws.save_settings(db, uid, patch)
+    return {'ok': True, 'user_id': uid, 'preset': preset, 'applied': patch, **saved}
+
 @router.post('/publish')
 def wave_publish(payload: dict, request: Request, db: Session = Depends(get_db)):
     """Клиент публикует свою живую очередь в СВОЙ слот — веб показывает её на /wave.

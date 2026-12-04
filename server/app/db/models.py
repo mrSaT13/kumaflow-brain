@@ -301,14 +301,11 @@ class TrackDislike(Base):
 
 
 class ArtistBan(Base):
-    """Бан артиста (порт mobile bannedArtists + desktop).
+    """Бан артиста / временное охлаждение.
 
-    reason: manual, auto3 (3 дизлайка треков артиста — правило mobile),
-    mobile/desktop (синк профиля с клиентов).
-    artist_external_id — Navidrome artistId (десктоп шлёт пары {id, name});
-    матчинг — имя ИЛИ id (см. artist_names.is_banned_either). Колонка
-    добавлена позже создания таблицы → её докладывает schema_patch
-    (nullable, старые строки работают по имени как раньше).
+    reason: manual (постоянный), auto3/cooldown_auto (авто), mobile/desktop (синк),
+    cooldown_manual (ручное "не предлагать N дней").
+    expires_at: NULL = постоянно; иначе активно до этого времени.
     """
 
     __tablename__ = "artist_bans"
@@ -319,6 +316,7 @@ class ArtistBan(Base):
     artist_name: Mapped[str] = mapped_column(String(512), primary_key=True)
     artist_external_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     reason: Mapped[str] = mapped_column(String(16), default="manual", nullable=False)
+    expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
