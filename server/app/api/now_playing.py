@@ -473,7 +473,8 @@ def now_playing(user_id: str | None = None, n: int = 5, offset: int = 0,
         from app.services.navidrome.client import SubsonicAuth, SubsonicClient
 
         async with SubsonicClient(cfg["url"], SubsonicAuth(
-                user=cfg["user"], password=cfg.get("password") or ""), timeout=15.0) as client:
+                user=cfg.get("user", ""), password=cfg.get("password") or "",
+                api_key=cfg.get("token") or ""), timeout=15.0) as client:
             try:
                 return await client.get_now_playing() or []
             except Exception:

@@ -84,6 +84,16 @@ def is_real_config(cfg: dict[str, str]) -> bool:
     url = (cfg.get("url") or "").strip()
     return bool(url) and url not in ("http://localhost", "https://localhost")
 
+def build_subsonic_auth(cfg: dict[str, Any]):
+    """Создать SubsonicAuth из конфига (password или OpenSubsonic apiKey/token)."""
+    from app.services.navidrome.client import SubsonicAuth
+
+    return SubsonicAuth(
+        user=(cfg.get("user") or "").strip(),
+        password=(cfg.get("password") or ""),
+        api_key=(cfg.get("token") or cfg.get("api_key") or ""),
+    )
+
 
 def resolve_active_server(db: Session) -> MediaServer:
     """Активный сервер для всех операций: реальный из настроек или демо.

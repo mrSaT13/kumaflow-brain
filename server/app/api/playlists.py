@@ -672,11 +672,11 @@ def delete_playlist(playlist_id: str, request: Request, db: Session = Depends(ge
 
             async def _rm() -> None:
                 async with SubsonicClient(
-                    cfg.get("url") or "", SubsonicAuth(cfg.get("user") or "", cfg.get("password") or "")
+                    cfg.get("url") or "", SubsonicAuth(cfg.get("user") or "", cfg.get("password") or "", cfg.get("token") or "")
                 ) as client:
                     await client.delete_playlist(remote_id)
 
-            if cfg.get("url") and cfg.get("user"):
+            if cfg.get("url") and (cfg.get("user") or cfg.get("token")):
                 asyncio.run(_rm())
         except Exception:
             pass

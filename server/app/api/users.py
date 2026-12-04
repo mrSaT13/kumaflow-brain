@@ -794,7 +794,8 @@ def vault_check(user_id: str, db: Session = Depends(get_db)):
     from app.services.navidrome.client import SubsonicAuth, SubsonicClient
 
     async def _ping() -> bool:
-        async with SubsonicClient(url, SubsonicAuth(user=u.external_id, password=password),
+        token = (cfg.get("token") or "") if isinstance(cfg, dict) else ""
+        async with SubsonicClient(url, SubsonicAuth(user=u.external_id, password=password, api_key=token),
                                   timeout=15.0) as client:
             return await client.ping()
 

@@ -241,23 +241,24 @@ async def test_media_server(payload: dict | None = None, db: Session = Depends(g
     password = cfg.get("password") or ""
     token = (cfg.get("token") or "").strip()
 
-    if not url or not user:
-        return {"ok": False, "error": "Укажите URL и пользователя"}
+    if not url or (not user and not token):
+        return {"ok": False, "error": "Укажите URL и пользователя или API key"}
 
     # пробуем ping
     try:
-        salt = secrets.token_hex(6)
-        tok = hashlib.md5(f"{password}{salt}".encode()).hexdigest()
         params = {
-            "u": user,
             "v": "1.16.1",
             "c": "KumaFlowBrain",
             "f": "json",
         }
         if token:
-            params["t"] = token
-            params["s"] = salt
+            params["apiKey"] = token
+            if user:
+                params["u"] = user
         else:
+            salt = secrets.token_hex(6)
+            tok = hashlib.md5(f"{password}{salt}".encode()).hexdigest()
+            params["u"] = user
             params["t"] = tok
             params["s"] = salt
 
@@ -266,7 +267,7 @@ async def test_media_server(payload: dict | None = None, db: Session = Depends(g
             r = await client.get(target, params=params)
             text = r.text
             if r.status_code == 200 and ("ok" in text.lower() or "ping" in text.lower()):
-                return {"ok": True, "status": r.status_code, "body": text[:500]}
+                return {"ok": True, "status": r.status_code, "body": text[:500], "auth": "api_key" if token else "password"}
             try:
                 j = r.json()
                 sr = j.get("subsonic-response", {})

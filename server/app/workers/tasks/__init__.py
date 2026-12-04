@@ -545,7 +545,7 @@ def library_scan(run_id: str, *args, **kwargs) -> dict:
             import asyncio
             from app.services.navidrome.client import SubsonicClient, SubsonicAuth
 
-            auth = SubsonicAuth(user=user, password=password)
+            auth = SubsonicAuth(user=user, password=password, api_key=(get_media_server_config(db).get('token') or ''))
 
             async def _do_fetch():
                 artists_cnt = albums_cnt = tracks_cnt = 0
@@ -1868,7 +1868,7 @@ def sync_navidrome_users(server_id: str) -> dict:
             import asyncio as _aio
 
             url2 = url
-            auth2 = SubsonicAuth(user=user, password=password)
+            auth2 = SubsonicAuth(user=user, password=password, api_key=(get_media_server_config(db).get('token') or ''))
 
             async def _pl_all() -> list[dict]:
                 out: list[dict] = []
@@ -3018,7 +3018,7 @@ def library_sync_event(payload: dict | None = None) -> dict:
     async def _do():
         from app.services.navidrome.client import SubsonicClient, SubsonicAuth
 
-        auth = SubsonicAuth(user=user, password=password)
+        auth = SubsonicAuth(user=user, password=password, api_key=(get_media_server_config(db).get('token') or ''))
         async with SubsonicClient(url, auth, timeout=30.0) as client:
             ok = await client.ping()
             if not ok:

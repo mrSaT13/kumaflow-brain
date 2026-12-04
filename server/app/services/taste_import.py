@@ -148,7 +148,8 @@ def import_user_tastes(server_id: str, username: str, password: str,
             return {"status": "failure", "error": "Медиа-сервер не настроен (Настройки → Медиа-сервер)"}
 
     async def _fetch() -> dict:
-        async with SubsonicClient(url, SubsonicAuth(user=username, password=password), timeout=30.0) as client:
+        token = (cfg.get("token") or "")
+        async with SubsonicClient(url, SubsonicAuth(user=username, password=password, api_key=token), timeout=30.0) as client:
             ok = await client.ping()
             if not ok:
                 raise RuntimeError("ping failed — неверный логин/пароль или недоступный сервер")
