@@ -40,9 +40,8 @@ class SubsonicAuth:
         api_key = (self.api_key or "").strip()
         if api_key:
             # OpenSubsonic API key auth (Navidrome 0.65+): revocable per-client key.
+            # Do not send u/t/s/p together with apiKey (Navidrome rejects mixed auth).
             params["apiKey"] = api_key
-            if self.user:
-                params["u"] = self.user
         else:
             params["u"] = self.user
             salt = secrets.token_hex(6)
