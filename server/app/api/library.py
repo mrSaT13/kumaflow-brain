@@ -35,14 +35,15 @@ def _server_similar_songs(seed_external_id: str, count: int = 20) -> list[dict] 
         except Exception:
             cfg = {}
     url, user, password = (cfg.get("url") or ""), (cfg.get("user") or ""), (cfg.get("password") or "")
-    if not url or not user or seed_external_id.startswith(("disk:", "demo-")):
+    token = (cfg.get("token") or "")
+    if not url or (not user and not token) or seed_external_id.startswith(("disk:", "demo-")):
         return None
     import asyncio
 
     from app.services.navidrome.client import SubsonicAuth, SubsonicClient
 
     async def _go() -> list[dict]:
-        async with SubsonicClient(url, SubsonicAuth(user=user, password=password), timeout=8.0) as client:
+        async with SubsonicClient(url, SubsonicAuth(user=user, password=password, api_key=token), timeout=8.0) as client:
             return await client.get_similar_songs2(seed_external_id, count=count)
 
     try:

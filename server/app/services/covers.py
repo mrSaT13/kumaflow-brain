@@ -287,7 +287,8 @@ async def prefetch_artist_covers(artist_ids: list[str]) -> int:
     password = cfg.get("password") or ""
     if not url or not user:
         return 0
-    auth = SubsonicAuth(user=user, password=password)
+    token = (cfg.get("token") or "")
+    auth = SubsonicAuth(user=user, password=password, api_key=token)
 
     async with SubsonicClient(url, auth) as client:
         sem = asyncio.Semaphore(4)

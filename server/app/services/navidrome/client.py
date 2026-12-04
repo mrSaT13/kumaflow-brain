@@ -27,22 +27,30 @@ class SubsonicError(RuntimeError):
 
 @dataclass
 class SubsonicAuth:
-    user: str
-    password: str
+    user: str = ""
+    password: str = ""
+    api_key: str = ""
 
     def params(self, extra: Mapping[str, Any] | None = None) -> dict[str, Any]:
         params: dict[str, Any] = {
-            "u": self.user,
             "v": SUBSONIC_API_VERSION,
             "c": CLIENT_NAME,
             "f": "json",
         }
-        salt = secrets.token_hex(6)
-        token = hashlib.md5(
-            f"{self.password}{salt}".encode("utf-8")
-        ).hexdigest()
-        params["t"] = token
-        params["s"] = salt
+        api_key = (self.api_key or "").strip()
+        if api_key:
+            # OpenSubsonic API key auth (Navidrome 0.65+): revocable per-client key.
+            params["apiKey"] = api_key
+            if self.user:
+                params["u"] = self.user
+        else:
+            params["u"] = self.user
+            salt = secrets.token_hex(6)
+            token = hashlib.md5(
+                f"{self.password}{salt}".encode("utf-8")
+            ).hexdigest()
+            params["t"] = token
+            params["s"] = salt
         if extra:
             for k, v in extra.items():
                 if v is None:

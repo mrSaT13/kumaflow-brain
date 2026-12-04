@@ -68,7 +68,8 @@ def push_playlist_to_navidrome(db, playlist_id: str) -> dict:
         pass
 
     async def _push() -> str:
-        async with SubsonicClient(url, SubsonicAuth(user=user, password=password), timeout=60.0) as client:
+        token = (cfg.get("token") or "")
+        async with SubsonicClient(url, SubsonicAuth(user=user, password=password, api_key=token), timeout=60.0) as client:
             if _pl_ext:
                 try:
                     await client.delete_playlist(_pl_ext)
