@@ -123,8 +123,8 @@ def _auth_params(user: str, password: str) -> dict[str, str]:
 
 
 def get_cover(cover_id: str, size: int = 300, cfg: dict | None = None) -> bytes | None:
-    """Синхронная версия (для API proxy). Кэширует per-size, валидирует magic bytes."""
-    # пробуем size-specific, затем legacy без size
+    """Проксировать обложку (для API proxy). Храним per-size, валидим magic bytes."""
+    # Сначала size-specific, потом legacy без size
     for cand in (_path_for(cover_id, size), _path_for(cover_id)):
         if cand.exists():
             try:
@@ -133,7 +133,7 @@ def get_cover(cover_id: str, size: int = 300, cfg: dict | None = None) -> bytes 
                     cand.unlink(missing_ok=True)
                     continue
                 try:
-                    cand.touch()  # LRU: часто открываемые не сносит GC
+                    cand.touch()  # LRU: чистка старых по mtime GC
                 except Exception:
                     pass
                 return data
@@ -143,10 +143,19 @@ def get_cover(cover_id: str, size: int = 300, cfg: dict | None = None) -> bytes 
         cfg = _load_cfg()
     url = (cfg.get("url") or "").rstrip("/")
     user = (cfg.get("user") or "").strip()
-    password = cfg.get("password") or ""
-    if not url or not user:
+    password = (cfg.get("password") or "")
+    token = (cfg.get("token") or "").strip()
+    if not url or (not user and not token):
         return None
-    params = _auth_params(user, password)
+    params = {
+        "v": "1.16.1",
+        "c": "KumaFlowBrain",
+        "f": "json",
+    }
+    if token:
+        params["apiKey"] = token
+    else:
+        params.update(_auth_params(user, password))
     params.update({"id": cover_id, "size": str(size)})
     try:
         r = httpx.get(f"{url}/rest/getCoverArt", params=params, timeout=20.0)
