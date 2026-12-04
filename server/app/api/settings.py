@@ -252,9 +252,8 @@ async def test_media_server(payload: dict | None = None, db: Session = Depends(g
             "f": "json",
         }
         if token:
+            # Navidrome rejects mixed auth mechanisms; send only apiKey.
             params["apiKey"] = token
-            if user:
-                params["u"] = user
         else:
             salt = secrets.token_hex(6)
             tok = hashlib.md5(f"{password}{salt}".encode()).hexdigest()
