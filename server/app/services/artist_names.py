@@ -85,9 +85,17 @@ def load_bans(db, user_id: str) -> tuple[set[str], set[str]]:
     names: set[str] = set()
     ids: set[str] = set()
     try:
+        from datetime import datetime
+
         from app.db.models import ArtistBan as _AB
 
-        rows = db.query(_AB).filter_by(user_id=user_id).all()
+        now = datetime.utcnow()
+        rows = (
+            db.query(_AB)
+            .filter_by(user_id=user_id)
+            .filter((_AB.expires_at.is_(None)) | (_AB.expires_at > now))
+            .all()
+        )
     except Exception:
         return names, ids
     for r in rows or []:
