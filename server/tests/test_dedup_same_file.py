@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta
 
 from app.db.database import SessionLocal
-from app.db.models import MediaServer, Track, TrackFeatures
+from app.db.models import Album, Artist, MediaServer, Track, TrackFeatures
 from app.services.dedup import (
     _norm_file_path,
     find_path_duplicate_groups,
@@ -138,3 +138,52 @@ def test_reconcile_merges_stale_id_by_exact_metadata_when_path_missing():
     result = reconcile_navidrome_snapshot(session, server_id, {"new-id"}, dry_run=False)
     assert result["merged"] == 1
     assert session.query(Track).filter_by(server_id=server_id).count() == 1
+
+
+def test_reconcile_prunes_unreferenced_stale_albums_and_artists():
+    session = SessionLocal()
+    server_id = "server-catalog-prune"
+    session.add(MediaServer(id=server_id, type="navidrome", name="Navidrome", url="http://music.invalid", enabled=True))
+
+    current = _track("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", server_id, "track-current", "Song")
+    current.album_external_id = "album-current"
+    current.artist_external_id = "artist-current"
+
+    stale_album = Album(
+        id="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", server_id=server_id,
+        external_id="album-stale", title="Old album",
+    )
+    stale_artist = Artist(
+        id="cccccccc-cccc-cccc-cccc-cccccccccccc", server_id=server_id,
+        external_id="artist-stale", name="Old artist",
+    )
+    current_album = Album(
+        id="dddddddd-dddd-dddd-dddd-dddddddddddd", server_id=server_id,
+        external_id="album-current", title="Current album",
+    )
+    current_artist = Artist(
+        id="eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee", server_id=server_id,
+        external_id="artist-current", name="Current artist",
+    )
+    session.add_all([current, stale_album, stale_artist, current_album, current_artist])
+    session.commit()
+
+    preview = reconcile_navidrome_snapshot(
+        session, server_id, {"track-current"},
+        current_album_ids={"album-current"},
+        current_artist_ids={"artist-current"},
+        dry_run=True,
+    )
+    assert preview["stale_albums"] == 1
+    assert preview["stale_artists"] == 1
+
+    result = reconcile_navidrome_snapshot(
+        session, server_id, {"track-current"},
+        current_album_ids={"album-current"},
+        current_artist_ids={"artist-current"},
+        dry_run=False,
+    )
+    assert result["deleted_albums"] == 1
+    assert result["deleted_artists"] == 1
+    assert session.query(Album).filter_by(server_id=server_id).count() == 1
+    assert session.query(Artist).filter_by(server_id=server_id).count() == 1
