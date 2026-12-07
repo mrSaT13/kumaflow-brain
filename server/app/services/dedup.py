@@ -842,6 +842,135 @@ def find_path_duplicate_groups(
     return groups
 
 
+def _track_match_dict(track) -> dict:
+    return {
+        "id": str(getattr(track, "id", "") or ""),
+        "title": getattr(track, "title", None),
+        "artist_name": getattr(track, "artist_name", None),
+        "album_name": getattr(track, "album_name", None),
+        "duration_sec": getattr(track, "duration_sec", None),
+    }
+
+
+def reconcile_navidrome_snapshot(
+    db,
+    server_id: str,
+    current_external_ids: set[str] | list[str] | tuple[str, ...],
+    *,
+    dry_run: bool = True,
+) -> dict:
+    """Merge stale KumaFlow rows into the IDs returned by the current Navidrome scan.
+
+    The snapshot is trusted only for the supplied server. Stale Navidrome rows
+    are never deleted outright: they are merged into the current row so
+    features, history, likes, ratings, stats and playlists survive.
+    """
+    current_ids = {str(item) for item in (current_external_ids or []) if item}
+    if not current_ids:
+        return {"ok": False, "error": "empty_snapshot", "merged": 0, "unmatched": 0}
+
+    rows = db.query(Track).filter(Track.server_id == server_id).all()
+
+    def _is_navidrome(track) -> bool:
+        return not is_local_source(str(getattr(track, "external_id", "") or ""))
+
+    current_rows = [
+        row for row in rows
+        if _is_navidrome(row) and str(getattr(row, "external_id", "") or "") in current_ids
+    ]
+    current_track_ids = {str(getattr(row, "id")) for row in current_rows}
+    stale_rows = [
+        row for row in rows
+        if _is_navidrome(row) and str(getattr(row, "external_id", "") or "") not in current_ids
+    ]
+
+    plan: list[dict] = []
+    scheduled_drops: set[str] = set()
+
+    # Same file path wins even when tags and external ids changed.
+    for group in find_path_duplicate_groups(
+        db,
+        preferred_ids=current_track_ids,
+        server_id=server_id,
+    ):
+        plan.append(group)
+        scheduled_drops.update(str(drop) for drop in group["drop_ids"])
+
+    # Fallback for stale rows without a usable path: conservative metadata only.
+    current_dicts = [(_track_match_dict(row), str(row.id)) for row in current_rows]
+    for stale in stale_rows:
+        stale_id = str(getattr(stale, "id"))
+        if stale_id in scheduled_drops:
+            continue
+        want = _track_match_dict(stale)
+        best_tier: str | None = None
+        best_keep: str | None = None
+        for candidate, keep_id in current_dicts:
+            tier = match_tier(want, candidate)
+            if tier not in AUTO_MERGE_TIERS:
+                continue
+            if best_tier is None or _TIER_RANK[tier] < _TIER_RANK[best_tier]:
+                best_tier, best_keep = tier, keep_id
+        if best_keep is None or best_tier is None:
+            continue
+        plan.append({
+            "key": f"{want.get('artist_name') or ''} — {want.get('title') or ''}",
+            "title": want.get("title"),
+            "artist_name": want.get("artist_name"),
+            "tier": best_tier,
+            "action": "merge_stale_external_id",
+            "keep_id": best_keep,
+            "drop_ids": [stale_id],
+            "drop_count": 1,
+        })
+        scheduled_drops.add(stale_id)
+
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "server_id": str(server_id),
+            "current": len(current_rows),
+            "stale": len(stale_rows),
+            "groups": len(plan),
+            "tracks_to_merge": sum(int(item.get("drop_count", 0)) for item in plan),
+            "unmatched": max(0, len(stale_rows) - len(scheduled_drops & {str(row.id) for row in stale_rows})),
+            "plan": plan,
+        }
+
+    merged = 0
+    failed = 0
+    for item in plan:
+        try:
+            res = merge_tracks(db, str(item["keep_id"]), [str(x) for x in item["drop_ids"]])
+            if res.get("ok"):
+                merged += int(res.get("merged", 0))
+        except Exception as exc:  # noqa: BLE001 — one bad pair must not kill the scan
+            failed += 1
+            logger.warning("navidrome snapshot merge {} failed: {}", item.get("key"), exc)
+            db.rollback()
+
+    remaining = 0
+    try:
+        for row in db.query(Track).filter(Track.server_id == server_id).all():
+            if _is_navidrome(row) and str(getattr(row, "external_id", "") or "") not in current_ids:
+                remaining += 1
+    except Exception as exc:  # noqa: BLE001 — reconcile is best-effort
+        logger.warning("navidrome stale count failed: {}", exc)
+
+    return {
+        "ok": True,
+        "dry_run": False,
+        "server_id": str(server_id),
+        "current": len(current_rows),
+        "stale": len(stale_rows),
+        "groups": len(plan),
+        "merged": merged,
+        "failed": failed,
+        "remaining_stale": remaining,
+    }
+
+
 def recannonicalize(db, dry_run: bool = True, limit_groups: int = 10000) -> dict:
     """Пересобрать канонические треки в пользу Navidrome (repair, не только plan).
 

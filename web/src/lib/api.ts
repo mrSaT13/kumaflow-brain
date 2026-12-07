@@ -385,6 +385,7 @@ export const api = {
   }>(`/api/analysis/cold-start?n=${n}`),
 
   startLibraryScan: () => http<{ queued: boolean; run_id: string }>(`/api/scan/library`, { method: "POST" }),
+  startReconcile: () => http<{ queued: boolean; run_id: string }>(`/api/scan/reconcile`, { method: "POST" }),
   startAnalysis: (limit = 0, force = false) => http<{ queued: boolean; run_id: string }>(`/api/scan/analysis${limit || force ? `?limit=${limit}${force ? "&force=true" : ""}` : ""}`, { method: "POST" }),
   startLyrics: () => http<{ queued: boolean; run_id: string }>(`/api/scan/lyrics`, { method: "POST" }),
   startClusters: () => http<{ queued: boolean; run_id: string }>(`/api/scan/clusters`, { method: "POST" }),

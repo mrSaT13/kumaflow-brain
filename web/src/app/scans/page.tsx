@@ -2,7 +2,7 @@
 
 import useSWR from "swr";
 import { useEffect, useRef, useState } from "react";
-import { Activity, AudioWaveform, FileText, RefreshCw, Sparkles, XCircle, Zap, Trash2, Play } from "lucide-react";
+import { Activity, AudioWaveform, FileText, GitMerge, RefreshCw, Sparkles, XCircle, Zap, Trash2, Play } from "lucide-react";
 import { Badge, Button, Card, EmptyState, PageHeader, Section } from "@/components/ui";
 import { useConfirm } from "@/components/dialog";
 import { useToast, fmtErr } from "@/components/toasts";
@@ -101,10 +101,11 @@ export default function ScansPage() {
     }
   }
 
-  async function start(kind: "library" | "analysis" | "lyrics" | "clusters" | "smart" | "sonar") {
+  async function start(kind: "library" | "reconcile" | "analysis" | "lyrics" | "clusters" | "smart" | "sonar") {
     try {
       let res: { run_id: string };
       if (kind === "library") res = await api.startLibraryScan();
+      else if (kind === "reconcile") res = await api.startReconcile();
       else if (kind === "analysis") res = await api.startAnalysis();
       else if (kind === "lyrics") res = await api.startLyrics();
       else if (kind === "smart") res = await api.startSmart();
@@ -165,6 +166,9 @@ export default function ScansPage() {
               <>
             <Button variant="ghost" onClick={() => start("library")}>
               <RefreshCw className="w-4 h-4" /> Библиотека
+            </Button>
+            <Button variant="ghost" onClick={() => start("reconcile")} title="Сшить старые и новые ID Navidrome в один трек">
+              <GitMerge className="w-4 h-4" /> Сверка ID
             </Button>
             <Button variant="ghost" onClick={() => start("analysis")}>
               <Sparkles className="w-4 h-4" /> Sonic

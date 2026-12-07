@@ -578,6 +578,7 @@ def library_scan(run_id: str, *args, **kwargs) -> dict:
             from app.services.navidrome.client import SubsonicClient, SubsonicAuth
 
             auth = SubsonicAuth(user=user, password=password, api_key=(get_media_server_config(db).get('token') or ''))
+            seen_navidrome_ids: set[str] = set()
 
             async def _do_fetch():
                 artists_cnt = albums_cnt = tracks_cnt = 0
@@ -662,6 +663,7 @@ def library_scan(run_id: str, *args, **kwargs) -> dict:
                             sid = s.get("id")
                             if not sid:
                                 continue
+                            seen_navidrome_ids.add(str(sid))
                             aid = s.get("artistId") or base_aid
                             aname = s.get("artist") or base_aname
                             await _ensure_artist(aid, aname)
@@ -834,6 +836,7 @@ def library_scan(run_id: str, *args, **kwargs) -> dict:
                                 sid = s.get("id")
                                 if not sid:
                                     continue
+                                seen_navidrome_ids.add(str(sid))
                                 with session_scope() as db2:
                                     from sqlalchemy.exc import IntegrityError
                                     try:
@@ -918,6 +921,31 @@ def library_scan(run_id: str, *args, **kwargs) -> dict:
                             "artists": disk["artists"], "albums": disk["albums"],
                             "mode": "disk", "navidrome_error": str(e_navi)}
                 raise
+
+            # Сверка старых ID с текущим снимком Navidrome. Старые записи не
+            # удаляются: они сшиваются с актуальной записью, чтобы сохранить
+            # features, историю, лайки, плейлисты и статистику.
+            if seen_navidrome_ids:
+                try:
+                    from app.services import dedup as _dd
+
+                    with session_scope() as db3:
+                        _rec = _dd.reconcile_navidrome_snapshot(
+                            db3,
+                            str(server_row.id),
+                            seen_navidrome_ids,
+                            dry_run=False,
+                        )
+                    if _rec.get("merged"):
+                        _append_log(
+                            run_id, "info",
+                            f"Сверка ID Navidrome:_current {_rec.get('current', 0)}, "
+                            f"старых {_rec.get('stale', 0)}, сшито {_rec['merged']}, "
+                            f"групп {_rec.get('groups', 0)}, осталось без пары {_rec.get('remaining_stale', 0)}",
+                        )
+                except Exception as e_rc:  # noqa: BLE001 — сверка не роняет сканирование
+                    _append_log(run_id, "warn", f"Сверка ID Navidrome пропущена: {e_rc}")
+
             if disk["tracks"] > 0:
                 _append_log(run_id, "info", f"Дополнительно с диска: треков {disk['tracks']}, альбомов {disk['albums']}")
             # автослияние точных дублей (если включено в Библиотеке → чекбокс)
@@ -962,6 +990,138 @@ def library_scan(run_id: str, *args, **kwargs) -> dict:
                                str(e)[:300], link="/scans")
         except Exception:
             pass
+        return {"status": "failure", "error": str(e)}
+
+
+def navidrome_reconcile(run_id: str, *args, **kwargs) -> dict:
+    """Сверка базы KumaFlow с текущим снимком Navidrome.
+
+    Получает актуальные ID Navidrome, затем сшивает старые записи с новыми
+    через ``reconcile_navidrome_snapshot``. Прогресс и логи идут в ScanRun,
+    поэтому задача видна в «Задачи и логи» так же, как sonic-анализ.
+    """
+    _append_log(run_id, "info", "Сверка ID Navidrome запущена")
+    try:
+        import asyncio
+        from app.services.media_server import get_media_server_config, is_real_config
+        from app.services.navidrome.client import SubsonicAuth, SubsonicClient
+
+        with session_scope() as db:
+            run = db.get(ScanRun, run_id)
+            if not run:
+                return {"status": "no run"}
+            cfg = get_media_server_config(db)
+            if not is_real_config(cfg):
+                raise RuntimeError("Navidrome не настроен в Настройки → Медиа-сервер")
+            from app.services.media_server import ensure_media_server_row
+
+            server = ensure_media_server_row(db, cfg)
+            server_id = str(server.id)
+            url = str(cfg.get("url") or "").rstrip("/")
+            user = str(cfg.get("user") or "").strip()
+            password = str(cfg.get("password") or "")
+            token = str(cfg.get("token") or cfg.get("api_key") or "").strip()
+
+        auth = SubsonicAuth(user=user, password=password, api_key=token)
+        current_ids: set[str] = set()
+
+        def _progress(done: int, total: int) -> None:
+            try:
+                with session_scope() as db2:
+                    r2 = db2.get(ScanRun, run_id)
+                    if r2:
+                        r2.total_items = total
+                        r2.processed_items = done
+            except Exception:
+                pass
+
+        async def _collect_snapshot():
+            async with SubsonicClient(url, auth, timeout=120.0) as client:
+                if not await client.ping():
+                    raise RuntimeError("ping failed — проверьте URL/логин/пароль/токен Navidrome")
+                albums: list = []
+                page_size = 500
+                offset = 0
+                seen_album_ids: set[str] = set()
+                while True:
+                    if _is_cancelled(run_id):
+                        raise RuntimeError("Отменено пользователем")
+                    page = await client.get_album_list2(type_="alphabeticalByName", size=page_size, offset=offset)
+                    if not page:
+                        break
+                    incoming = {
+                        str(alb.get("id"))
+                        for alb in page
+                        if isinstance(alb, dict) and alb.get("id")
+                    }
+                    if not incoming or incoming.issubset(seen_album_ids):
+                        break
+                    seen_album_ids.update(incoming)
+                    albums.extend(page)
+                    offset += len(page)
+                    if (offset // page_size) % 4 == 0:
+                        _append_log(run_id, "info", f"Получено альбомов: {len(albums)}…")
+
+                artists: list = []
+                if not albums:
+                    artists = await client.get_artists()
+                    if artists:
+                        albums = []
+                        for art in artists:
+                            aid = art.get("id")
+                            if not aid:
+                                continue
+                            detail = await client.get_artist(str(aid))
+                            albums.extend(detail.get("album") or [])
+
+                total = max(1, len(albums))
+                _progress(0, total)
+                for idx, alb in enumerate(albums):
+                    if _is_cancelled(run_id):
+                        raise RuntimeError("Отменено пользователем")
+                    alid = alb.get("id") if isinstance(alb, dict) else None
+                    if alid:
+                        detail = await client.get_album(str(alid))
+                        for song in detail.get("song") or []:
+                            sid = song.get("id") if isinstance(song, dict) else None
+                            if sid:
+                                current_ids.add(str(sid))
+                    if idx % 25 == 0 or idx + 1 == total:
+                        _progress(idx + 1, total)
+                _append_log(run_id, "info", f"Текущих ID Navidrome: {len(current_ids)}")
+                return total
+
+        total = asyncio.run(_collect_snapshot())
+
+        if not current_ids:
+            raise RuntimeError("Navidrome вернул пустой снимок — сверка пропущена")
+
+        from app.services import dedup as _dd
+
+        with session_scope() as db2:
+            result = _dd.reconcile_navidrome_snapshot(
+                db2,
+                server_id,
+                current_ids,
+                dry_run=False,
+            )
+
+        _progress(total, total)
+        _append_log(
+            run_id, "info",
+            f"Сверка завершена: текущих {result.get('current', 0)}, "
+            f"старых {result.get('stale', 0)}, групп {result.get('groups', 0)}, "
+            f"сшито {result.get('merged', 0)}, без пары {result.get('remaining_stale', 0)}",
+        )
+        _finish_run(run_id, "success")
+        return {"status": "success", **result}
+    except Exception as e:  # noqa: BLE001
+        if "Отменено пользователем" in str(e) or _is_cancelled(run_id):
+            _append_log(run_id, "warn", "Сверка отменена пользователем")
+            return {"status": "failure", "error": "Отменено пользователем"}
+        logger.exception("navidrome_reconcile failed: {}", e)
+        _append_log(run_id, "error", str(e))
+        _finish_run(run_id, "failure", str(e))
         return {"status": "failure", "error": str(e)}
 
 

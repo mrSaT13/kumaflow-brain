@@ -42,6 +42,7 @@ export function fmtNumber(n?: number | null) {
 
 export const PHASE_LABELS: Record<string, string> = {
   library: "Сканирование библиотеки",
+  navidrome_reconcile: "Сверка ID Navidrome",
   analysis: "Sonic-анализ",
   lyrics: "Тексты и AI-настроение",
   clusters: "Кластеризация",
