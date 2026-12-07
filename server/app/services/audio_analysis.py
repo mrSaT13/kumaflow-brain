@@ -112,6 +112,24 @@ def _auth_params(user: str, password: str, token: str) -> dict[str, str]:
     return params
 
 
+def _probe_get_song(url: str, params: dict[str, str]) -> tuple[str, str]:
+    """Check the same track id through getSong; return only safe error codes."""
+    try:
+        r = httpx.get(f"{url}/rest/getSong.view", params=params, timeout=15.0)
+        payload = r.json()
+        resp = payload.get("subsonic-response") or {}
+        err = resp.get("error") or {}
+        code = err.get("code")
+        status = resp.get("status")
+        return (
+            str(code) if code is not None and str(code).isdigit() else "none",
+            str(status) if status else "none",
+        )
+    except Exception:
+        # Never echo a server body, signed URL, or other secrets.
+        return "unavailable", "unavailable"
+
+
 def download_from_navidrome(external_id: str, cfg: dict[str, Any]) -> Path:
     """Скачать трек через Subsonic download во временный файл. Возвращает путь."""
     url = (cfg.get("url") or "").rstrip("/")
@@ -142,6 +160,13 @@ def download_from_navidrome(external_id: str, cfg: dict[str, Any]) -> Path:
                             detail += f"; subsonic_error_code={code}"
                         if status:
                             detail += f"; subsonic_status={status}"
+                        # Track ids are not credentials. This distinguishes
+                        # a stale/invisible id from a download-endpoint issue.
+                        detail += f"; track_external_id={external_id}"
+                        if str(code) == "70":
+                            song_code, song_status = _probe_get_song(url, params)
+                            detail += f"; get_song_code={song_code}"
+                            detail += f"; get_song_status={song_status}"
                     except Exception:
                         # Keep diagnostics safe and backward-compatible: never
                         # echo a server body, signed URL, or other secrets.
