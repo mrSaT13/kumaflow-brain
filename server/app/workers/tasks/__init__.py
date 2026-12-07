@@ -26,6 +26,38 @@ from app.services.genre_canon import canon_genre as _canon_genre
 
 logger = get_logger("workers.tasks")
 
+
+def _remember_resolved_navidrome_id(old_id: str, new_id: str) -> None:
+    """Persist a refreshed Navidrome track id without duplicating the track."""
+    old_id = str(old_id or "")
+    new_id = str(new_id or "")
+    if not old_id or not new_id or old_id == new_id:
+        return
+    with session_scope() as db:
+        old_rows = db.query(Track).filter(Track.external_id == old_id).all()
+        if not old_rows:
+            return
+        keep = old_rows[0]
+        twin = db.query(Track).filter(
+            Track.external_id == new_id, Track.id != keep.id
+        ).first()
+        keep.external_id = new_id
+        db.flush()
+        if twin is not None:
+            try:
+                from app.services.dedup import merge_tracks
+
+                merge_tracks(db, str(keep.id), [str(twin.id)])
+            except Exception as merge_exc:
+                logger.warning("stale id twin merge failed: {}", merge_exc)
+                db.rollback()
+                return
+        for extra in old_rows[1:]:
+            db.delete(extra)
+        db.commit()
+    logger.info("external id refreshed: old={} new={}", old_id, new_id)
+
+
 # Ретеншн Daily: сколько последних KumaFlow Daily храним на юзера.
 # Остальные (с прошедшими датами) удаляем вместе с треками, иначе +1 в день.
 DAILY_KEEP = 7
@@ -1079,7 +1111,13 @@ def sonic_analysis(run_id: str, *args, **kwargs) -> dict:
                             raise RuntimeError("нет external_id и нет локального файла")
                         if str(ext_id).startswith("disk:"):
                             raise RuntimeError(f"локальный файл не найден: {tpath} (проверьте MUSIC_DIR/volumes)")
-                        _src = aa.download_from_navidrome(ext_id, cfg)
+                        _src = aa.download_from_navidrome(
+                            ext_id, cfg,
+                            title=title,
+                            artist=artist,
+                            duration_sec=dur,
+                            on_id_resolved=_remember_resolved_navidrome_id,
+                        )
                         _tmp = Path(_src)
                         try:
                             _feats = aa.analyze_file(_src, sample_seconds=sample_seconds, track_duration_sec=dur)
@@ -1595,7 +1633,14 @@ def analyze_single(run_id: str, track_id: str) -> dict:
         else:
             if not ext_id or ext_id.startswith("disk:"):
                 raise RuntimeError("Локальный файл не найден (проверьте MUSIC_DIR/volumes)")
-            src = aa.download_from_navidrome(ext_id, cfg)
+            src = aa.download_from_navidrome(
+                ext_id, cfg,
+                title=t.title or "",
+                artist=t.artist_name or "",
+                album=t.album_name or "",
+                duration_sec=dur,
+                on_id_resolved=_remember_resolved_navidrome_id,
+            )
             tmp_to_clean = Path(src)
         feats = aa.analyze_file(src, sample_seconds=sample_seconds, track_duration_sec=dur)
         with session_scope() as db:
@@ -2126,7 +2171,14 @@ def clap_embed_audio(*args, **kwargs):
                     _src = _local
                     _tmp = None
                 elif t.external_id and not str(t.external_id).startswith("disk:"):
-                    _src = aa.download_from_navidrome(t.external_id, cfg)
+                    _src = aa.download_from_navidrome(
+                        t.external_id, cfg,
+                        title=t.title or "",
+                        artist=t.artist_name or "",
+                        album=t.album_name or "",
+                        duration_sec=t.duration_sec,
+                        on_id_resolved=_remember_resolved_navidrome_id,
+                    )
                     _tmp = Path(_src)
                 else:
                     continue
@@ -2220,7 +2272,14 @@ def sonar_enroll(*args, **kwargs) -> dict:
                     if _local is not None:
                         src = _local
                     elif ext_id and not str(ext_id).startswith("disk:"):
-                        src = aa.download_from_navidrome(ext_id, cfg)
+                        src = aa.download_from_navidrome(
+                            ext_id, cfg,
+                            title=getattr(t, "title", "") or "",
+                            artist=getattr(t, "artist_name", "") or "",
+                            album=getattr(t, "album_name", "") or "",
+                            duration_sec=getattr(t, "duration_sec", None),
+                            on_id_resolved=_remember_resolved_navidrome_id,
+                        )
                         _tmp = _Path(src)
                     else:
                         skipped += 1

@@ -25,11 +25,12 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import secrets
 import tempfile
 import warnings as _warnings
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 
@@ -130,14 +131,87 @@ def _probe_get_song(url: str, params: dict[str, str]) -> tuple[str, str]:
         return "unavailable", "unavailable"
 
 
-def download_from_navidrome(external_id: str, cfg: dict[str, Any]) -> Path:
-    """Скачать трек через Subsonic download во временный файл. Возвращает путь."""
-    url = (cfg.get("url") or "").rstrip("/")
-    user = (cfg.get("user") or "").strip()
-    token = (cfg.get("token") or "").strip()
-    if not url or (not user and not token):
-        raise RuntimeError("Navidrome не настроен (url/user/token) — не скачать аудио")
-    params = _auth_params(user, cfg.get("password") or "", token)
+def _norm_meta(value: Any) -> str:
+    return re.sub(r"\W+", " ", str(value or "").lower()).strip()
+
+
+def _resolve_id_by_search3(
+    url: str,
+    params: dict[str, str],
+    title: str,
+    artist: str,
+    album: str,
+    duration_sec: Any,
+) -> str | None:
+    """Find the current track id by metadata after a Navidrome rescan.
+
+    Returns only an id or None. Never logs query params, auth, or response body.
+    """
+    if not title:
+        return None
+    query = dict(params)
+    query.pop("id", None)
+    query.update({
+        "query": title[:200],
+        "songCount": "100",
+        "albumCount": "0",
+        "artistCount": "0",
+    })
+    try:
+        r = httpx.get(f"{url}/rest/search3.view", params=query, timeout=15.0)
+        payload = r.json()
+        songs = (
+            ((payload.get("subsonic-response") or {}).get("searchResult2") or {})
+            .get("song") or []
+        )
+    except Exception:
+        return None
+
+    want_title = _norm_meta(title)
+    want_artist = _norm_meta(artist)
+    want_album = _norm_meta(album)
+    try:
+        want_duration = int(float(duration_sec)) if duration_sec else None
+    except (TypeError, ValueError):
+        want_duration = None
+
+    scored: list[tuple[int, str]] = []
+    for song in songs:
+        if not isinstance(song, dict):
+            continue
+        sid = str(song.get("id") or "")
+        if not sid or _norm_meta(song.get("title")) != want_title:
+            continue
+
+        score = 10  # exact title already matched
+        artist_ok = bool(want_artist) and _norm_meta(song.get("artist")) == want_artist
+        album_ok = bool(want_album) and _norm_meta(song.get("album")) == want_album
+        duration_ok = False
+        if want_duration:
+            try:
+                delta = abs(int(float(song.get("duration"))) - want_duration)
+                duration_ok = delta <= 5
+                if delta <= 2:
+                    score += 2
+                elif duration_ok:
+                    score += 1
+            except (TypeError, ValueError):
+                pass
+
+        if artist_ok:
+            score += 3
+        elif album_ok and duration_ok:
+            score += 2
+        else:
+            continue
+        scored.append((score, sid))
+
+    return max(scored)[1] if scored else None
+
+
+def _download_once(external_id: str, url: str, base_params: dict[str, str]) -> Path:
+    """Single Subsonic download attempt into a temporary file."""
+    params = dict(base_params)
     params["id"] = external_id
     target = f"{url}/rest/download"
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".audio")
@@ -188,6 +262,57 @@ def download_from_navidrome(external_id: str, cfg: dict[str, Any]) -> Path:
         except OSError:
             pass
         raise
+
+
+def download_from_navidrome(
+    external_id: str,
+    cfg: dict[str, Any],
+    *,
+    title: str = "",
+    artist: str = "",
+    album: str = "",
+    duration_sec: Any = None,
+    on_id_resolved: Callable[[str, str], None] | None = None,
+) -> Path:
+    """Download audio, self-healing stale ids after a media-server rescan.
+
+    A `code=70` response means "requested data not found" — often an old
+    external_id after a library rescan. When metadata is supplied, try to
+    resolve the current id via search3, persist it through the callback, and
+    retry once. No auth, raw response, or secret is ever logged.
+    """
+    url = (cfg.get("url") or "").rstrip("/")
+    user = (cfg.get("user") or "").strip()
+    token = (cfg.get("token") or "").strip()
+    if not url or (not user and not token):
+        raise RuntimeError("Navidrome не настроен (url/user/token) — не скачать аудио")
+    base_params = _auth_params(user, cfg.get("password") or "", token)
+
+    try:
+        return _download_once(external_id, url, base_params)
+    except RuntimeError as exc:
+        message = str(exc)
+        if "subsonic_error_code=70" not in message or not title:
+            raise
+
+        new_id = _resolve_id_by_search3(
+            url, base_params, title, artist, album, duration_sec
+        )
+        if not new_id or new_id == external_id:
+            raise
+
+        if on_id_resolved is not None:
+            try:
+                on_id_resolved(external_id, new_id)
+            except Exception as cb_exc:
+                logger.warning("stale id callback failed: {}", cb_exc)
+
+        logger.info(
+            "stale external id resolved: old={} new={}",
+            external_id, new_id,
+        )
+        # One retry only: a second failure is a real problem, not a stale id.
+        return _download_once(new_id, url, base_params)
 
 
 # ---------- загрузка аудио без audioread ----------
