@@ -248,15 +248,23 @@ def wave_continue(payload: dict, request: Request, db: Session = Depends(get_db)
 
         _eff = _wset.effective_settings(db, str(u.id),
                                         (payload or {}).get('settings'))
+        p = payload or {}
         result = _wave.wave_continue(
             db, str(u.id),
-            queue=list((payload or {}).get('queue') or []),
-            current_track_id=(payload or {}).get('current_track_id'),
-            count=int((payload or {}).get('count') or 20),
+            queue=list(p.get('queue') or []),
+            current_track_id=p.get('current_track_id') or p.get('currentTrackId'),
+            count=int(p.get('count') or 20),
             settings=_eff,
-            exclude_ids=list((payload or {}).get('exclude_ids') or []),
-            recent_events=list((payload or {}).get('recent_events') or []),
-            ratings_delta=list((payload or {}).get('ratings_delta') or []),
+            exclude_ids=list(p.get('exclude_ids') or p.get('excludeIds') or []),
+            recent_events=list(p.get('recent_events') or p.get('recentEvents') or []),
+            ratings_delta=list(p.get('ratings_delta') or p.get('ratingsDelta') or []),
+            session_id=p.get('session_id') or p.get('sessionId'),
+            radio_session_id=p.get('radio_session_id') or p.get('radioSessionId'),
+            batch_id=p.get('batch_id') or p.get('batchId'),
+            event_id=p.get('event_id') or p.get('eventId'),
+            play_id=p.get('play_id') or p.get('playId'),
+            rebuild_reason=p.get('rebuild_reason') or p.get('rebuildReason'),
+            id_for_from=p.get('id_for_from') or p.get('idForFrom'),
         )
         # result может быть None — раньше он сразу шлёлся в **, и None бы
         # уронил бы ответ. Теперь проверяем до распаковки.

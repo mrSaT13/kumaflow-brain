@@ -41,18 +41,27 @@ def classify_outcome(
     action: str,
     position_sec: int | None,
     duration_sec: int | None,
+    listened_seconds: float | None = None,
 ) -> str:
     """Превратить событие плеера в исход рекомендации.
 
     action: play|complete|skip|replay|seek_back|abandon (+ отдельно like/dislike).
+    `listened_seconds`, when supplied, is more accurate than integer `position_sec`.
     """
     a = (action or "").strip().lower()
     if a in ("like", "favorite"):
         return "liked"
     if a in ("dislike", "ban"):
         return "disliked"
-    pos = max(0, int(position_sec or 0))
-    dur = int(duration_sec or 0)
+    listened_value = listened_seconds if listened_seconds is not None else position_sec
+    try:
+        pos = max(0, int(float(listened_value or 0)))
+    except (TypeError, ValueError):
+        pos = 0
+    try:
+        dur = max(0, int(float(duration_sec or 0)))
+    except (TypeError, ValueError):
+        dur = 0
     if a == "complete":
         return "completed"
     if a == "abandon":
@@ -73,6 +82,16 @@ def mark_served(
     tracks: list[dict[str, Any]],
     source: str,
     limit: int = 100,
+    session_id: str | None = None,
+    radio_session_id: str | None = None,
+    batch_id: str | None = None,
+    event_id: str | None = None,
+    play_id: str | None = None,
+    rendered_position: int | None = None,
+    score_breakdown: dict | None = None,
+    settings_snapshot: dict | None = None,
+    rebuild_reason: str | None = None,
+    id_for_from: str | None = None,
 ) -> int:
     """Записать факт выдачи треков. Возвращает число новых записей.
 
@@ -141,6 +160,26 @@ def mark_served(
                 rank=int(t.get("rank", idx)) if t.get("rank") is not None else idx,
                 served_at=now,
                 duration_sec=t.get("duration_sec"),
+                event_id=(t.get("event_id") or t.get("eventId") or event_id),
+                play_id=(t.get("play_id") or t.get("playId") or play_id),
+                session_id=(t.get("session_id") or t.get("sessionId") or session_id),
+                radio_session_id=(t.get("radio_session_id") or t.get("radioSessionId") or radio_session_id),
+                batch_id=(t.get("batch_id") or t.get("batchId") or batch_id),
+                rendered_position=(
+                    t.get("rendered_position")
+                    if t.get("rendered_position") is not None
+                    else t.get("renderedPosition")
+                    if t.get("renderedPosition") is not None
+                    else rendered_position
+                    if rendered_position is not None
+                    else int(t.get("rank", idx)) if t.get("rank") is not None else idx
+                ),
+                score_breakdown=(t.get("score_breakdown") or t.get("scoreBreakdown") or t.get("comp") or score_breakdown),
+                settings_snapshot=(t.get("settings_snapshot") or t.get("settingsSnapshot") or settings_snapshot),
+                rebuild_reason=(t.get("rebuild_reason") or t.get("rebuildReason") or rebuild_reason),
+                id_for_from=(t.get("id_for_from") or t.get("idForFrom") or id_for_from),
+                reason_code=(t.get("reason_code") or t.get("reasonCode")),
+                track_duration_sec=t.get("track_duration_sec") or t.get("duration_sec"),
             )
         )
         pending.add(tid)
@@ -163,6 +202,21 @@ def mark_outcome(
     action: str,
     position_sec: int | None = None,
     duration_sec: int | None = None,
+    listened_seconds: float | None = None,
+    end_position_sec: float | None = None,
+    track_duration_sec: float | None = None,
+    change_reason: str | None = None,
+    event_id: str | None = None,
+    play_id: str | None = None,
+    session_id: str | None = None,
+    radio_session_id: str | None = None,
+    batch_id: str | None = None,
+    rendered_position: int | None = None,
+    reason_code: str | None = None,
+    id_for_from: str | None = None,
+    rebuild_reason: str | None = None,
+    settings_snapshot: dict | None = None,
+    reason: str | None = None,  # accepted for compatibility; scorer reason stays intact
 ) -> bool:
     """Проставить исход по последнему открытому показу трека.
 
@@ -179,15 +233,52 @@ def mark_outcome(
     if not tid:
         return False
     if duration_sec is None:
+        duration_sec = track_duration_sec
+    if duration_sec is None:
         try:
             tr = db.get(_T, tid)
             duration_sec = tr.duration_sec if tr is not None else None
         except Exception:
             duration_sec = None
-    outcome = classify_outcome(action, position_sec, duration_sec)
+    outcome = classify_outcome(action, position_sec, duration_sec, listened_seconds=listened_seconds)
     fresh = _utcnow() - timedelta(hours=OPEN_PENDING_HOURS)
     a = (action or "").strip().lower()
     upgrade = a in ("like", "favorite", "dislike", "ban")
+
+    def _apply(row) -> None:
+        row.outcome = outcome
+        row.position_sec = position_sec
+        row.duration_sec = int(duration_sec) if duration_sec is not None else None
+        row.decided_at = _utcnow()
+        row.listened_seconds = listened_seconds
+        row.end_position_sec = end_position_sec
+        row.track_duration_sec = track_duration_sec if track_duration_sec is not None else duration_sec
+        if change_reason is not None:
+            row.change_reason = change_reason
+        if event_id is not None:
+            row.event_id = event_id
+        if play_id is not None:
+            row.play_id = play_id
+        if session_id is not None:
+            row.session_id = session_id
+        if radio_session_id is not None:
+            row.radio_session_id = radio_session_id
+        if batch_id is not None:
+            row.batch_id = batch_id
+        if rendered_position is not None:
+            try:
+                row.rendered_position = int(rendered_position)
+            except (TypeError, ValueError):
+                pass
+        if reason_code is not None:
+            row.reason_code = reason_code
+        if id_for_from is not None:
+            row.id_for_from = id_for_from
+        if rebuild_reason is not None:
+            row.rebuild_reason = rebuild_reason
+        if settings_snapshot is not None:
+            row.settings_snapshot = settings_snapshot
+
     try:
         q = (
             db.query(_RF)
@@ -209,24 +300,16 @@ def mark_outcome(
                 return False
             # уже тот же исход — нечего делать, но считаем успехом
             if row.outcome == outcome:
-                row.position_sec = position_sec
-                row.duration_sec = duration_sec
-                row.decided_at = _utcnow()
+                _apply(row)
                 db.commit()
                 return True
-            row.outcome = outcome
-            row.position_sec = position_sec
-            row.duration_sec = duration_sec
-            row.decided_at = _utcnow()
+            _apply(row)
             db.commit()
             return True
         row = q.order_by(_RF.served_at.desc()).first()
         if row is None:
             return False
-        row.outcome = outcome
-        row.position_sec = position_sec
-        row.duration_sec = duration_sec
-        row.decided_at = _utcnow()
+        _apply(row)
         db.commit()
         return True
     except Exception:

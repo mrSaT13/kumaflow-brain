@@ -640,8 +640,12 @@ def apply_delta(db, user_id: str, ratings_delta: list[dict] | None,
             if _t is None:
                 continue
             tid = str(_t.id)
-            norm_e.append({'track_id': tid, 'action': e.get('action'),
-                           'position_sec': e.get('position_sec')})
+            # Preserve additive telemetry; old events contain only track/action/position.
+            norm_event = dict(e)
+            norm_event['track_id'] = tid
+            norm_event['action'] = e.get('action')
+            norm_event['position_sec'] = e.get('position_sec')
+            norm_e.append(norm_event)
         if norm_e:
             from datetime import datetime as _dt
 
@@ -3681,7 +3685,14 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                   settings: dict | None = None,
                   exclude_ids: list[str] | None = None,
                   recent_events: list[dict] | None = None,
-                  ratings_delta: list[dict] | None = None) -> dict:
+                  ratings_delta: list[dict] | None = None,
+                  session_id: str | None = None,
+                  radio_session_id: str | None = None,
+                  batch_id: str | None = None,
+                  event_id: str | None = None,
+                  play_id: str | None = None,
+                  rebuild_reason: str | None = None,
+                  id_for_from: str | None = None) -> dict:
     """Главная функция: дельта -> сиды -> кандидаты -> скоринг -> следующие N."""
     from app.db.models import Track, TrackDislike
 
@@ -4250,10 +4261,14 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     for e in (recent_events or []):
         if not isinstance(e, dict):
             continue
-        tids = _resolve_ids(db, [str(e.get('track_id') or '')])
+        raw_tid = str(e.get('track_id') or e.get('trackId') or '')
+        tids = _resolve_ids(db, [raw_tid])
         if tids:
-            norm_events.append({'track_id': tids[0], 'action': e.get('action'),
-                               'position_sec': e.get('position_sec')})
+            norm_event = dict(e)
+            norm_event['track_id'] = tids[0]
+            norm_event['action'] = e.get('action')
+            norm_event['position_sec'] = e.get('position_sec')
+            norm_events.append(norm_event)
 
     # KMeans-кластеры сидов: кандидаты с той же «полки» библиотеки —
     # точнее попадание (бонус в скоринге). Нет кластеров — тихо пропускаем.
@@ -4754,7 +4769,18 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     try:
         from app.services import rec_feedback as _rfb
 
-        _rfb.mark_served(db, user_id, top, source="wave")
+        _rfb.mark_served(
+            db, user_id, top, source="wave",
+            session_id=session_id,
+            radio_session_id=radio_session_id,
+            batch_id=batch_id,
+            event_id=event_id,
+            play_id=play_id,
+            rendered_position=0,
+            settings_snapshot=dict(settings or {}),
+            rebuild_reason=rebuild_reason,
+            id_for_from=id_for_from,
+        )
     except Exception as e:
         try:
             from app.core.logging import get_logger as _gl
@@ -4767,8 +4793,9 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     _eff_target = MOOD_TARGETS.get(_eff_mood_norm or '') or None
     # Авто-пересборка: при заметном изменении вкуса/сессии сигнализируем клиенту
     # и поднимаем version волны, чтобы очередь перестроилась.
-    rebuild = False
-    rebuild_reason = None
+    requested_rebuild_reason = rebuild_reason
+    rebuild = bool(requested_rebuild_reason)
+    rebuild_reason = requested_rebuild_reason or None
     try:
         rd = [r for r in list(ratings_delta or []) if isinstance(r, dict)]
         revents = [e for e in list(recent_events or []) if isinstance(e, dict)]
@@ -4806,6 +4833,13 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                       ("severity", "consecutive_skips", "temp_banned_genres",
                        "warmth", "positive_streak")}
             if (drift.get("severity") or drift.get("warmth")) else None,
-            'rebuild': rebuild,
-            'rebuild_reason': rebuild_reason,
+            'rebuild': rebuild or bool(requested_rebuild_reason),
+            'rebuild_reason': rebuild_reason or requested_rebuild_reason,
+            'requested_rebuild_reason': requested_rebuild_reason,
+            'session_id': session_id,
+            'radio_session_id': radio_session_id,
+            'batch_id': batch_id,
+            'event_id': event_id,
+            'play_id': play_id,
+            'id_for_from': id_for_from,
             'profile_version': datetime.utcnow().isoformat() + 'Z'}

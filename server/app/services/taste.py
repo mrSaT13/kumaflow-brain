@@ -25,6 +25,7 @@
 """
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
 from datetime import datetime
 from typing import Any
@@ -35,6 +36,116 @@ from app.db.models import ArtistBan, Favorite, PlayEvent, PlayHistory, TasteArm,
 logger = get_logger("taste")
 
 ACTIONS = ("play", "complete", "skip", "replay", "seek_back", "abandon")
+
+# Point 1 telemetry helpers. All additive fields are optional; old clients keep working.
+def _pick(mapping: dict, *names: str, default: Any = None) -> Any:
+    for name in names:
+        value = mapping.get(name)
+        if value is not None:
+            return value
+    return default
+
+
+def _to_float(value: Any, default: float | None = None) -> float | None:
+    if value is None or value == "":
+        return default
+    try:
+        number = float(value)
+        if number != number or number in (float("inf"), float("-inf")):
+            return default
+        return number
+    except (TypeError, ValueError):
+        return default
+
+
+def _str(value: Any, max_len: int = 128) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text[:max_len] or None
+
+
+def _event_seconds(event: dict, *names: str) -> float | None:
+    value = _pick(event, *names)
+    return _to_float(value)
+
+
+def _event_timestamp(event: dict) -> datetime | None:
+    value = _pick(event, "event_timestamp", "eventTimestamp", "timestamp", "occurred_at", "occurredAt", "created_at", "createdAt")
+    return _parse_dt(value)
+
+
+_SENSITIVE_EVENT_KEY_RE = re.compile(
+    r"(authorization|oauth|cookie|token|secret|password|passwd|api.?key|private.?key|csrf|xsrf|"
+    r"sec.?websocket.?protocol|x.?yandex.*|signature|sign$|download.*key|key$|url$|urls$|signed.*url)",
+    re.I,
+)
+
+
+def _scrub_event(value: Any, key: str = "", depth: int = 0) -> Any:
+    """Keep an extra diagnostic copy, but don't persist obvious secrets."""
+    if depth > 8:
+        return None
+    if key and _SENSITIVE_EVENT_KEY_RE.search(str(key)):
+        return None
+    if isinstance(value, dict):
+        return {
+            str(k): _scrub_event(v, str(k), depth + 1)
+            for k, v in list(value.items())[:200]
+            if k and not _SENSITIVE_EVENT_KEY_RE.search(str(k))
+        }
+    if isinstance(value, list):
+        return [_scrub_event(item, key, depth + 1) for item in value[:100]]
+    return value
+
+
+def _feedback_provenance(event: dict) -> dict:
+    """Shared optional fields for recommendation outcomes (explicit ratings included)."""
+    track_duration_sec = _event_seconds(
+        event, "track_duration_sec", "track_duration", "trackDuration",
+        "trackLength", "trackLengthSeconds", "duration_sec", "duration",
+    )
+    return {
+        "listened_seconds": _event_seconds(
+            event, "listened_seconds", "listenedSeconds", "totalPlayedSeconds",
+            "total_played_seconds", "played_seconds", "playedSeconds",
+        ),
+        "end_position_sec": _event_seconds(
+            event, "end_position_sec", "end_position", "endPosition",
+            "endPositionSeconds", "end_position_seconds",
+        ),
+        "track_duration_sec": track_duration_sec,
+        "change_reason": _str(_pick(event, "change_reason", "changeReason", "changed_reason")),
+        "event_id": _str(_pick(event, "event_id", "eventId", "id")),
+        "play_id": _str(_pick(event, "play_id", "playId")),
+        "session_id": _str(_pick(event, "session_id", "sessionId")),
+        "radio_session_id": _str(_pick(event, "radio_session_id", "radioSessionId")),
+        "batch_id": _str(_pick(event, "batch_id", "batchId")),
+        "rendered_position": _pick(event, "rendered_position", "renderedPosition"),
+        "reason_code": _str(_pick(event, "reason_code", "reasonCode")),
+        "id_for_from": _str(_pick(event, "id_for_from", "idForFrom")),
+        "rebuild_reason": _str(_pick(event, "rebuild_reason", "rebuildReason")),
+        "settings_snapshot": _settings_snapshot(event),
+    }
+
+
+def _settings_snapshot(event: dict) -> dict | None:
+    value = _pick(event, "settings_snapshot", "settingsSnapshot", "settings")
+    if value is None:
+        value = {
+            k: event.get(k)
+            for k in (
+                "mood", "activity", "characteristic", "language", "country",
+                "settingDiversity", "settingMoodEnergy", "settingLanguage",
+                "setting_diversity", "setting_mood_energy", "setting_language",
+            )
+            if event.get(k) is not None
+        }
+    if not isinstance(value, dict) or not value:
+        return None
+    scrubbed = _scrub_event(value)
+    return scrubbed if isinstance(scrubbed, dict) else None
+
 
 # Источники полного синка вкусов (payload["source"]). Без поля = мобила
 # (старые сборки мобилы метку не шлют). Известные — mobile/desktop, остальные
@@ -139,7 +250,7 @@ def context_of(hour: int | None, dow: int | None) -> str:
 
 
 # Награды руки (порт mobile multi_armed_bandit).
-def action_reward(action: str, pos: int | None) -> float:
+def action_reward(action: str, pos: int | None, listened_seconds: float | None = None) -> float:
     if action == "replay":
         return 15.0
     # Явные оценки. Раньше для like/dislike не было ветки вообще — они
@@ -158,9 +269,11 @@ def action_reward(action: str, pos: int | None) -> float:
     if action == "complete":
         return 5.0
     if action == "play":
-        return 5.0 if (pos is not None and pos >= 180) else 0.0
+        listened = listened_seconds if listened_seconds is not None else pos
+        return 5.0 if (listened is not None and listened >= 180) else 0.0
     if action == "skip":
-        return -5.0 if (pos is not None and pos < 30) else -2.0
+        listened = listened_seconds if listened_seconds is not None else pos
+        return -5.0 if (listened is not None and listened < 30) else -2.0
     if action == "abandon":
         return -3.0
     return 0.0
@@ -168,7 +281,8 @@ def action_reward(action: str, pos: int | None) -> float:
 
 def update_taste_signals(db, user_id: str, track, action: str,
                          pos: int | None, hour: int | None,
-                         dow: int | None) -> None:
+                         dow: int | None,
+                         listened_seconds: float | None = None) -> None:
     """Часовые паттерны + руки бандита по событию плеера. Никогда не падает."""
     try:
         tid = str(getattr(track, "id", "") or "")
@@ -221,7 +335,7 @@ def update_taste_signals(db, user_id: str, track, action: str,
             except Exception:
                 pass
         # Руки бандита: артист + жанр + настроение в текущем контексте.
-        reward = action_reward(action, pos)
+        reward = action_reward(action, pos, listened_seconds=listened_seconds)
         ctx = context_of(hour, dow)
         _mood_name = ""
         try:
@@ -593,12 +707,21 @@ def record_events(db, user_id: str, events: list[dict], limit: int = 500) -> dic
                                  str(_t.external_id or "") or tid, tid)
             if db.query(Favorite).filter_by(user_id=user_id, track_id=tid).first() is None:
                 db.add(Favorite(user_id=user_id, track_id=tid))
-            update_taste_signals(db, user_id, _t, action, pos, _hour, _dow)
+            update_taste_signals(
+                db, user_id, _t, action, pos, _hour, _dow,
+                listened_seconds=_event_seconds(
+                    e, "listened_seconds", "listenedSeconds", "totalPlayedSeconds",
+                    "total_played_seconds", "played_seconds", "playedSeconds",
+                ),
+            )
             try:
                 from app.services import rec_feedback as _rfb
 
-                _rfb.mark_outcome(db, user_id, tid, "like", pos,
-                                  _t.duration_sec if _t else None)
+                _rfb.mark_outcome(
+                    db, user_id, tid, "like", pos,
+                    _t.duration_sec if _t else None,
+                    **_feedback_provenance(e),
+                )
             except Exception:
                 pass
             stored += 1
@@ -612,12 +735,21 @@ def record_events(db, user_id: str, events: list[dict], limit: int = 500) -> dic
             _an = (getattr(_t, "artist_name", "") or "").strip()
             if _maybe_autoban(db, user_id, _an or None):
                 auto_bans.append(_an)
-            update_taste_signals(db, user_id, _t, action, pos, _hour, _dow)
+            update_taste_signals(
+                db, user_id, _t, action, pos, _hour, _dow,
+                listened_seconds=_event_seconds(
+                    e, "listened_seconds", "listenedSeconds", "totalPlayedSeconds",
+                    "total_played_seconds", "played_seconds", "playedSeconds",
+                ),
+            )
             try:
                 from app.services import rec_feedback as _rfb2
 
-                _rfb2.mark_outcome(db, user_id, tid, "dislike", pos,
-                                   _t.duration_sec if _t else None)
+                _rfb2.mark_outcome(
+                    db, user_id, tid, "dislike", pos,
+                    _t.duration_sec if _t else None,
+                    **_feedback_provenance(e),
+                )
             except Exception:
                 pass
             stored += 1
@@ -625,17 +757,81 @@ def record_events(db, user_id: str, events: list[dict], limit: int = 500) -> dic
         if action not in ACTIONS:
             skipped += 1
             continue
-        db.add(PlayEvent(user_id=user_id, track_id=tid, action=action,
-                         position_sec=pos, hour=_hour,
-                         day_of_week=_dow))
-        update_taste_signals(db, user_id, _t, action, pos, _hour, _dow)
+        listened_seconds = _event_seconds(
+            e, "listened_seconds", "listenedSeconds", "totalPlayedSeconds",
+            "total_played_seconds", "played_seconds", "playedSeconds",
+        )
+        end_position_sec = _event_seconds(
+            e, "end_position_sec", "end_position", "endPosition",
+            "endPositionSeconds", "end_position_seconds",
+        )
+        track_duration_sec = _event_seconds(
+            e, "track_duration_sec", "track_duration", "trackDuration",
+            "trackDurationSeconds", "trackLength", "trackLengthSeconds", "track_length_seconds",
+            "duration_sec", "duration", "durationSeconds",
+        )
+        if track_duration_sec is None:
+            track_duration_ms = _to_float(_pick(e, "trackDurationMs", "track_duration_ms", "durationMs", "duration_ms"))
+            if track_duration_ms is not None:
+                track_duration_sec = track_duration_ms / 1000.0
+
+        event_id = _str(_pick(e, "event_id", "eventId", "id"))
+        play_id = _str(_pick(e, "play_id", "playId"))
+        session_id = _str(_pick(e, "session_id", "sessionId"))
+        radio_session_id = _str(_pick(e, "radio_session_id", "radioSessionId"))
+        batch_id = _str(_pick(e, "batch_id", "batchId"))
+        reason = _str(_pick(e, "reason", "reasonCode", "reason_code", "skip_reason", "skipReason"))
+        change_reason = _str(_pick(e, "change_reason", "changeReason", "changed_reason"))
+        event_source = _str(_pick(e, "event_source", "source", "from_source"))
+        context = _str(_pick(e, "context"), max_len=256)
+        context_item = _str(_pick(e, "context_item", "contextItem"), max_len=512)
+        event_from = _str(_pick(e, "event_from", "from", "idForFromSource"))
+        id_for_from = _str(_pick(e, "id_for_from", "idForFrom"))
+        event_timestamp = _event_timestamp(e)
+        settings_snapshot = _settings_snapshot(e)
+        event_data = _scrub_event(dict(e))
+        event_data = event_data if isinstance(event_data, dict) else None
+
+        db.add(PlayEvent(
+            user_id=user_id, track_id=tid, action=action,
+            position_sec=pos, hour=_hour, day_of_week=_dow,
+            event_id=event_id, play_id=play_id, session_id=session_id,
+            radio_session_id=radio_session_id, batch_id=batch_id,
+            listened_seconds=listened_seconds, end_position_sec=end_position_sec,
+            track_duration_sec=track_duration_sec, event_timestamp=event_timestamp,
+            reason=reason, change_reason=change_reason, event_source=event_source,
+            context=context, context_item=context_item, event_from=event_from,
+            id_for_from=id_for_from, settings_snapshot=settings_snapshot,
+            event_data=event_data,
+        ))
+        update_taste_signals(
+            db, user_id, _t, action, pos, _hour, _dow,
+            listened_seconds=listened_seconds,
+        )
         # Метрики рекомендаций: закрываем «показ» исходом. Без этого треки,
         # предложенные волной, и треки, найденные юзером самому, в статистике
         # выглядели бы одинаково.
         try:
             from app.services import rec_feedback as _rfb
 
-            _rfb.mark_outcome(db, user_id, tid, action, pos, _t.duration_sec if _t else None)
+            _rfb.mark_outcome(
+                db, user_id, tid, action, pos,
+                track_duration_sec or (_t.duration_sec if _t else None),
+                listened_seconds=listened_seconds,
+                end_position_sec=end_position_sec,
+                track_duration_sec=track_duration_sec,
+                change_reason=change_reason,
+                event_id=event_id,
+                play_id=play_id,
+                session_id=session_id,
+                radio_session_id=radio_session_id,
+                batch_id=batch_id,
+                rendered_position=_pick(e, "rendered_position", "renderedPosition"),
+                reason_code=_str(_pick(e, "reason_code", "reasonCode")),
+                id_for_from=id_for_from,
+                rebuild_reason=_str(_pick(e, "rebuild_reason", "rebuildReason")),
+                settings_snapshot=settings_snapshot,
+            )
         except Exception:
             pass
         stored += 1
@@ -707,7 +903,10 @@ def _user_track_aggregates(db, user_id: str) -> dict[str, dict]:
         a = agg[str(row.track_id)]
         if row.action == "skip":
             a["skips"] += 1
-            if row.position_sec is not None and row.position_sec < 30:
+            listened = getattr(row, "listened_seconds", None)
+            if listened is None:
+                listened = row.position_sec
+            if listened is not None and listened < 30:
                 a["early_skips"] += 1
         elif row.action == "replay":
             a["replays"] += 1
