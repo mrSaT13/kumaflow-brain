@@ -54,17 +54,30 @@ def get_media_server_config(db: Session, *, include_secrets: bool = True) -> dic
     }
 
 
+def _clear_flag(payload: dict[str, Any], key: str) -> bool:
+    """Read a boolean clear flag from JSON or form-like string values."""
+    value = payload.get(key)
+    if isinstance(value, bool):
+        return value
+    return isinstance(value, str) and value.strip().lower() in {"1", "true", "yes", "on"}
+
+
 def save_media_server_config(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
     existing = get_media_server_config(db, include_secrets=True)
     password = payload.get("password")
     token = payload.get("token")
+    clear_token = _clear_flag(payload, "clear_token")
     value = {
         "type": (payload.get("type") or "navidrome").strip().lower(),
         "url": _norm_url(payload.get("url")),
         "user": (payload.get("user") or "").strip(),
         # Пустое значение = оставить прежний секрет (маскировка в API).
+        # clear_token даёт явный способ удалить сохранённый apiKey и перейти
+        # на логин/пароль — пустое поле само по себе ничего не очищает.
         "password": password if isinstance(password, str) and password else existing.get("password") or "",
-        "token": token.strip() if isinstance(token, str) and token.strip() else existing.get("token") or "",
+        "token": "" if clear_token else (
+            token.strip() if isinstance(token, str) and token.strip() else existing.get("token") or ""
+        ),
     }
     row = db.get(AppSetting, "media_server")
     if row is None:

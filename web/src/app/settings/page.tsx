@@ -2,7 +2,7 @@
 
 import useSWR from "swr";
 import { useEffect, useState } from "react";
-import { Check, RefreshCw, Sparkles, Wifi } from "lucide-react";
+import { Check, RefreshCw, Sparkles, Trash2, Wifi } from "lucide-react";
 import { Badge, Button, Card, Input, PageHeader, Section } from "@/components/ui";
 import Automation from "@/components/Automation";
 import About from "@/components/About";
@@ -225,6 +225,31 @@ export default function SettingsPage() {
       if (!r.ok) { toast(r.error ?? "Ошибка сохранения", "err"); return; }
       await Promise.all([mutate(), mutateMedia()]);
       toast("Сохранено ✓", "ok");
+    } catch (e: unknown) {
+      toast(fmtErr(e), "err");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function clearToken() {
+    if (!hasToken) { toast("Сохранённого токена нет", "info"); return; }
+    setBusy(true);
+    setTestResult(null);
+    try {
+      const r = await api.saveMediaServer({
+        type,
+        url: url.trim(),
+        user: user.trim(),
+        password,
+        token: "",
+        clear_token: "1",
+      });
+      if (!r.ok) { toast(r.error ?? "Не удалось удалить токен", "err"); return; }
+      setToken("");
+      setHasToken(false);
+      await Promise.all([mutate(), mutateMedia()]);
+      toast("Токен удалён — будет использован логин и пароль", "ok");
     } catch (e: unknown) {
       toast(fmtErr(e), "err");
     } finally {
@@ -471,6 +496,11 @@ export default function SettingsPage() {
             <Button variant="ghost" onClick={testConnection} disabled={testBusy || !url || !user}>
               <Wifi className="w-4 h-4" /> {testBusy ? "Проверяю…" : "Проверить подключение"}
             </Button>
+            {hasToken && (
+              <Button variant="ghost" onClick={clearToken} disabled={busy}>
+                <Trash2 className="w-4 h-4" /> {busy ? "Удаляю…" : "Удалить токен"}
+              </Button>
+            )}
             <span className="text-xs text-muted self-center">
               ENV: {(rt["media_server_type"] as string) ?? "—"} · {(rt["navidrome_url"] as string) ?? "—"}
             </span>
@@ -481,7 +511,7 @@ export default function SettingsPage() {
             </div>
           )}
           <div className="text-xs text-muted mt-3">
-            URL можно указывать как <code className="kuma-pill">https://navidrome.example.com</code>, <code className="kuma-pill">navidrome.example.com</code> или LAN-адрес <code className="kuma-pill">http://192.168.1.10:4533</code> — префикс добавится автоматически. Для Navidrome достаточно логина и пароля; поле «токен» нужно только если вы используете готовый Subsonic-t.
+            URL можно указывать как <code className="kuma-pill">https://navidrome.example.com</code>, <code className="kuma-pill">navidrome.example.com</code> или LAN-адрес <code className="kuma-pill">http://192.168.1.10:4533</code> — префикс добавится автоматически. Для Navidrome достаточно логина и пароля; поле «токен» нужно только если вы используете готовый Subsonic-t. Чтобы вернуться к логину и паролю, нажмите «Удалить токен»: пустое поле само по себе сохранённый токен не очищает.
             <br />
             Важно: проверка и сканирование выполняются из backend-контейнера в Docker, где <code className="kuma-pill">localhost</code> — это сам контейнер. Если Navidrome стоит на том же хосте, укажите LAN-IP машины (например <code className="kuma-pill">http://192.168.1.10:4533</code>), а не <code className="kuma-pill">localhost:4533</code>. Сохранение — только здесь, в веб-интерфейсе; править compose-файл не нужно.
           </div>
