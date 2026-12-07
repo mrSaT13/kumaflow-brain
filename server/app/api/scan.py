@@ -119,7 +119,8 @@ def start_reconcile(db: Session = Depends(get_db)):
         navidrome_reconcile,
         db,
         total=total,
-        job_timeout=3600,
+        # A full 150k-track snapshot plus ~67k merges needs more than one hour.
+        job_timeout=14400,
     )
     return {"queued": True, "run_id": str(run.id)}
 
