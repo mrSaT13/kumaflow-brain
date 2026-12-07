@@ -743,8 +743,34 @@ def _norm_file_path(value: str | None) -> str:
     except (OSError, ValueError):
         pass
     s = s.rstrip("/")
+
+    # Navidrome reports paths relative to its music root, while _scan_disk_music
+    # stores absolute paths inside the shared mount. Canonicalize both to the
+    # library-relative path only when an *actual known root* is a prefix.
+    roots = ["/music", os.getenv("MUSIC_DIR", "")]
+    try:
+        from app.core.config import get_settings
+
+        roots.append(get_settings().music_dir or "")
+    except Exception:
+        pass
+    for root in roots:
+        if not root:
+            continue
+        root = root.strip().replace("\\", "/")
+        try:
+            root = os.path.normpath(root).replace("\\", "/").rstrip("/")
+        except (OSError, ValueError):
+            root = root.rstrip("/")
+        if not root:
+            continue
+        prefix = root + "/"
+        if s.casefold().startswith(prefix.casefold()):
+            s = s[len(prefix):].lstrip("/")
+            break
+
     # Navidrome/Windows and mounted disks may differ in case. Matching is
-    # bounded to the same server_id + identical normalized full file path.
+    # bounded to the same server_id + identical normalized file path.
     return s.casefold()
 
 
@@ -774,8 +800,9 @@ def find_path_duplicate_groups(
 ) -> list[dict]:
     """Find duplicates proven to be the same file, independent of changed tags.
 
-    A match requires identical normalized full path *and* the same server. It
-    deliberately does not infer sameness from artist/title when paths differ.
+    A match requires the same normalized file path *and* the same server.
+    Navidrome library-relative and disk absolute paths under a known shared
+    music root are canonicalized. Artist/title is never sufficient.
     """
     query = db.query(Track).filter(Track.path.isnot(None), Track.path != "")
     if server_id:
@@ -810,7 +837,7 @@ def find_path_duplicate_groups(
             "drop_count": len(drop_ids),
             "tier": "same_file",
             "action": "merge_same_file",
-            "reason": "identical full file path; metadata or external id may have changed",
+            "reason": "identical file path; metadata or external id may have changed",
         })
     return groups
 
@@ -821,7 +848,7 @@ def recannonicalize(db, dry_run: bool = True, limit_groups: int = 10000) -> dict
     Что делает. Находит группы, где смешаны оба источника, и если каноническим
     сейчас локальный (disk:/demo-) трек — переливает всё в Navidrome-член
     группы: TrackFeatures, эмбеддинги, лайки, история, плейлисты. Отдельно
-    сливает записи с одинаковым полным путём одного файла, даже если теги или
+    сливает записи с одинаковым путём одного файла, даже если теги или
     external id изменились после rescan.
 
     Зачем. `library_scan` historically сканировал диск ПЕРВЫМ, поэтому у
@@ -881,7 +908,7 @@ def recannonicalize(db, dry_run: bool = True, limit_groups: int = 10000) -> dict
 
     # Stable file identity is a separate, stronger signal than mutable tags.
     # It recovers local + Navidrome copies and old + new Navidrome ids after a
-    # rescan even when artist/title changed. Full path + server must match.
+    # rescan even when artist/title changed. File path + server must match.
     already_dropped = {str(drop) for p in plan for drop in p["drop_ids"]}
     already_kept = {str(p["keep_id"]) for p in plan}
     for p in find_path_duplicate_groups(db):
@@ -925,7 +952,7 @@ def recannonicalize(db, dry_run: bool = True, limit_groups: int = 10000) -> dict
             "note": ("Сливаются только exact_meta (название+артист+альбом, "
                      "длительность ±2с), norm_meta (название+артист, "
                      "длительность в мягком допуске 5с или 1%) и записи "
-                     "с одинаковым полным путём одного файла. Остальное — в "
+                     "с одинаковым путём одного файла. Остальное — в "
                      "needs_review и не трогается. Каждая песня отдельным "
                      "commit: можно остановить, состояние останется целым."),
         }
