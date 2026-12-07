@@ -51,11 +51,12 @@ _cache: dict[str, Any] = {"at": 0.0, "pipe": None, "metrics": {},
                           "none_at": 0.0}
 
 
-def label_for(action: str | None, position_sec: Any) -> int | None:
+def label_for(action: str | None, position_sec: Any, listened_seconds: Any = None) -> int | None:
     """Разметка события: 1 — ранний скип, 0 — явный позитив, None — мимо."""
     a = (action or "").strip().lower()
+    listened_value = listened_seconds if listened_seconds is not None else position_sec
     try:
-        pos = int(position_sec) if position_sec is not None else None
+        pos = int(float(listened_value)) if listened_value is not None else None
     except (TypeError, ValueError):
         pos = None
     if a == "skip":
@@ -202,7 +203,11 @@ def build_dataset(db, limit: int = DATASET_LIMIT) -> tuple[list[list[float]], li
         user_genres = pref.get(uid, set())
         for r in evs:
             tid = str(r.track_id)
-            lab = label_for(r.action, r.position_sec)
+            lab = label_for(
+                r.action,
+                r.position_sec,
+                listened_seconds=getattr(r, "listened_seconds", None),
+            )
             f = feats.get(tid)
             t = meta.get(tid)
             st = stats.get((uid, tid))

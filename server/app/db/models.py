@@ -394,6 +394,26 @@ class PlayEvent(Base):
     day_of_week: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
 
+    # Point 1: additive telemetry. All fields are optional for old players.
+    event_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
+    play_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
+    session_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
+    radio_session_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
+    batch_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
+    listened_seconds: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    end_position_sec: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    track_duration_sec: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    event_timestamp: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    reason: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    change_reason: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    event_source: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    context: Mapped[Optional[str]] = mapped_column(String(256), nullable=True)
+    context_item: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    event_from: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    id_for_from: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    settings_snapshot: Mapped[Optional[dict]] = mapped_column(JSONCol(), nullable=True)
+    event_data: Mapped[Optional[dict]] = mapped_column(JSONCol(), nullable=True)
+
     __table_args__ = (Index("ix_play_event_user_track", "user_id", "track_id"),)
 
 
@@ -774,6 +794,23 @@ class RecommendationFeedback(Base):
     position_sec: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     duration_sec: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     decided_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+    # Point 1: recommendation provenance. Additive / backward-compatible.
+    event_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
+    play_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
+    session_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
+    radio_session_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
+    batch_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
+    rendered_position: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    listened_seconds: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    end_position_sec: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    track_duration_sec: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    reason_code: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    change_reason: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    score_breakdown: Mapped[Optional[dict]] = mapped_column(JSONCol(), nullable=True)
+    settings_snapshot: Mapped[Optional[dict]] = mapped_column(JSONCol(), nullable=True)
+    rebuild_reason: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    id_for_from: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
 
     __table_args__ = (
         Index("ix_recfb_user_served", "user_id", "served_at"),
