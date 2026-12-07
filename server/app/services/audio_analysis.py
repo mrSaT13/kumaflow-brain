@@ -99,12 +99,14 @@ def resolve_local_file(track_path: str | None, music_dir: str = "") -> Path | No
 
 
 def _auth_params(user: str, password: str, token: str) -> dict[str, str]:
-    salt = secrets.token_hex(6)
-    params = {"u": user, "v": "1.16.1", "c": "KumaFlowBrain", "f": "json"}
+    params = {"v": "1.16.1", "c": "KumaFlowBrain", "f": "json"}
+    token = (token or "").strip()
     if token:
-        params["t"] = token
-        params["s"] = salt
+        # OpenSubsonic API key auth (Navidrome 0.65+)
+        params["apiKey"] = token
     else:
+        salt = secrets.token_hex(6)
+        params["u"] = user
         params["t"] = hashlib.md5(f"{password}{salt}".encode()).hexdigest()
         params["s"] = salt
     return params
@@ -114,9 +116,10 @@ def download_from_navidrome(external_id: str, cfg: dict[str, Any]) -> Path:
     """Скачать трек через Subsonic download во временный файл. Возвращает путь."""
     url = (cfg.get("url") or "").rstrip("/")
     user = (cfg.get("user") or "").strip()
-    if not url or not user:
-        raise RuntimeError("Navidrome не настроен (url/user) — не откуда скачать аудио")
-    params = _auth_params(user, cfg.get("password") or "", (cfg.get("token") or "").strip())
+    token = (cfg.get("token") or "").strip()
+    if not url or (not user and not token):
+        raise RuntimeError("Navidrome не настроен (url/user/token) — не скачать аудио")
+    params = _auth_params(user, cfg.get("password") or "", token)
     params["id"] = external_id
     target = f"{url}/rest/download"
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".audio")
@@ -126,7 +129,24 @@ def download_from_navidrome(external_id: str, cfg: dict[str, Any]) -> Path:
             r.raise_for_status()
             ctype = (r.headers.get("content-type") or "").lower()
             if "json" in ctype or "xml" in ctype:
-                raise RuntimeError(f"Navidrome вернул не аудио, а {ctype}")
+                detail = ""
+                if "json" in ctype:
+                    try:
+                        r.read()
+                        payload = r.json()
+                        resp = payload.get("subsonic-response") or {}
+                        err = resp.get("error") or {}
+                        code = err.get("code")
+                        status = resp.get("status")
+                        if code is not None and str(code).isdigit():
+                            detail += f"; subsonic_error_code={code}"
+                        if status:
+                            detail += f"; subsonic_status={status}"
+                    except Exception:
+                        # Keep diagnostics safe and backward-compatible: never
+                        # echo a server body, signed URL, or other secrets.
+                        pass
+                raise RuntimeError(f"Navidrome вернул не аудио, а {ctype}{detail}")
             size = 0
             with open(tmp_path, "wb") as f:
                 for chunk in r.iter_bytes(65536):
