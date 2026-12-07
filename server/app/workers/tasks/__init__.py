@@ -1821,11 +1821,12 @@ def sync_navidrome_users(server_id: str) -> dict:
         url = (cfg.get("url") if cfg else "") or (server_row.url if server_row else "")
         user = (cfg.get("user") if cfg else "") or ""
         password = (cfg.get("password") if cfg else "") or ""
-        if not url or not user:
-            return {"status": "failure", "error": "Navidrome не настроен (url/user) — укажите его в Настройках → Медиа-сервер"}
+        api_key = ((cfg.get("token") if cfg else "") or "").strip()
+        if not url or (not user and not api_key):
+            return {"status": "failure", "error": "Navidrome не настроен (url/user или API key) — укажите его в Настройках → Медиа-сервер"}
 
         async def _fetch():
-            async with SubsonicClient(url, SubsonicAuth(user=user, password=password), timeout=60.0) as client:
+            async with SubsonicClient(url, SubsonicAuth(user=user, password=password, api_key=api_key), timeout=60.0) as client:
                 return await client.get_users()
 
         try:
@@ -1868,7 +1869,7 @@ def sync_navidrome_users(server_id: str) -> dict:
             import asyncio as _aio
 
             url2 = url
-            auth2 = SubsonicAuth(user=user, password=password, api_key=(get_media_server_config(db).get('token') or ''))
+            auth2 = SubsonicAuth(user=user, password=password, api_key=api_key)
 
             async def _pl_all() -> list[dict]:
                 out: list[dict] = []
