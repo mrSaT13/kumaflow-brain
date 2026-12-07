@@ -1098,12 +1098,21 @@ def navidrome_reconcile(run_id: str, *args, **kwargs) -> dict:
 
         from app.services import dedup as _dd
 
+        last_progress_log = [0]
+
+        def _reconcile_progress(stage: str, done: int, total: int) -> None:
+            _progress(done, total)
+            if done - last_progress_log[0] >= 500 or done >= total:
+                _append_log(run_id, "info", f"Сверка · {stage}: {done}/{total}")
+                last_progress_log[0] = done
+
         with session_scope() as db2:
             result = _dd.reconcile_navidrome_snapshot(
                 db2,
                 server_id,
                 current_ids,
                 dry_run=False,
+                progress=_reconcile_progress,
             )
 
         _progress(total, total)
