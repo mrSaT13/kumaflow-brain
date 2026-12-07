@@ -160,10 +160,11 @@ def _resolve_id_by_search3(
     try:
         r = httpx.get(f"{url}/rest/search3.view", params=query, timeout=15.0)
         payload = r.json()
-        songs = (
-            ((payload.get("subsonic-response") or {}).get("searchResult2") or {})
-            .get("song") or []
-        )
+        resp = payload.get("subsonic-response") or {}
+        result = resp.get("searchResult3") or resp.get("searchResult2") or {}
+        songs = result.get("song") or []
+        if isinstance(songs, dict):
+            songs = [songs]
     except Exception:
         return None
 

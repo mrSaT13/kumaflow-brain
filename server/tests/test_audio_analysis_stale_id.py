@@ -82,7 +82,7 @@ def test_stale_external_id_is_resolved_and_retried(monkeypatch):
         if url.endswith("/rest/search3.view"):
             return _JsonResponse({
                 "subsonic-response": {
-                    "searchResult2": {
+                    "searchResult3": {
                         "song": [{
                             "id": "new-id",
                             "title": "WOLFGANG",
