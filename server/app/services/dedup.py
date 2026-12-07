@@ -14,6 +14,7 @@ import os
 import re
 import unicodedata
 from collections import defaultdict
+from typing import Callable
 
 from app.core.logging import get_logger
 from app.db.models import (
@@ -858,6 +859,7 @@ def reconcile_navidrome_snapshot(
     current_external_ids: set[str] | list[str] | tuple[str, ...],
     *,
     dry_run: bool = True,
+    progress: Callable[[str, int, int], None] | None = None,
 ) -> dict:
     """Merge stale KumaFlow rows into the IDs returned by the current Navidrome scan.
 
@@ -896,16 +898,31 @@ def reconcile_navidrome_snapshot(
         plan.append(group)
         scheduled_drops.update(str(drop) for drop in group["drop_ids"])
 
+    if progress:
+        progress("path", len(plan), max(1, len(plan)))
+
     # Fallback for stale rows without a usable path: conservative metadata only.
-    current_dicts = [(_track_match_dict(row), str(row.id)) for row in current_rows]
+    # Index by normalized artist+title instead of comparing every stale row with
+    # every current row (that was O(n*m) and could stall the worker).
+    current_by_name: dict[tuple[str, str], list[tuple[dict, str]]] = defaultdict(list)
+    for row in current_rows:
+        item = _track_match_dict(row)
+        key = (norm_text(item.get("artist_name")), norm_text(item.get("title")))
+        if not all(key):
+            continue
+        candidates = current_by_name[key]
+        if len(candidates) < 50:  # bounded: common titles must not explode scoring
+            candidates.append((item, str(row.id)))
+
     for stale in stale_rows:
         stale_id = str(getattr(stale, "id"))
         if stale_id in scheduled_drops:
             continue
         want = _track_match_dict(stale)
+        key = (norm_text(want.get("artist_name")), norm_text(want.get("title")))
         best_tier: str | None = None
         best_keep: str | None = None
-        for candidate, keep_id in current_dicts:
+        for candidate, keep_id in current_by_name.get(key, []):
             tier = match_tier(want, candidate)
             if tier not in AUTO_MERGE_TIERS:
                 continue
@@ -925,6 +942,9 @@ def reconcile_navidrome_snapshot(
         })
         scheduled_drops.add(stale_id)
 
+    if progress:
+        progress("plan", len(plan), max(1, len(plan)))
+
     if dry_run:
         return {
             "ok": True,
@@ -940,7 +960,7 @@ def reconcile_navidrome_snapshot(
 
     merged = 0
     failed = 0
-    for item in plan:
+    for idx, item in enumerate(plan, 1):
         try:
             res = merge_tracks(db, str(item["keep_id"]), [str(x) for x in item["drop_ids"]])
             if res.get("ok"):
@@ -949,6 +969,8 @@ def reconcile_navidrome_snapshot(
             failed += 1
             logger.warning("navidrome snapshot merge {} failed: {}", item.get("key"), exc)
             db.rollback()
+        if progress and (idx % 100 == 0 or idx == len(plan)):
+            progress("merge", idx, len(plan))
 
     remaining = 0
     try:
