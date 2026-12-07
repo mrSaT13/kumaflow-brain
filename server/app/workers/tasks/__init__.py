@@ -1024,6 +1024,8 @@ def navidrome_reconcile(run_id: str, *args, **kwargs) -> dict:
 
         auth = SubsonicAuth(user=user, password=password, api_key=token)
         current_ids: set[str] = set()
+        current_album_ids: set[str] = set()
+        current_artist_ids: set[str] = set()
 
         def _progress(done: int, total: int) -> None:
             try:
@@ -1071,6 +1073,7 @@ def navidrome_reconcile(run_id: str, *args, **kwargs) -> dict:
                             aid = art.get("id")
                             if not aid:
                                 continue
+                            current_artist_ids.add(str(aid))
                             detail = await client.get_artist(str(aid))
                             albums.extend(detail.get("album") or [])
 
@@ -1081,14 +1084,29 @@ def navidrome_reconcile(run_id: str, *args, **kwargs) -> dict:
                         raise RuntimeError("Отменено пользователем")
                     alid = alb.get("id") if isinstance(alb, dict) else None
                     if alid:
+                        current_album_ids.add(str(alid))
+                        if isinstance(alb, dict):
+                            for key in ("artistId", "albumArtistId"):
+                                value = alb.get(key)
+                                if value:
+                                    current_artist_ids.add(str(value))
                         detail = await client.get_album(str(alid))
                         for song in detail.get("song") or []:
                             sid = song.get("id") if isinstance(song, dict) else None
                             if sid:
                                 current_ids.add(str(sid))
+                            if isinstance(song, dict):
+                                for key in ("artistId", "albumArtistId"):
+                                    value = song.get(key)
+                                    if value:
+                                        current_artist_ids.add(str(value))
                     if idx % 25 == 0 or idx + 1 == total:
                         _progress(idx + 1, total)
-                _append_log(run_id, "info", f"Текущих ID Navidrome: {len(current_ids)}")
+                _append_log(
+                    run_id, "info",
+                    f"Текущих ID Navidrome: {len(current_ids)}, "
+                    f"альбомов: {len(current_album_ids)}, артистов: {len(current_artist_ids)}",
+                )
                 return total
 
         total = asyncio.run(_collect_snapshot())
@@ -1112,6 +1130,8 @@ def navidrome_reconcile(run_id: str, *args, **kwargs) -> dict:
                 db2,
                 server_id,
                 current_ids,
+                current_album_ids=current_album_ids,
+                current_artist_ids=current_artist_ids,
                 dry_run=False,
                 progress=_reconcile_progress,
             )
@@ -1121,7 +1141,9 @@ def navidrome_reconcile(run_id: str, *args, **kwargs) -> dict:
             run_id, "info",
             f"Сверка завершена: текущих {result.get('current', 0)}, "
             f"старых {result.get('stale', 0)}, групп {result.get('groups', 0)}, "
-            f"сшито {result.get('merged', 0)}, без пары {result.get('remaining_stale', 0)}",
+            f"сшито {result.get('merged', 0)}, без пары {result.get('remaining_stale', 0)}, "
+            f"удалено альбомов {result.get('deleted_albums', 0)}, "
+            f"артистов {result.get('deleted_artists', 0)}",
         )
         _finish_run(run_id, "success")
         return {"status": "success", **result}

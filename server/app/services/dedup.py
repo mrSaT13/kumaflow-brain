@@ -18,6 +18,8 @@ from typing import Callable
 
 from app.core.logging import get_logger
 from app.db.models import (
+    Album,
+    Artist,
     Favorite,
     Lyrics,
     LocalFileLink,
@@ -853,11 +855,69 @@ def _track_match_dict(track) -> dict:
     }
 
 
+def _prune_stale_catalog_rows(
+    db,
+    server_id: str,
+    current_album_ids: set[str] | None,
+    current_artist_ids: set[str] | None,
+    *,
+    dry_run: bool,
+) -> dict:
+    """Remove album/artist rows no longer returned by Navidrome and unreferenced."""
+    result = {"albums": 0, "artists": 0}
+    if not current_album_ids and not current_artist_ids:
+        return result
+
+    album_refs = {
+        str(row[0]) for row in db.query(Track.album_external_id)
+        .filter(Track.server_id == server_id).all() if row[0]
+    }
+    artist_refs = {
+        str(row[0]) for row in db.query(Track.artist_external_id)
+        .filter(Track.server_id == server_id).all() if row[0]
+    }
+    artist_refs.update(
+        str(row[0]) for row in db.query(Album.artist_external_id)
+        .filter(Album.server_id == server_id).all() if row[0]
+    )
+
+    stale_albums: list = []
+    if current_album_ids:
+        for row in db.query(Album).filter(Album.server_id == server_id).all():
+            ext = str(getattr(row, "external_id", "") or "")
+            if ext and ext not in current_album_ids and ext not in album_refs:
+                stale_albums.append(row)
+
+    stale_artists: list = []
+    if current_artist_ids:
+        for row in db.query(Artist).filter(Artist.server_id == server_id).all():
+            ext = str(getattr(row, "external_id", "") or "")
+            if (ext and ext not in current_artist_ids and ext not in artist_refs
+                    and not getattr(row, "starred_at", None)):
+                stale_artists.append(row)
+
+    if dry_run:
+        result["albums"] = len(stale_albums)
+        result["artists"] = len(stale_artists)
+        return result
+
+    for row in stale_albums:
+        db.delete(row)
+    for row in stale_artists:
+        db.delete(row)
+    db.commit()
+    result["albums"] = len(stale_albums)
+    result["artists"] = len(stale_artists)
+    return result
+
+
 def reconcile_navidrome_snapshot(
     db,
     server_id: str,
     current_external_ids: set[str] | list[str] | tuple[str, ...],
     *,
+    current_album_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+    current_artist_ids: set[str] | list[str] | tuple[str, ...] | None = None,
     dry_run: bool = True,
     progress: Callable[[str, int, int], None] | None = None,
 ) -> dict:
@@ -868,6 +928,8 @@ def reconcile_navidrome_snapshot(
     features, history, likes, ratings, stats and playlists survive.
     """
     current_ids = {str(item) for item in (current_external_ids or []) if item}
+    album_ids = {str(item) for item in (current_album_ids or []) if item}
+    artist_ids = {str(item) for item in (current_artist_ids or []) if item}
     if not current_ids:
         return {"ok": False, "error": "empty_snapshot", "merged": 0, "unmatched": 0}
 
@@ -946,6 +1008,9 @@ def reconcile_navidrome_snapshot(
         progress("plan", len(plan), max(1, len(plan)))
 
     if dry_run:
+        stale_catalog = _prune_stale_catalog_rows(
+            db, server_id, album_ids, artist_ids, dry_run=True,
+        )
         return {
             "ok": True,
             "dry_run": True,
@@ -955,6 +1020,8 @@ def reconcile_navidrome_snapshot(
             "groups": len(plan),
             "tracks_to_merge": sum(int(item.get("drop_count", 0)) for item in plan),
             "unmatched": max(0, len(stale_rows) - len(scheduled_drops & {str(row.id) for row in stale_rows})),
+            "stale_albums": stale_catalog["albums"],
+            "stale_artists": stale_catalog["artists"],
             "plan": plan,
         }
 
@@ -980,6 +1047,10 @@ def reconcile_navidrome_snapshot(
     except Exception as exc:  # noqa: BLE001 — reconcile is best-effort
         logger.warning("navidrome stale count failed: {}", exc)
 
+    stale_catalog = _prune_stale_catalog_rows(
+        db, server_id, album_ids, artist_ids, dry_run=False,
+    )
+
     return {
         "ok": True,
         "dry_run": False,
@@ -990,6 +1061,8 @@ def reconcile_navidrome_snapshot(
         "merged": merged,
         "failed": failed,
         "remaining_stale": remaining,
+        "deleted_albums": stale_catalog["albums"],
+        "deleted_artists": stale_catalog["artists"],
     }
 
 
