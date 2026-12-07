@@ -604,11 +604,33 @@ def _resolve_ids(db, ids: list[str]) -> list[str]:
     return _r(db, ids)
 
 
+def _event_radio_session_id(event: dict) -> str | None:
+    value = event.get("radio_session_id") or event.get("radioSessionId")
+    text = str(value).strip() if value is not None else ""
+    return text or None
+
+
+def _scope_recent_events(recent_events: list[dict] | None,
+                         radio_session_id: str | None = None) -> list[dict]:
+    """Keep current-session + legacy events; never reuse another session."""
+    scoped: list[dict] = []
+    for event in (recent_events or []):
+        if not isinstance(event, dict):
+            continue
+        event_radio_session_id = _event_radio_session_id(event)
+        if event_radio_session_id and event_radio_session_id != radio_session_id:
+            continue
+        scoped.append(event)
+    return scoped
+
+
 def apply_delta(db, user_id: str, ratings_delta: list[dict] | None,
-                recent_events: list[dict] | None) -> dict:
+                recent_events: list[dict] | None,
+                radio_session_id: str | None = None) -> dict:
     """Применить дельту от клиента: оценки + события. Отдельный синк не нужен."""
     from app.services import taste as _taste
 
+    recent_events = _scope_recent_events(recent_events, radio_session_id)
     applied_r = applied_e = 0
     if ratings_delta:
         # Нормализуем к виду sync_from_mobile ratings (external_id или track_id)
@@ -701,7 +723,8 @@ def select_seeds(db, user_id: str, characteristic: str | None = None,
 
 
 def session_drift(db, recent_events: list[dict] | None,
-                  user_id: str | None = None) -> dict:
+                  user_id: str | None = None,
+                  radio_session_id: str | None = None) -> dict:
     """Порт мобильного MoodDriftDetector: сессия, а не вечность.
 
     recent_events — в хронологическом порядке (как шлёт клиент).
@@ -710,7 +733,7 @@ def session_drift(db, recent_events: list[dict] | None,
     - скипнутые треки -> исключить из кандидатов НА ЭТОТ ЗАПРОС.
     Постоянные счётчики (3 скипа ever -> автодизлайк) не трогаем.
     """
-    events = [e for e in (recent_events or []) if isinstance(e, dict)]
+    events = _scope_recent_events(recent_events, radio_session_id)
     # Пороги дрейфа из личного тюнинга (дефолт 3/5/7, энергия 0.1/0.2/0.3,
     # темп 10/20/30). Битые значения -> дефолт, сортировка на всякий случай.
     tun = _tun_all(db, user_id)
@@ -3689,15 +3712,20 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                   session_id: str | None = None,
                   radio_session_id: str | None = None,
                   batch_id: str | None = None,
+                  sequence: Any = None,
                   event_id: str | None = None,
                   play_id: str | None = None,
+                  rendered_position: int | None = None,
                   rebuild_reason: str | None = None,
+                  change_reason: str | None = None,
                   id_for_from: str | None = None) -> dict:
     """Главная функция: дельта -> сиды -> кандидаты -> скоринг -> следующие N."""
     from app.db.models import Track, TrackDislike
 
     settings = settings or {}
     count = max(1, min(100, int(count or 20)))
+    scope_radio_session_id = str(radio_session_id).strip() if radio_session_id else None
+    recent_events = _scope_recent_events(recent_events, scope_radio_session_id)
 
     # Тюнинг пула/сидов/усталости. КНОПКИ в «Настройках → Волна» были, а
     # значения не применялись: пул, окно скоринга, добор коллаборативных,
@@ -3710,11 +3738,11 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     _seed_limit = _lim["seed_limit"]
     _fatigue_days = _lim["fatigue_days"]
 
-    applied = apply_delta(db, user_id, ratings_delta, recent_events)
+    applied = apply_delta(db, user_id, ratings_delta, recent_events, scope_radio_session_id)
 
     # Сессионный дрейф (порт MoodDriftDetector): скипы подряд остужают волну,
     # скипнутое исключаем из кандидатов — только на этот запрос, в БД не пишем.
-    drift = session_drift(db, recent_events, user_id)
+    drift = session_drift(db, recent_events, user_id, scope_radio_session_id)
 
     _raw_queue = list(queue or []) + list(exclude_ids or [])
     played = set(_resolve_ids(db, _raw_queue))
@@ -4763,6 +4791,12 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     # Растяжка скоров окна: сырые total упираются в кламп 1.0 и весь топ
     # выглядит как «1.00, 1.00, …». Монотонно — порядок не трогаем.
     spread_scores(top)
+    # Final per-track rendered positions after all reordering/filtering.
+    for rendered_idx, r in enumerate(top):
+        r["rendered_position"] = rendered_idx
+        r["renderedPosition"] = rendered_idx
+        r["rendered"] = rendered_idx
+        r["rank"] = rendered_idx
     # Метрики волны: фиксируем, что эти треки реально показаны, с их score и
     # причиной. Без этого в истории не отличить «мозг предложил» от «юзер сам
     # поставил», и улучшать скоринг приходится вслепую.
@@ -4774,11 +4808,13 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
             session_id=session_id,
             radio_session_id=radio_session_id,
             batch_id=batch_id,
+            sequence=sequence,
             event_id=event_id,
             play_id=play_id,
-            rendered_position=0,
+            rendered_position=rendered_position,
             settings_snapshot=dict(settings or {}),
             rebuild_reason=rebuild_reason,
+            change_reason=change_reason,
             id_for_from=id_for_from,
         )
     except Exception as e:
@@ -4839,7 +4875,10 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
             'session_id': session_id,
             'radio_session_id': radio_session_id,
             'batch_id': batch_id,
+            'sequence': sequence,
             'event_id': event_id,
             'play_id': play_id,
+            'rendered_position': rendered_position,
+            'change_reason': change_reason,
             'id_for_from': id_for_from,
             'profile_version': datetime.utcnow().isoformat() + 'Z'}

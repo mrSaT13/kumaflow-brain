@@ -37,6 +37,15 @@ def _utcnow() -> datetime:
     return utcnow()
 
 
+def _optional_int(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
 def classify_outcome(
     action: str,
     position_sec: int | None,
@@ -85,12 +94,14 @@ def mark_served(
     session_id: str | None = None,
     radio_session_id: str | None = None,
     batch_id: str | None = None,
+    sequence: Any = None,
     event_id: str | None = None,
     play_id: str | None = None,
     rendered_position: int | None = None,
     score_breakdown: dict | None = None,
     settings_snapshot: dict | None = None,
     rebuild_reason: str | None = None,
+    change_reason: str | None = None,
     id_for_from: str | None = None,
 ) -> int:
     """Записать факт выдачи треков. Возвращает число новых записей.
@@ -117,15 +128,17 @@ def mark_served(
     fresh = now - timedelta(hours=OPEN_PENDING_HOURS)
     # Уже висят незакрытые показы по этим трекам — не дублируем.
     try:
-        pending = {
-            str(r.track_id)
-            for r in db.query(_RF).filter(
-                _RF.user_id == str(user_id),
-                _RF.served_at >= fresh,
-                _RF.outcome.is_(None),
-                _RF.track_id.in_(tids),
-            ).all()
-        }
+        pending_query = db.query(_RF).filter(
+            _RF.user_id == str(user_id),
+            _RF.served_at >= fresh,
+            _RF.outcome.is_(None),
+            _RF.track_id.in_(tids),
+        )
+        if radio_session_id:
+            # Pending recommendations from another session must not suppress
+            # or capture this session's rendered tracks.
+            pending_query = pending_query.filter(_RF.radio_session_id == radio_session_id)
+        pending = {str(r.track_id) for r in pending_query.all()}
     except Exception:
         pending = set()
     # Треки могли прийти как внешние id (Navidrome) — резолвим.
@@ -165,11 +178,22 @@ def mark_served(
                 session_id=(t.get("session_id") or t.get("sessionId") or session_id),
                 radio_session_id=(t.get("radio_session_id") or t.get("radioSessionId") or radio_session_id),
                 batch_id=(t.get("batch_id") or t.get("batchId") or batch_id),
+                sequence=(
+                    t.get("sequence")
+                    if t.get("sequence") is not None
+                    else t.get("batchSequence")
+                    if t.get("batchSequence") is not None
+                    else t.get("batch_sequence")
+                    if t.get("batch_sequence") is not None
+                    else sequence
+                ),
                 rendered_position=(
                     t.get("rendered_position")
                     if t.get("rendered_position") is not None
                     else t.get("renderedPosition")
                     if t.get("renderedPosition") is not None
+                    else t.get("rendered")
+                    if t.get("rendered") is not None
                     else rendered_position
                     if rendered_position is not None
                     else int(t.get("rank", idx)) if t.get("rank") is not None else idx
@@ -177,6 +201,7 @@ def mark_served(
                 score_breakdown=(t.get("score_breakdown") or t.get("scoreBreakdown") or t.get("comp") or score_breakdown),
                 settings_snapshot=(t.get("settings_snapshot") or t.get("settingsSnapshot") or settings_snapshot),
                 rebuild_reason=(t.get("rebuild_reason") or t.get("rebuildReason") or rebuild_reason),
+                change_reason=(t.get("change_reason") or t.get("changeReason") or change_reason),
                 id_for_from=(t.get("id_for_from") or t.get("idForFrom") or id_for_from),
                 reason_code=(t.get("reason_code") or t.get("reasonCode")),
                 track_duration_sec=t.get("track_duration_sec") or t.get("duration_sec"),
@@ -211,6 +236,7 @@ def mark_outcome(
     session_id: str | None = None,
     radio_session_id: str | None = None,
     batch_id: str | None = None,
+    sequence: Any = None,
     rendered_position: int | None = None,
     reason_code: str | None = None,
     id_for_from: str | None = None,
@@ -245,6 +271,15 @@ def mark_outcome(
     a = (action or "").strip().lower()
     upgrade = a in ("like", "favorite", "dislike", "ban")
 
+    def _prefer_current_session(rows):
+        if not radio_session_id:
+            return rows
+        matching = [r for r in rows if r.radio_session_id == radio_session_id]
+        if matching:
+            return matching
+        # Legacy recommendations can still be closed; another session cannot.
+        return [r for r in rows if r.radio_session_id is None]
+
     def _apply(row) -> None:
         row.outcome = outcome
         row.position_sec = position_sec
@@ -265,6 +300,10 @@ def mark_outcome(
             row.radio_session_id = radio_session_id
         if batch_id is not None:
             row.batch_id = batch_id
+        if sequence is not None:
+            value = _optional_int(sequence)
+            if value is not None:
+                row.sequence = value
         if rendered_position is not None:
             try:
                 row.rendered_position = int(rendered_position)
@@ -290,9 +329,16 @@ def mark_outcome(
         )
         if not upgrade:
             q = q.filter(_RF.outcome.is_(None))
+            if radio_session_id:
+                rows = q.order_by(_RF.served_at.desc()).limit(50).all()
+                rows = _prefer_current_session(rows)
+                row = rows[0] if rows else None
+            else:
+                row = q.order_by(_RF.served_at.desc()).first()
         else:
             # сначала открытый, иначе последний закрытый (его апгрейдим)
-            rows = q.order_by(_RF.served_at.desc()).limit(5).all()
+            rows = q.order_by(_RF.served_at.desc()).limit(50 if radio_session_id else 5).all()
+            rows = _prefer_current_session(rows)
             row = next((r for r in rows if r.outcome is None), None)
             if row is None:
                 row = rows[0] if rows else None
@@ -306,7 +352,6 @@ def mark_outcome(
             _apply(row)
             db.commit()
             return True
-        row = q.order_by(_RF.served_at.desc()).first()
         if row is None:
             return False
         _apply(row)

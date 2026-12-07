@@ -23,6 +23,14 @@ _LIVE_TTL_SEC = 600
 _LIVE_MAX_SLOTS = 400
 
 
+def _pick_non_null(mapping: dict, *names: str) -> Any:
+    for name in names:
+        value = mapping.get(name)
+        if value is not None:
+            return value
+    return None
+
+
 def _norm_device(v: object) -> str:
     """Стабильный id слота. Клиент обязан слать ОДИН И ТОТ ЖЕ device всегда
     (сгенерировал UUID один раз — хранит). Пусто/мусор → слот 'default'
@@ -260,11 +268,14 @@ def wave_continue(payload: dict, request: Request, db: Session = Depends(get_db)
             ratings_delta=list(p.get('ratings_delta') or p.get('ratingsDelta') or []),
             session_id=p.get('session_id') or p.get('sessionId'),
             radio_session_id=p.get('radio_session_id') or p.get('radioSessionId'),
-            batch_id=p.get('batch_id') or p.get('batchId'),
-            event_id=p.get('event_id') or p.get('eventId'),
-            play_id=p.get('play_id') or p.get('playId'),
-            rebuild_reason=p.get('rebuild_reason') or p.get('rebuildReason'),
-            id_for_from=p.get('id_for_from') or p.get('idForFrom'),
+            batch_id=_pick_non_null(p, 'batch_id', 'batchId'),
+            sequence=_pick_non_null(p, 'sequence', 'batchSequence', 'batch_sequence'),
+            event_id=_pick_non_null(p, 'event_id', 'eventId'),
+            play_id=_pick_non_null(p, 'play_id', 'playId'),
+            rendered_position=_pick_non_null(p, 'rendered_position', 'renderedPosition'),
+            rebuild_reason=_pick_non_null(p, 'rebuild_reason', 'rebuildReason'),
+            change_reason=_pick_non_null(p, 'change_reason', 'changeReason'),
+            id_for_from=_pick_non_null(p, 'id_for_from', 'idForFrom'),
         )
         # result может быть None — раньше он сразу шлёлся в **, и None бы
         # уронил бы ответ. Теперь проверяем до распаковки.
