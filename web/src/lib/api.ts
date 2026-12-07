@@ -780,6 +780,7 @@ export const api = {
       groups: number;
       recannonicalize: number;
       drop_local?: number;
+      same_file?: number;
       tracks_to_merge?: number;
       tracks_merged?: number;
     }>(`/api/library/recannonicalize`, { method: "POST", body: JSON.stringify({ dry_run }) }),
