@@ -2,7 +2,12 @@ from datetime import datetime, timedelta
 
 from app.db.database import SessionLocal
 from app.db.models import MediaServer, Track, TrackFeatures
-from app.services.dedup import _norm_file_path, find_path_duplicate_groups, recannonicalize
+from app.services.dedup import (
+    _norm_file_path,
+    find_path_duplicate_groups,
+    recannonicalize,
+    reconcile_navidrome_snapshot,
+)
 
 
 def _track(member_id: str, server_id: str, external_id: str, source_title: str, *, updated_at=None):
@@ -69,3 +74,67 @@ def test_navidrome_relative_and_disk_absolute_paths_share_key():
 
     assert _norm_file_path(relative) == _norm_file_path(absolute)
     assert _norm_file_path(absolute.replace("/", "\\")) == _norm_file_path(relative)
+
+
+def test_reconcile_merges_stale_id_by_path():
+    session = SessionLocal()
+    server_id = "server-reconcile-path"
+    session.add(MediaServer(id=server_id, type="navidrome", name="Navidrome", url="http://music.invalid", enabled=True))
+
+    current = _track("44444444-4444-4444-4444-444444444444", server_id, "new-id", "New title")
+    current.path = "Artist/Album/song.mp3"
+    current.artist_name = "New artist"
+    current.album_name = "New album"
+    current.duration_sec = 181
+
+    stale = _track("55555555-5555-5555-5555-555555555555", server_id, "old-id", "Old title")
+    stale.path = "/music/Artist/Album/song.mp3"
+    stale.artist_name = "Old artist"
+    stale.album_name = "Old album"
+    stale.duration_sec = 179
+
+    session.add_all([stale, current])
+    session.add(TrackFeatures(track_id=stale.id))
+    session.commit()
+
+    preview = reconcile_navidrome_snapshot(session, server_id, {"new-id"}, dry_run=True)
+    assert preview["current"] == 1
+    assert preview["stale"] == 1
+    assert preview["groups"] == 1
+    assert preview["tracks_to_merge"] == 1
+
+    result = reconcile_navidrome_snapshot(session, server_id, {"new-id"}, dry_run=False)
+    assert result["merged"] == 1
+    remaining = session.query(Track).filter_by(server_id=server_id).all()
+    assert len(remaining) == 1
+    assert remaining[0].external_id == "new-id"
+    assert session.query(TrackFeatures).filter_by(track_id=current.id).one()
+
+
+def test_reconcile_merges_stale_id_by_exact_metadata_when_path_missing():
+    session = SessionLocal()
+    server_id = "server-reconcile-meta"
+    session.add(MediaServer(id=server_id, type="navidrome", name="Navidrome", url="http://music.invalid", enabled=True))
+
+    current = _track("66666666-6666-6666-6666-666666666666", server_id, "new-id", "Same title")
+    current.path = None
+    current.artist_name = "Same artist"
+    current.album_name = "Same album"
+    current.duration_sec = 200
+
+    stale = _track("77777777-7777-7777-7777-777777777777", server_id, "old-id", "Same title")
+    stale.path = None
+    stale.artist_name = "Same artist"
+    stale.album_name = "Same album"
+    stale.duration_sec = 200
+
+    session.add_all([stale, current])
+    session.commit()
+
+    preview = reconcile_navidrome_snapshot(session, server_id, {"new-id"}, dry_run=True)
+    assert preview["groups"] == 1
+    assert preview["plan"][0]["tier"] == "exact_meta"
+
+    result = reconcile_navidrome_snapshot(session, server_id, {"new-id"}, dry_run=False)
+    assert result["merged"] == 1
+    assert session.query(Track).filter_by(server_id=server_id).count() == 1

@@ -18,6 +18,7 @@ from app.services.media_server import ensure_media_server_row, get_media_server_
 from app.services.queue import enqueue
 from app.workers.tasks import (
     library_scan,
+    navidrome_reconcile,
     sonic_analysis,
     lyrics_fetch,
     cluster_build,
@@ -106,6 +107,20 @@ def start_library_scan(db: Session = Depends(get_db)):
         seed_demo_library(str(server.id))
 
     run = _start_run("library", library_scan, db, job_timeout=7200)
+    return {"queued": True, "run_id": str(run.id)}
+
+
+@router.post("/reconcile", dependencies=[Depends(require_admin)])
+def start_reconcile(db: Session = Depends(get_db)):
+    """Сверка базы треков с текущим снимком Navidrome."""
+    total = db.query(models.Track).count()
+    run = _start_run(
+        "navidrome_reconcile",
+        navidrome_reconcile,
+        db,
+        total=total,
+        job_timeout=3600,
+    )
     return {"queued": True, "run_id": str(run.id)}
 
 
