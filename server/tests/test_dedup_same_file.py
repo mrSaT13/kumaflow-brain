@@ -2,7 +2,7 @@ from datetime import datetime, timedelta
 
 from app.db.database import SessionLocal
 from app.db.models import MediaServer, Track, TrackFeatures
-from app.services.dedup import find_path_duplicate_groups, recannonicalize
+from app.services.dedup import _norm_file_path, find_path_duplicate_groups, recannonicalize
 
 
 def _track(member_id: str, server_id: str, external_id: str, source_title: str, *, updated_at=None):
@@ -61,3 +61,11 @@ def test_recannonicalize_merges_same_file_when_ids_and_tags_changed():
     assert remaining[0].external_id == "new-id"
     feature = session.query(TrackFeatures).filter_by(track_id=current.id).one()
     assert feature.track_id == current.id
+
+
+def test_navidrome_relative_and_disk_absolute_paths_share_key():
+    relative = "Guns N' Roses/Appetite For Destruction/01-05 - Mr. Brownstone.mp3"
+    absolute = f"/music/{relative}"
+
+    assert _norm_file_path(relative) == _norm_file_path(absolute)
+    assert _norm_file_path(absolute.replace("/", "\\")) == _norm_file_path(relative)
