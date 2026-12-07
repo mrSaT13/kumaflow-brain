@@ -733,12 +733,96 @@ def source_report(db) -> dict:
     }
 
 
+def _norm_file_path(value: str | None) -> str:
+    """Stable comparison key for a file path, independent of tag metadata."""
+    if not value:
+        return ""
+    s = str(value).strip().replace("\\", "/")
+    try:
+        s = os.path.normpath(s).replace("\\", "/")
+    except (OSError, ValueError):
+        pass
+    s = s.rstrip("/")
+    # Navidrome/Windows and mounted disks may differ in case. Matching is
+    # bounded to the same server_id + identical normalized full file path.
+    return s.casefold()
+
+
+def _path_keep_rank(member, preferred_ids: set[str] | None = None) -> tuple:
+    member_id = str(getattr(member, "id", ""))
+    external_id = str(getattr(member, "external_id", "") or "")
+    preferred = member_id in (preferred_ids or set())
+    stamp = getattr(member, "updated_at", None) or getattr(member, "created_at", None)
+    try:
+        recency = -(stamp.timestamp() if stamp else 0.0)
+    except (AttributeError, ValueError, OSError):
+        recency = 0.0
+    return (
+        0 if preferred else 1,
+        _source_rank(external_id),
+        recency,
+        -(getattr(member, "play_count", None) or 0),
+        not bool(getattr(member, "starred", False)),
+        str(getattr(member, "created_at", "") or ""),
+    )
+
+
+def find_path_duplicate_groups(
+    db,
+    preferred_ids: set[str] | None = None,
+    server_id: str | None = None,
+) -> list[dict]:
+    """Find duplicates proven to be the same file, independent of changed tags.
+
+    A match requires identical normalized full path *and* the same server. It
+    deliberately does not infer sameness from artist/title when paths differ.
+    """
+    query = db.query(Track).filter(Track.path.isnot(None), Track.path != "")
+    if server_id:
+        query = query.filter(Track.server_id == server_id)
+
+    buckets: dict[tuple[str, str], list] = defaultdict(list)
+    for member in query.all():
+        path_key = _norm_file_path(getattr(member, "path", None))
+        if not path_key:
+            continue
+        member_server = str(getattr(member, "server_id", "") or "")
+        buckets[(member_server, path_key)].append(member)
+
+    preferred = {str(item) for item in (preferred_ids or set())}
+    groups: list[dict] = []
+    for members in buckets.values():
+        if len(members) < 2:
+            continue
+        members.sort(key=lambda member: _path_keep_rank(member, preferred))
+        keep = members[0]
+        drops = members[1:]
+        keep_id = str(getattr(keep, "id"))
+        drop_ids = [str(getattr(member, "id")) for member in drops]
+        title = str(getattr(keep, "title", "") or "")
+        artist = str(getattr(keep, "artist_name", "") or "")
+        groups.append({
+            "key": f"{artist} — {title}",
+            "title": title,
+            "artist_name": artist,
+            "keep_id": keep_id,
+            "drop_ids": drop_ids,
+            "drop_count": len(drop_ids),
+            "tier": "same_file",
+            "action": "merge_same_file",
+            "reason": "identical full file path; metadata or external id may have changed",
+        })
+    return groups
+
+
 def recannonicalize(db, dry_run: bool = True, limit_groups: int = 10000) -> dict:
     """Пересобрать канонические треки в пользу Navidrome (repair, не только plan).
 
     Что делает. Находит группы, где смешаны оба источника, и если каноническим
     сейчас локальный (disk:/demo-) трек — переливает всё в Navidrome-член
-    группы: TrackFeatures, эмбеддинги, лайки, история, плейлисты.
+    группы: TrackFeatures, эмбеддинги, лайки, история, плейлисты. Отдельно
+    сливает записи с одинаковым полным путём одного файла, даже если теги или
+    external id изменились после rescan.
 
     Зачем. `library_scan` historically сканировал диск ПЕРВЫМ, поэтому у
     никогда неигранных треков канонической строкой становилась локальная копия
@@ -795,16 +879,43 @@ def recannonicalize(db, dry_run: bool = True, limit_groups: int = 10000) -> dict
             "action": "drop_local",
         })
 
+    # Stable file identity is a separate, stronger signal than mutable tags.
+    # It recovers local + Navidrome copies and old + new Navidrome ids after a
+    # rescan even when artist/title changed. Full path + server must match.
+    already_dropped = {str(drop) for p in plan for drop in p["drop_ids"]}
+    already_kept = {str(p["keep_id"]) for p in plan}
+    for p in find_path_duplicate_groups(db):
+        keep_id = str(p["keep_id"])
+        if keep_id in already_dropped:
+            continue
+        drop_ids = [
+            str(drop) for drop in p["drop_ids"]
+            if str(drop) != keep_id
+            and str(drop) not in already_dropped
+            and str(drop) not in already_kept
+        ]
+        if not drop_ids:
+            continue
+        plan.append({
+            **p,
+            "drop_ids": drop_ids,
+            "drop_count": len(drop_ids),
+            "features_moving": sum(1 for drop in drop_ids if drop in feat_ids),
+        })
+        already_dropped.update(drop_ids)
+        already_kept.add(keep_id)
+
     if dry_run:
         return {
             "dry_run": True,
             "groups": len(plan),
             "recannonicalize": 0,
-            "drop_local": len(plan),
+            "drop_local": sum(1 for p in plan if p.get("action") == "drop_local"),
+            "same_file": sum(1 for p in plan if p.get("action") == "merge_same_file"),
             "tracks_to_merge": sum(p["drop_count"] for p in plan),
-            "features_to_move": sum(p["features_moving"] for p in plan),
-            "by_tier": {t: sum(1 for p in plan if p["tier"] == t)
-                        for t in AUTO_MERGE_TIERS},
+            "features_to_move": sum(p.get("features_moving", 0) for p in plan),
+            "by_tier": {t: sum(1 for p in plan if p.get("tier") == t)
+                        for t in (*AUTO_MERGE_TIERS, "same_file")},
             "needs_review": len(review),
             "review_sample": review[:50],
             "local_orphans": len(cands["local_orphans"]),
@@ -812,8 +923,9 @@ def recannonicalize(db, dry_run: bool = True, limit_groups: int = 10000) -> dict
             "unmatchable_samples": cands["unmatchable"][:10],
             "plan": plan[:200],
             "note": ("Сливаются только exact_meta (название+артист+альбом, "
-                     "длительность ±2с) и norm_meta (название+артист, "
-                     "длительность в мягком допуске 5с или 1%). Остальное — в "
+                     "длительность ±2с), norm_meta (название+артист, "
+                     "длительность в мягком допуске 5с или 1%) и записи "
+                     "с одинаковым полным путём одного файла. Остальное — в "
                      "needs_review и не трогается. Каждая песня отдельным "
                      "commit: можно остановить, состояние останется целым."),
         }
@@ -824,7 +936,7 @@ def recannonicalize(db, dry_run: bool = True, limit_groups: int = 10000) -> dict
             res = merge_tracks(db, p["keep_id"], p["drop_ids"])
             if res.get("ok"):
                 merged += res["merged"]
-                feats += p["features_moving"]
+                feats += p.get("features_moving", 0)
         except Exception as e:  # noqa: BLE001 — одна битая пара не валит всё
             logger.warning("recannonicalize {} failed: {}", p["key"], e)
             db.rollback()
@@ -834,7 +946,8 @@ def recannonicalize(db, dry_run: bool = True, limit_groups: int = 10000) -> dict
         "dry_run": False,
         "groups": len(plan),
         "recannonicalize": 0,
-        "drop_local": len(plan),
+        "drop_local": sum(1 for p in plan if p.get("action") == "drop_local"),
+        "same_file": sum(1 for p in plan if p.get("action") == "merge_same_file"),
         "tracks_merged": merged,
         "features_moved": feats,
         "needs_review": len(review),
