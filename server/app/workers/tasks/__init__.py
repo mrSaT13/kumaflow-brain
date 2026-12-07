@@ -713,6 +713,7 @@ def library_scan(run_id: str, *args, **kwargs) -> dict:
                     _append_log(run_id, "info", "получаю список альбомов постранично (по 500)…")
                     _page_size = 500
                     _page_offset = 0
+                    _seen_album_ids: set[str] = set()
                     queued_albums: list = []
                     while True:
                         try:
@@ -722,10 +723,19 @@ def library_scan(run_id: str, *args, **kwargs) -> dict:
                             break
                         if not _page:
                             break
+                        _incoming_ids = {
+                            str(alb.get("id"))
+                            for alb in _page
+                            if isinstance(alb, dict) and alb.get("id")
+                        }
+                        if not _incoming_ids or _incoming_ids.issubset(_seen_album_ids):
+                            break
+                        # A short page is not proof that the library ended:
+                        # servers may cap the requested page size. Only an
+                        # empty page (or one with no new album ids) stops.
+                        _seen_album_ids.update(_incoming_ids)
                         queued_albums.extend(_page)
                         _page_offset += len(_page)
-                        if len(_page) < _page_size:
-                            break
                         if (_page_offset // _page_size) % 4 == 0:
                             _append_log(run_id, "info", f"Загружено альбомов: {len(queued_albums)}…")
                     total_albums = len(queued_albums)
