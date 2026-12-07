@@ -121,7 +121,8 @@ def _feedback_provenance(event: dict) -> dict:
         "session_id": _str(_pick(event, "session_id", "sessionId")),
         "radio_session_id": _str(_pick(event, "radio_session_id", "radioSessionId")),
         "batch_id": _str(_pick(event, "batch_id", "batchId")),
-        "rendered_position": _pick(event, "rendered_position", "renderedPosition"),
+        "sequence": _to_optional_int(_pick(event, "sequence", "batchSequence", "batch_sequence")),
+        "rendered_position": _to_optional_int(_pick(event, "rendered_position", "renderedPosition", "rendered", "rank")),
         "reason_code": _str(_pick(event, "reason_code", "reasonCode")),
         "id_for_from": _str(_pick(event, "id_for_from", "idForFrom")),
         "rebuild_reason": _str(_pick(event, "rebuild_reason", "rebuildReason")),
@@ -708,7 +709,7 @@ def record_events(db, user_id: str, events: list[dict], limit: int = 500) -> dic
             if db.query(Favorite).filter_by(user_id=user_id, track_id=tid).first() is None:
                 db.add(Favorite(user_id=user_id, track_id=tid))
             update_taste_signals(
-                db, user_id, _t, action, pos, _hour, _dow,
+                db, user_id, _t, "like" if action == "favorite" else action, pos, _hour, _dow,
                 listened_seconds=_event_seconds(
                     e, "listened_seconds", "listenedSeconds", "totalPlayedSeconds",
                     "total_played_seconds", "played_seconds", "playedSeconds",
@@ -726,8 +727,8 @@ def record_events(db, user_id: str, events: list[dict], limit: int = 500) -> dic
                 pass
             stored += 1
             continue
-        if action == "dislike":
-            _add_dislike(db, user_id, tid, "mobile")
+        if action in ("dislike", "ban"):
+            _add_dislike(db, user_id, tid, "mobile" if action == "dislike" else "ban")
             _clear_tombstones(db, user_id, "dislike",
                               str(_t.external_id or "") or tid, tid)
             # Явный дизлайк с плеера — единственный источник автобана
@@ -736,7 +737,7 @@ def record_events(db, user_id: str, events: list[dict], limit: int = 500) -> dic
             if _maybe_autoban(db, user_id, _an or None):
                 auto_bans.append(_an)
             update_taste_signals(
-                db, user_id, _t, action, pos, _hour, _dow,
+                db, user_id, _t, "dislike" if action == "ban" else action, pos, _hour, _dow,
                 listened_seconds=_event_seconds(
                     e, "listened_seconds", "listenedSeconds", "totalPlayedSeconds",
                     "total_played_seconds", "played_seconds", "playedSeconds",
@@ -746,7 +747,7 @@ def record_events(db, user_id: str, events: list[dict], limit: int = 500) -> dic
                 from app.services import rec_feedback as _rfb2
 
                 _rfb2.mark_outcome(
-                    db, user_id, tid, "dislike", pos,
+                    db, user_id, tid, "ban" if action == "ban" else "dislike", pos,
                     _t.duration_sec if _t else None,
                     **_feedback_provenance(e),
                 )
@@ -780,6 +781,7 @@ def record_events(db, user_id: str, events: list[dict], limit: int = 500) -> dic
         session_id = _str(_pick(e, "session_id", "sessionId"))
         radio_session_id = _str(_pick(e, "radio_session_id", "radioSessionId"))
         batch_id = _str(_pick(e, "batch_id", "batchId"))
+        sequence = _to_optional_int(_pick(e, "sequence", "batchSequence", "batch_sequence"))
         reason = _str(_pick(e, "reason", "reasonCode", "reason_code", "skip_reason", "skipReason"))
         change_reason = _str(_pick(e, "change_reason", "changeReason", "changed_reason"))
         event_source = _str(_pick(e, "event_source", "source", "from_source"))
@@ -797,6 +799,8 @@ def record_events(db, user_id: str, events: list[dict], limit: int = 500) -> dic
             position_sec=pos, hour=_hour, day_of_week=_dow,
             event_id=event_id, play_id=play_id, session_id=session_id,
             radio_session_id=radio_session_id, batch_id=batch_id,
+            sequence=sequence,
+            rendered_position=_to_optional_int(_pick(e, "rendered_position", "renderedPosition", "rendered", "rank")),
             listened_seconds=listened_seconds, end_position_sec=end_position_sec,
             track_duration_sec=track_duration_sec, event_timestamp=event_timestamp,
             reason=reason, change_reason=change_reason, event_source=event_source,
@@ -826,7 +830,8 @@ def record_events(db, user_id: str, events: list[dict], limit: int = 500) -> dic
                 session_id=session_id,
                 radio_session_id=radio_session_id,
                 batch_id=batch_id,
-                rendered_position=_pick(e, "rendered_position", "renderedPosition"),
+                sequence=sequence,
+                rendered_position=_to_optional_int(_pick(e, "rendered_position", "renderedPosition", "rendered", "rank")),
                 reason_code=_str(_pick(e, "reason_code", "reasonCode")),
                 id_for_from=id_for_from,
                 rebuild_reason=_str(_pick(e, "rebuild_reason", "rebuildReason")),
@@ -1257,6 +1262,15 @@ def _to_int(v, default: int = 0) -> int:
         return int(float(v))
     except (TypeError, ValueError):
         return default
+
+
+def _to_optional_int(v) -> int | None:
+    if v is None or v == "":
+        return None
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return None
 
 
 def _merged_taste_view(profs: dict) -> dict:
