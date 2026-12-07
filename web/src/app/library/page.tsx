@@ -475,6 +475,7 @@ function DuplicatesSection({ refreshTracks }: { refreshTracks: () => void }) {
       setPlan(r);
       toast(
         `План: ${r.groups} групп, перелить треков ${r.tracks_to_merge ?? 0}` +
+        `${r.same_file ? `, по одному файлу ${r.same_file}` : ""}` +
         `${r.recannonicalize ? `, из них ${r.recannonicalize} с неверным каноническим` : ""}.`,
         "info",
       );
@@ -592,9 +593,14 @@ function DuplicatesSection({ refreshTracks }: { refreshTracks: () => void }) {
               Показать план
             </button>
             {plan?.dry_run && (
-              <button className="kuma-pill hover:text-text" onClick={applyFix} disabled={busy}>
-                Перелить {plan.tracks_to_merge ?? 0} треков
-              </button>
+              <>
+                <span className="text-muted self-center">
+                  same_file: {plan.same_file ?? 0} · tracks_to_merge: {plan.tracks_to_merge ?? 0} · groups: {plan.groups}
+                </span>
+                <button className="kuma-pill hover:text-text" onClick={applyFix} disabled={busy || !(plan.tracks_to_merge ?? 0)}>
+                  Перелить {plan.tracks_to_merge ?? 0} треков
+                </button>
+              </>
             )}
               </>
             )}
