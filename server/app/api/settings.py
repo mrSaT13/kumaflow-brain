@@ -417,6 +417,7 @@ def _database_pool_response(db: Session) -> dict:
         active_pool_config,
         effective_pool_config,
         env_pool_config,
+        pool_max_total,
         pool_settings_supported,
         pool_status,
         read_saved_pool_config,
@@ -425,6 +426,10 @@ def _database_pool_response(db: Session) -> dict:
     configured = effective_pool_config(db)
     saved = read_saved_pool_config(db)
     env = env_pool_config()
+    cap = pool_max_total()
+    desired = dict(env)
+    desired.update({k: v for k, v in saved.items()
+                    if k in desired and isinstance(v, int) and not isinstance(v, bool)})
     return {
         "ok": True,
         **configured,
@@ -432,6 +437,9 @@ def _database_pool_response(db: Session) -> dict:
         "active": active_pool_config(),
         "saved": {k: saved[k] for k in configured if k in saved},
         "env_defaults": env,
+        "max_total": cap,
+        "capped": bool(cap is not None
+                       and desired["pool_size"] + desired["max_overflow"] > cap),
         "sources": {k: ("db" if k in saved else "env") for k in configured},
         "env_vars": DATABASE_POOL_ENV_ALIASES,
         "pool": pool_status(),

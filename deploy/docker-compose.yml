@@ -61,6 +61,9 @@ services:
       POSTGRES_HOST: postgres
       REDIS_HOST: redis
       NAVIDROME_URL: http://navidrome:4533
+      # Потолок пула на процесс (см. корневой docker-compose.yml).
+      DB_POOL_MAX_TOTAL: "12"
+      DB_IDLE_IN_TX_TIMEOUT_MS: "180000"
     ports:
       - "8000:8000"
 
@@ -87,6 +90,7 @@ services:
       # snapshots. Джобы накапливались бы в Redis вечно. audio/clap в dev
       # слушает тот же воркер, отдельные worker-audio/worker-clap не нужны.
       QUEUES: high,default,light,audio,clap
+      DB_POOL_MAX_TOTAL: "6"
       # MUSIC_DIR берётся из server/.env; чтобы worker видел файлы —
       # примонтируй ту же папку, что у navidrome (только чтение):
       # volumes:
@@ -112,6 +116,7 @@ services:
       DB_URL_OVERRIDE: ""
       POSTGRES_HOST: postgres
       REDIS_HOST: redis
+      DB_POOL_MAX_TOTAL: "6"
     # У образа есть HEALTHCHECK на :8000/health, а scheduler порт не слушает.
     healthcheck:
       disable: true

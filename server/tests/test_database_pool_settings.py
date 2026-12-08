@@ -137,3 +137,62 @@ def test_queuepool_hot_resize_does_not_close_checkedout_connections():
     finally:
         database.engine.pool = old_pool
         pool.dispose()
+
+
+def test_pool_max_total_caps_env_and_saved_config(monkeypatch):
+    monkeypatch.setenv("DB_POOL_SIZE", "30")
+    monkeypatch.setenv("DB_POOL_MAX_OVERFLOW", "40")
+    monkeypatch.setenv("DB_POOL_TIMEOUT", "20")
+    monkeypatch.setenv(database.POOL_MAX_TOTAL_ENV, "12")
+    assert database.effective_pool_config() == {
+        "pool_size": 12, "max_overflow": 0, "pool_timeout": 20}
+
+    db = SessionLocal()
+    try:
+        row = db.get(AppSetting, database.DATABASE_POOL_SETTING_KEY)
+        value = {"pool_size": 4, "max_overflow": 20, "pool_timeout": 9}
+        if row is None:
+            db.add(AppSetting(key=database.DATABASE_POOL_SETTING_KEY, value=value))
+        else:
+            row.value = value
+        db.commit()
+        # Веб-настройка тоже не может обойти потолок процесса.
+        assert database.effective_pool_config(db) == {
+            "pool_size": 4, "max_overflow": 8, "pool_timeout": 9}
+    finally:
+        db.close()
+
+
+def test_apply_pool_config_respects_max_total(monkeypatch):
+    from sqlalchemy.pool import QueuePool
+
+    class FakeDBAPIConnection:
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.delenv("DB_POOL_SIZE", raising=False)
+    monkeypatch.delenv("DB_POOL_MAX_OVERFLOW", raising=False)
+    monkeypatch.delenv("DB_POOL_TIMEOUT", raising=False)
+    monkeypatch.setenv(database.POOL_MAX_TOTAL_ENV, "5")
+    pool = QueuePool(FakeDBAPIConnection, pool_size=1, max_overflow=1, timeout=30)
+    old_pool = database.engine.pool
+    database.engine.pool = pool
+    try:
+        assert database.apply_pool_config({"pool_size": 10, "max_overflow": 20, "pool_timeout": 15})
+        assert database.active_pool_config() == {
+            "pool_size": 5, "max_overflow": 0, "pool_timeout": 15}
+    finally:
+        database.engine.pool = old_pool
+        pool.dispose()
+
+
+def test_connect_options_add_idle_timeout_only_when_configured(monkeypatch):
+    monkeypatch.delenv(database.IDLE_IN_TX_TIMEOUT_ENV, raising=False)
+    assert database._connect_options() == "-c statement_timeout=30000"
+    monkeypatch.setenv(database.IDLE_IN_TX_TIMEOUT_ENV, "180000")
+    assert "idle_in_transaction_session_timeout=180000" in database._connect_options()
+    monkeypatch.setenv(database.IDLE_IN_TX_TIMEOUT_ENV, "abc")
+    assert "idle_in_transaction" not in database._connect_options()

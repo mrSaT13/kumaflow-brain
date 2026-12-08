@@ -29,6 +29,19 @@ POOL_ENV_VARS = {
     "pool_timeout": "DB_POOL_TIMEOUT",
 }
 POOL_DEFAULTS = {"pool_size": 10, "max_overflow": 20, "pool_timeout": 30}
+# Жёсткий потолок пула на ОДИН процесс (pool_size + max_overflow).
+# Веб-настройка database_pool общая для всех контейнеров, поэтому один и тот же
+# pool_size применялся и к 2 uvicorn-воркерам, и к 4 RQ-процессам:
+# 30 × 6 = 180 соединений при max_connections=100. Кап задаётся в compose
+# отдельно каждому сервису (DB_POOL_MAX_TOTAL) и ограничивает любой источник
+# (env ИЛИ веб-настройка), не ломая остальные ручки.
+POOL_MAX_TOTAL_ENV = "DB_POOL_MAX_TOTAL"
+# Сколько процесс может висеть idle in transaction, прежде чем Postgres сам
+# закроет соединение (мс). Пусто = не ограничиваем. Рекомендуется только для
+# backend (короткие HTTP-запросы), НЕ для воркеров с долгим анализом аудио.
+IDLE_IN_TX_TIMEOUT_ENV = "DB_IDLE_IN_TX_TIMEOUT_MS"
+# Имя в pg_stat_activity: kumaflow-<pid>. По pid совпадает со строкой SLOW в логе.
+DB_APP_NAME_ENV = "DB_APP_NAME"
 
 
 def validate_pool_value(field: str, value: object) -> int:
@@ -67,6 +80,33 @@ def env_pool_config() -> dict[str, int]:
     return {field: _env_int(field) for field in POOL_CONFIG_FIELDS}
 
 
+def _env_positive_int(name: str) -> int | None:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return value if value >= 1 else None
+
+
+def pool_max_total() -> int | None:
+    """Per-process cap for pool_size + max_overflow (None = no cap)."""
+    return _env_positive_int(POOL_MAX_TOTAL_ENV)
+
+
+def _cap_pool_config(config: dict[str, int]) -> dict[str, int]:
+    """Apply the per-process cap: shrink overflow first, then pool_size."""
+    cap = pool_max_total()
+    out = dict(config)
+    if cap is None or out["pool_size"] + out["max_overflow"] <= cap:
+        return out
+    out["pool_size"] = max(1, min(out["pool_size"], cap))
+    out["max_overflow"] = max(0, min(out["max_overflow"], cap - out["pool_size"]))
+    return out
+
+
 def _safe_pool_config(overrides: object, *, base: dict[str, int]) -> dict[str, int]:
     result = dict(base)
     if not isinstance(overrides, dict):
@@ -97,11 +137,16 @@ def read_saved_pool_config(db: Session) -> dict[str, int | str]:
 
 
 def effective_pool_config(db: Session | None = None) -> dict[str, int]:
-    """Saved web settings override env; missing fields inherit env."""
+    """Saved web settings override env; missing fields inherit env.
+
+    The per-process `DB_POOL_MAX_TOTAL` cap applies last: it limits any
+    source so one shared web setting cannot exhaust Postgres connections
+    across every container.
+    """
     base = env_pool_config()
     if db is None:
-        return base
-    return _safe_pool_config(read_saved_pool_config(db), base=base)
+        return _cap_pool_config(base)
+    return _cap_pool_config(_safe_pool_config(read_saved_pool_config(db), base=base))
 
 
 def active_pool_config() -> dict[str, int]:
@@ -213,7 +258,7 @@ def apply_pool_config(config: dict[str, int]) -> bool:
     if not isinstance(pool, QueuePool):  # narrowing for type checkers
         return False
 
-    merged = _safe_pool_config(config, base=active_pool_config())
+    merged = _cap_pool_config(_safe_pool_config(config, base=active_pool_config()))
     pool_size = merged["pool_size"]
     max_overflow = merged["max_overflow"]
     pool_timeout = merged["pool_timeout"]
@@ -287,6 +332,27 @@ def sync_pool_settings_from_db(existing_db: Session | None = None) -> dict[str, 
             db.close()
 
 
+def _connect_options() -> str:
+    """libpq `options`: statement timeout + optional idle-in-transaction cap.
+
+    `idle_in_transaction_session_timeout` is a PostgreSQL-side safety net:
+    a session that holds a transaction with no query running for this long
+    is terminated and its pool slot comes back. It resets on every query,
+    so normal chunked work is unaffected.
+    """
+    opts = ["-c statement_timeout=30000"]
+    idle_ms = _env_positive_int(IDLE_IN_TX_TIMEOUT_ENV)
+    if idle_ms is not None:
+        opts.append(f"-c idle_in_transaction_session_timeout={idle_ms}")
+    return " ".join(opts)
+
+
+def _application_name() -> str:
+    """pg_stat_activity label; pid matches the SLOW log line."""
+    base = (os.environ.get(DB_APP_NAME_ENV) or "kumaflow").strip()[:40] or "kumaflow"
+    return f"{base}-{os.getpid()}"[:63]
+
+
 def _make_engine(url: str, *, test: bool = False):
     """sqlite — StaticPool (один коннект, общий для потоков тестов);
     остальное — пул как раньше. Тестам — всегда тестовый режим."""
@@ -298,7 +364,7 @@ def _make_engine(url: str, *, test: bool = False):
             connect_args={"check_same_thread": False},
             future=True,
         )
-    _pool = env_pool_config()
+    _pool = _cap_pool_config(env_pool_config())
     return create_engine(
         url,
         pool_pre_ping=True,
@@ -310,7 +376,11 @@ def _make_engine(url: str, *, test: bool = False):
         pool_recycle=1800,
         # Страховка от убежавшего запроса: один медленный SELECT больше не
         # держит слот пула минутами, пул не уходит в TimeoutError каскадом.
-        connect_args={"connect_timeout": 5, "options": "-c statement_timeout=30000"},
+        connect_args={
+            "connect_timeout": 5,
+            "application_name": _application_name(),
+            "options": _connect_options(),
+        },
         future=True,
     )
 

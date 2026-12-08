@@ -24,6 +24,13 @@
       ```
       `pg_stat_statements` надо включить один раз в БД:
       `ALTER SYSTEM SET shared_preload_libraries='pg_stat_statements';` + рестарт.
+- [x] **Встроенный замер фаз волны (`WAVE_TIMING`).** `wave_continue` пишет одну
+      строку в лог для запросов дольше 2 с:
+      `WAVE_TIMING pid=... user=... count=... total=... apply_delta=...
+      drift=... seeds=... collab=... pool_dedup=... filters=... score=...
+      select=... enrich=... served=... post=...`
+      По ней видно, какая фаза съедает время, а `pid` сопоставляется с
+      `application_name`/`SLOW pid=` и PID из отчёта DB pool.
 - [ ] **Зафиксировать «до»:** время `/api/now-playing` и `curl /api/debug/pool`
       (checkedout/size) при открытой главной странице 5 минут.
 - [ ] **Сравнить «после» деплоя 0.3.9** с теми же цифрами. Если разницы нет —
@@ -146,8 +153,14 @@ offset и seed, то есть ключ стабильный и попадать 
       `--workers 2`, пул БД `pool_size=10 + max_overflow=20` → **60 соединений
       на backend** плюс по 30 у `worker`, `worker-audio`, `worker-clap`,
       `scheduler`. При полном использовании ~180 при `max_connections=100`
-      у `postgres:16-alpine`. Прямо сейчас это замаскировано инцидентом выше;
-      после фикса проверить и свести к разумному.
+      у `postgres:16-alpine`.
+      **Частично закрыто:** у каждого процесса есть потолок
+      `DB_POOL_MAX_TOTAL` (pool_size + max_overflow). В `docker-compose.yml`
+      backend = 12 (2 × 12 = 24), воркеры/шедулер = 6. Веб-настройка пула
+      по-прежнему общая, но потолок процесса её ограничивает. Backend также
+      получает `DB_IDLE_IN_TX_TIMEOUT_MS=180000`: Postgres сам закрывает
+      сессию, висящую в транзакции без запроса 3 минуты. Остаётся проверить
+      фактическое число соединений `pg_stat_activity` под нагрузкой.
 
 ## Безопасность
 

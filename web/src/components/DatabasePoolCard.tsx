@@ -159,6 +159,12 @@ export default function DatabasePoolCard() {
             <code className="kuma-pill">DB_POOL_SIZE</code>, <code className="kuma-pill">DB_POOL_MAX_OVERFLOW</code>,{" "}
             <code className="kuma-pill">DB_POOL_TIMEOUT</code>.
           </p>
+          {data?.max_total != null && (
+            <p className="text-xs text-muted mt-1">
+              Потолок на процесс: <code className="kuma-pill">DB_POOL_MAX_TOTAL={data.max_total}</code>
+              {data.capped ? " — сохранённые значения обрезаны до потолка." : " — значения в пределах потолка."}
+            </p>
+          )}
         </div>
         <Badge tone={supported ? "ok" : "warn"}>{supported ? "runtime resize" : "недоступно для этого engine"}</Badge>
       </div>

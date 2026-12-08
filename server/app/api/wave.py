@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import threading
 import uuid
 from typing import Any
 
@@ -229,6 +231,45 @@ def _require_user(db: Session, user_id: str):
     return u
 
 
+# Ограничитель одновременных пересчётов волны: пока выдача медленная, плеер
+# повторяет запрос, и несколько параллельных волн держат пул БД и CPU,
+# замедляя друг друга (лавина). Лишний запрос сразу получает 429, без
+# ожидания слота (ждать, держа открытую транзакцию, — ещё хуже); клиент
+# уходит в локальный фолбэк и вернётся с новой волной позже.
+# WAVE_MAX_CONCURRENCY=0 выключает ограничитель. Лимит на процесс:
+# 2 воркера × 2 = 4 одновременные волны на весь backend.
+_WAVE_MAX_CONCURRENCY_ENV = "WAVE_MAX_CONCURRENCY"
+
+
+def _make_wave_limiter():
+    raw = (os.environ.get(_WAVE_MAX_CONCURRENCY_ENV) or "2").strip()
+    try:
+        n = int(raw)
+    except ValueError:
+        n = 2
+    return threading.BoundedSemaphore(n) if n > 0 else None
+
+
+_WAVE_LIMITER = _make_wave_limiter()
+
+
+def _acquire_wave_slot():
+    limiter = _WAVE_LIMITER
+    if limiter is None:
+        return None
+    if not limiter.acquire(blocking=False):
+        raise HTTPException(429, "wave is busy, retry in a few seconds")
+    return limiter
+
+
+def _release_wave_slot(limiter) -> None:
+    if limiter is not None:
+        try:
+            limiter.release()
+        except Exception:
+            pass
+
+
 @router.post('/continue')
 def wave_continue(payload: dict, request: Request, db: Session = Depends(get_db)):
     """Аддитивная волна: клиент шлёт что уже есть + дельту, сервер докладывает.
@@ -248,6 +289,7 @@ def wave_continue(payload: dict, request: Request, db: Session = Depends(get_db)
     # принимающее устройство не понимает, что продолжает Мою волну, а не
     # пользовательский плейлист.
     dev = _norm_device((payload or {}).get('device'))
+    _slot = _acquire_wave_slot()
     try:
         # Общие пилюли волны: чего запрос не прислал — доберём из stored
         # (настроил на мобильном — ПК подхватит). Явный ключ запроса
@@ -332,6 +374,14 @@ def wave_continue(payload: dict, request: Request, db: Session = Depends(get_db)
         from app.core.logging import get_logger as _gl
         _gl('api.wave').exception('wave continue failed')
         raise HTTPException(500, f'wave failed: {str(e)[:300]}')
+    finally:
+        _release_wave_slot(_slot)
+        try:
+            _wtimer = db.info.pop("wave_timer", None)
+            if _wtimer is not None:
+                _wtimer.log()
+        except Exception:
+            pass
 
 
 @router.get('/options')
