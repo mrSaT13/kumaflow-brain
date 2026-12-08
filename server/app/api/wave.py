@@ -307,6 +307,12 @@ def wave_continue(payload: dict, request: Request, db: Session = Depends(get_db)
                 result['wave_session'] = _sess
         except Exception:
             pass
+        try:
+            from app.db.database import release_read_only_transaction as _release_read_only
+
+            _release_read_only(db)  # DB phase done; don't hold checkout during Redis.
+        except Exception:
+            pass
         # Помечаем слот: с этого момента очередь, которую он опубликует, —
         # Моя волна с конкретными пилюлями. Настройки отдаём словарём, а не
         # строкой: подписи формирует клиент своими же waveLabel.
@@ -482,6 +488,13 @@ def wave_publish(payload: dict, request: Request, db: Session = Depends(get_db))
         raise HTTPException(400, 'user_id required')
     check_body_user(getattr(request.state, "brain_token", None), user_id)
     u = _require_user(db, user_id)
+    uid = str(u.id)
+    try:
+        from app.db.database import release_read_only_transaction as _release_read_only
+
+        _release_read_only(db)  # don't hold PostgreSQL while doing Redis I/O
+    except Exception:
+        pass
     queue = [str(x) for x in (list((payload or {}).get('queue') or [])[:100]) if str(x)]
     cur = (payload or {}).get('current_track_id')
     slot = _norm_device((payload or {}).get('device'))
@@ -491,13 +504,13 @@ def wave_publish(payload: dict, request: Request, db: Session = Depends(get_db))
         except (TypeError, ValueError):
             return None
     pri = (payload or {})
-    prev = _live_get(str(u.id), slot) or {}
+    prev = _live_get(uid, slot) or {}
     prev_name = prev.get('playlist_name')
     prev_set = prev.get('wave_settings')
     cli_name = str(pri.get('playlist_name') or '').strip()[:120]
     cli_set = pri.get('wave_settings')
     cli_set = cli_set if isinstance(cli_set, dict) and cli_set else None
-    _live_put(str(u.id), {'queue': queue,
+    _live_put(uid, {'queue': queue,
                           'current_track_id': str(cur) if cur else None,
                           'position_sec': _int(pri.get('position_sec')),
                           'duration_sec': _int(pri.get('duration_sec')),
@@ -513,7 +526,7 @@ def wave_publish(payload: dict, request: Request, db: Session = Depends(get_db))
                           # устройство продолжит ленту по вкусу, а не по сиду.
                           'radio_seed': str(pri.get('radio_seed') or '').strip()[:160] or None},
               device=slot)
-    return {'ok': True, 'user_id': str(u.id), 'queued': len(queue), 'device_id': slot}
+    return {'ok': True, 'user_id': uid, 'queued': len(queue), 'device_id': slot}
 
 
 def _devices_summary(user_id: str, db=None) -> list[dict]:
@@ -534,6 +547,13 @@ def _devices_summary(user_id: str, db=None) -> list[dict]:
             }
         except Exception:
             names = {}
+        # No PostgreSQL query is needed while scanning Redis live slots.
+        try:
+            from app.db.database import release_read_only_transaction as _release_read_only
+
+            _release_read_only(db)
+        except Exception:
+            pass
     out: list[dict] = []
     for slot, e, age in _live_slots(user_id):
         q = [str(x) for x in (e.get('queue') or []) if str(x)]

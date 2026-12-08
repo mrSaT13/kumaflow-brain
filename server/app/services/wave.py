@@ -1496,7 +1496,8 @@ def score_candidates(db, user_id: str, candidate_ids: list[str],
                      cur_energy: float | None = None,
                      mood_target: dict[str, float] | None = None,
                      mood_radius: float | None = None,
-                     genre_vecs: dict[str, dict[str, float]] | None = None
+                     genre_vecs: dict[str, dict[str, float]] | None = None,
+                     release_read_only_transaction: bool = False,
                      ) -> list[dict]:
     """Порт TrackScorer.scoreAndRankTracks на наших таблицах.
 
@@ -1918,6 +1919,10 @@ def score_candidates(db, user_id: str, candidate_ids: list[str],
                     vibe_vecs.append(_vv)
         except Exception:
             pass
+    if release_read_only_transaction:
+        from app.db.database import release_read_only_transaction as _release_read_only
+
+        _release_read_only(db)
     for tid in candidate_ids:
         t = tracks.get(tid)
         if not t:
@@ -4649,7 +4654,8 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                               clap_map=clap_map or None,
                               clap_weight=None,
                               mood_arm=mood_arm_map or None,
-                              cur_energy=_cur_en2)
+                              cur_energy=_cur_en2,
+                              release_read_only_transaction=True)
     # Недавнее реже (новизна как у cold-start novelty=True): уже учтено
     # novelty-членом, дубли очереди на всякий случай режем ещё раз
     ranked = [r for r in ranked if r['track_id'] not in played]
