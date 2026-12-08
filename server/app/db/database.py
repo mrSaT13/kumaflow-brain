@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from contextlib import contextmanager
 from typing import Iterator
 
@@ -30,12 +31,24 @@ def _make_engine(url: str, *, test: bool = False):
             connect_args={"check_same_thread": False},
             future=True,
         )
+    try:
+        _pool_size = max(1, int(os.environ.get("DB_POOL_SIZE", "10") or 10))
+    except ValueError:
+        _pool_size = 10
+    try:
+        _max_overflow = max(0, int(os.environ.get("DB_POOL_MAX_OVERFLOW", "20") or 20))
+    except ValueError:
+        _max_overflow = 20
+    try:
+        _pool_timeout = max(1, int(os.environ.get("DB_POOL_TIMEOUT", "30") or 30))
+    except ValueError:
+        _pool_timeout = 30
     return create_engine(
         url,
         pool_pre_ping=True,
-        pool_size=10,
-        max_overflow=20,
-        pool_timeout=30,
+        pool_size=_pool_size,
+        max_overflow=_max_overflow,
+        pool_timeout=_pool_timeout,
         # Протухшие соединения PG (перезапуск, idle-timeout) иначе
         # возвращаются в пул мёртвыми и держат слот до первого запроса.
         pool_recycle=1800,

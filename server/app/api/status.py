@@ -13,6 +13,25 @@ def health() -> dict:
     return {"status": "ok"}
 
 
+@router.get("/db-pool")
+def db_pool() -> dict:
+    from app.db.database import engine
+
+    pool = engine.pool
+    out = {"status": pool.status()}
+    for name in ("size", "checkedin", "checkedout", "overflow"):
+        try:
+            fn = getattr(pool, name)
+            out[name] = fn() if callable(fn) else None
+        except Exception:
+            out[name] = None
+    try:
+        out["pool_type"] = type(pool).__name__
+    except Exception:
+        pass
+    return out
+
+
 @router.get("/version")
 def version() -> dict:
     from app.core.time import resolve_tz_name, server_now, server_tz
