@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -400,6 +401,175 @@ def save_automation(payload: dict, db: Session = Depends(get_db)):
 
     flags = _auto.set_flags(dict(payload or {}), db)
     return {"ok": True, "flags": flags}
+
+
+# ------------------------------ DB pool ------------------------------
+
+DATABASE_POOL_ENV_ALIASES = {
+    "pool_size": "DB_POOL_SIZE",
+    "max_overflow": "DB_POOL_MAX_OVERFLOW",
+    "pool_timeout": "DB_POOL_TIMEOUT",
+}
+
+
+def _database_pool_response(db: Session) -> dict:
+    from app.db.database import (
+        active_pool_config,
+        effective_pool_config,
+        env_pool_config,
+        pool_settings_supported,
+        pool_status,
+        read_saved_pool_config,
+    )
+
+    configured = effective_pool_config(db)
+    saved = read_saved_pool_config(db)
+    env = env_pool_config()
+    return {
+        "ok": True,
+        **configured,
+        "configured": configured,
+        "active": active_pool_config(),
+        "saved": {k: saved[k] for k in configured if k in saved},
+        "env_defaults": env,
+        "sources": {k: ("db" if k in saved else "env") for k in configured},
+        "env_vars": DATABASE_POOL_ENV_ALIASES,
+        "pool": pool_status(),
+        "pool_settings_supported": pool_settings_supported(),
+        # Every uvicorn worker has its own pool. Shared DB overrides are
+        # reloaded by all workers; a save applies immediately in this one.
+        "scope": "per_process_pool_shared_settings",
+        "sync_interval_seconds": 3,
+    }
+
+
+@router.get("/database-pool")
+def get_database_pool(db: Session = Depends(get_db)):
+    """DB pool knobs + live pool occupancy; no compose/container editing."""
+    return _database_pool_response(db)
+
+
+@router.put("/database-pool")
+def save_database_pool(payload: dict, db: Session = Depends(get_db)):
+    """Persist + hot-apply `pool_size`, `max_overflow`, `pool_timeout`.
+
+    Values saved in app_settings override DB_POOL_SIZE / DB_POOL_MAX_OVERFLOW /
+    DB_POOL_TIMEOUT. Partial updates inherit current effective values.
+    """
+    from app.db.database import (
+        DATABASE_POOL_SETTING_KEY,
+        POOL_CONFIG_FIELDS,
+        active_pool_config,
+        apply_pool_config,
+        effective_pool_config,
+        validate_pool_value,
+    )
+
+    incoming = dict(payload or {})
+    unknown = sorted(set(incoming) - set(POOL_CONFIG_FIELDS))
+    if unknown:
+        raise HTTPException(400, f"unknown pool setting(s): {', '.join(unknown)}")
+
+    updates: dict[str, int] = {}
+    for field in POOL_CONFIG_FIELDS:
+        if field not in incoming:
+            continue
+        try:
+            updates[field] = validate_pool_value(field, incoming[field])
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    old_runtime = active_pool_config()
+    old_row = db.get(AppSetting, DATABASE_POOL_SETTING_KEY)
+
+    configured = effective_pool_config(db)
+    new_config = {**configured, **updates}
+    applied_runtime = apply_pool_config(new_config)
+
+    try:
+        if old_row is None:
+            old_row = AppSetting(key=DATABASE_POOL_SETTING_KEY, value=new_config)
+            db.add(old_row)
+        else:
+            old_row.value = new_config
+        db.commit()
+    except Exception:
+        db.rollback()
+        if applied_runtime:
+            restore = {k: int(old_runtime.get(k, new_config[k])) for k in POOL_CONFIG_FIELDS}
+            apply_pool_config(restore)
+        raise
+
+    return _database_pool_response(db)
+
+
+@router.post("/database-pool/check")
+def check_database_pool():
+    """Verify DB access + inspect shared Postgres/Pool capacity. No restart."""
+    from app.db.database import (
+        effective_pool_config,
+        pool_settings_supported,
+        pool_status,
+    )
+    from app.db.database import SessionLocal
+
+    warnings: list[str] = []
+    database: dict[str, object] = {"connected": False}
+    db: Session | None = None
+    try:
+        db = SessionLocal()
+        db.execute(text("SELECT 1")).scalar_one()
+        database["connected"] = True
+
+        if db.get_bind().dialect.name == "postgresql":
+            max_connections = int(db.execute(text("SHOW max_connections")).scalar_one())
+            database["max_connections"] = max_connections
+
+            rows = db.execute(text("SELECT state, count(*) FROM pg_stat_activity GROUP BY state")).all()
+            by_state: dict[str, int] = {}
+            for state, count in rows:
+                by_state[str(state or "none")] = int(count or 0)
+            total = sum(by_state.values())
+            database["total_connections"] = total
+            database["active_connections"] = by_state.get("active", 0)
+            database["idle_connections"] = by_state.get("idle", 0)
+            database["idle_in_transaction"] = by_state.get("idle in transaction", 0)
+            database["by_state"] = by_state
+
+            try:
+                configured = effective_pool_config(db)
+            except Exception:
+                configured = {}
+            per_worker_capacity = int(configured.get("pool_size", 0)) + int(configured.get("max_overflow", 0))
+            database["per_worker_capacity"] = per_worker_capacity
+            if per_worker_capacity > max_connections:
+                warnings.append(
+                    f"Pool size + overflow per worker ({per_worker_capacity}) exceeds Postgres max_connections ({max_connections}); shared workers also compete."
+                )
+            if int(database.get("idle_in_transaction") or 0):
+                warnings.append("Some Postgres connections are idle in transaction; check slow/hung requests.")
+    except Exception as exc:  # return a visible check failure instead of a bare 500
+        if db is not None:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+        database["error"] = str(exc)[:500]
+        database["error_type"] = type(exc).__name__
+    finally:
+        if db is not None:
+            db.close()
+
+    if not pool_settings_supported():
+        warnings.append("Current engine does not expose runtime QueuePool sizing (e.g. SQLite); saved values apply to PostgreSQL QueuePool.")
+
+    return {
+        "ok": bool(database.get("connected")) and not database.get("error"),
+        "database": database,
+        "pool": pool_status(),
+        "pool_settings_supported": pool_settings_supported(),
+        "warnings": warnings,
+    }
 
 
 @tuning_router.get("/rec-tuning")

@@ -6,7 +6,7 @@ from typing import Iterator
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.pool import QueuePool, StaticPool
 
 from app.core.config import get_settings
 
@@ -20,6 +20,215 @@ class Base(DeclarativeBase):
     pass
 
 
+DATABASE_POOL_SETTING_KEY = "database_pool"
+POOL_CONFIG_FIELDS = ("pool_size", "max_overflow", "pool_timeout")
+POOL_MIN_VALUES = {"pool_size": 1, "max_overflow": 0, "pool_timeout": 1}
+POOL_ENV_VARS = {
+    "pool_size": "DB_POOL_SIZE",
+    "max_overflow": "DB_POOL_MAX_OVERFLOW",
+    "pool_timeout": "DB_POOL_TIMEOUT",
+}
+POOL_DEFAULTS = {"pool_size": 10, "max_overflow": 20, "pool_timeout": 30}
+
+
+def validate_pool_value(field: str, value: object) -> int:
+    """Strict integer validation for web/API values."""
+    if field not in POOL_MIN_VALUES:
+        raise ValueError(f"unknown pool setting: {field}")
+    minimum = POOL_MIN_VALUES[field]
+    if isinstance(value, bool):
+        raise ValueError(f"{field} must be an integer >= {minimum}")
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            number = int(value.strip())
+        except ValueError as exc:
+            raise ValueError(f"{field} must be an integer >= {minimum}") from exc
+    else:
+        raise ValueError(f"{field} must be an integer >= {minimum}")
+    if number < minimum:
+        raise ValueError(f"{field} must be an integer >= {minimum}")
+    return number
+
+
+def _env_int(field: str) -> int:
+    """Lenient env parsing; bad env values keep the built-in defaults."""
+    name = POOL_ENV_VARS[field]
+    default = POOL_DEFAULTS[field]
+    raw = os.environ.get(name, str(default)) or str(default)
+    try:
+        return validate_pool_value(field, raw)
+    except ValueError:
+        return default
+
+
+def env_pool_config() -> dict[str, int]:
+    return {field: _env_int(field) for field in POOL_CONFIG_FIELDS}
+
+
+def _safe_pool_config(overrides: object, *, base: dict[str, int]) -> dict[str, int]:
+    result = dict(base)
+    if not isinstance(overrides, dict):
+        return result
+    for field in POOL_CONFIG_FIELDS:
+        if field not in overrides or overrides[field] in (None, ""):
+            continue
+        try:
+            result[field] = validate_pool_value(field, overrides[field])
+        except ValueError:
+            # DB is not a trusted config source. Bad legacy/web values must not
+            # prevent the process from opening a pool.
+            continue
+    return result
+
+
+def read_saved_pool_config(db: Session) -> dict[str, int | str]:
+    """Raw saved web overrides (not merged with env), or {}."""
+    try:
+        from app.db.models import AppSetting
+
+        row = db.get(AppSetting, DATABASE_POOL_SETTING_KEY)
+    except Exception:
+        return {}
+    if row is None or not isinstance(row.value, dict):
+        return {}
+    return dict(row.value)
+
+
+def effective_pool_config(db: Session | None = None) -> dict[str, int]:
+    """Saved web settings override env; missing fields inherit env."""
+    base = env_pool_config()
+    if db is None:
+        return base
+    return _safe_pool_config(read_saved_pool_config(db), base=base)
+
+
+def active_pool_config() -> dict[str, int]:
+    pool = engine.pool
+    try:
+        pool_size = int(pool.size())
+    except Exception:
+        pool_size = 1
+    return {
+        "pool_size": pool_size,
+        "max_overflow": int(getattr(pool, "_max_overflow", 0) or 0),
+        "pool_timeout": int(getattr(pool, "_timeout", 0) or 0),
+    }
+
+
+def pool_status() -> dict[str, object]:
+    pool = engine.pool
+    out: dict[str, object] = {"status": pool.status(), "pool_type": type(pool).__name__}
+    for name in ("size", "checkedin", "checkedout", "overflow"):
+        try:
+            fn = getattr(pool, name)
+            out[name] = fn() if callable(fn) else None
+        except Exception:
+            out[name] = None
+    try:
+        checkedin = int(out.get("checkedin") or 0)
+        checkedout = int(out.get("checkedout") or 0)
+        out["total_connections"] = checkedin + checkedout
+    except Exception:
+        out["total_connections"] = None
+    return out
+
+
+def pool_settings_supported() -> bool:
+    return isinstance(getattr(engine, "pool", None), QueuePool)
+
+
+def apply_pool_config(config: dict[str, int]) -> bool:
+    """Apply pool size/overflow/timeout to this process without recreating it.
+
+    SQLAlchemy QueuePool has no public resize API. Adjust its idle capacity,
+    overflow budget and checkout timeout in place; checked-out connections are
+    not closed. On shrink, extra idle connections are closed immediately and
+    excess checked-out connections drain as they return. Other engines (SQLite
+    StaticPool, custom pools) simply ignore these knobs.
+    """
+    if not pool_settings_supported():
+        return False
+
+    pool = engine.pool
+    if not isinstance(pool, QueuePool):  # narrowing for type checkers
+        return False
+
+    merged = _safe_pool_config(config, base=active_pool_config())
+    pool_size = merged["pool_size"]
+    max_overflow = merged["max_overflow"]
+    pool_timeout = merged["pool_timeout"]
+    q = pool._pool  # SQLAlchemy Queue; resize is safe for new checkouts.
+    overflow_lock = getattr(pool, "_overflow_lock", None)
+    extra_idle = []
+
+    with q.mutex:
+        old_size = int(q.maxsize or 1)
+        checkedout_before = max(0, int(pool.checkedout()))
+        idle_before = max(0, int(q.qsize()))
+        q.maxsize = pool_size
+        # SQLAlchemy `_overflow == total_allocated - pool_size`.
+        # Preserve actual checked-in + checked-out count when capacity changes.
+        shift = old_size - pool_size
+        if shift:
+            if overflow_lock is None:
+                pool._overflow += shift
+            else:
+                with overflow_lock:
+                    pool._overflow += shift
+
+        # If capacity shrank, close only idle connections that are no longer
+        # needed. Checked-out connections are never interrupted.
+        if pool_size < old_size:
+            total_before = checkedout_before + idle_before
+            close_count = min(idle_before, max(0, total_before - pool_size))
+            while len(extra_idle) < close_count:
+                try:
+                    extra_idle.append(q.get(False))
+                except Exception:  # queue.Empty; another consumer won the race
+                    break
+            if extra_idle:
+                if overflow_lock is None:
+                    pool._overflow -= len(extra_idle)
+                else:
+                    with overflow_lock:
+                        pool._overflow -= len(extra_idle)
+
+        pool._max_overflow = max_overflow
+        pool._timeout = pool_timeout
+        # Wake checkout/return waiters; they re-evaluate current limits.
+        q.not_empty.notify_all()
+        q.not_full.notify_all()
+
+    for record in extra_idle:
+        try:
+            record.close()
+        except Exception:
+            pass
+    return True
+
+
+def sync_pool_settings_from_db(existing_db: Session | None = None) -> dict[str, int]:
+    """Reload shared web settings in this worker; used at boot + periodic sync."""
+    if not pool_settings_supported():
+        return effective_pool_config(existing_db)
+
+    own_db = existing_db is None
+    db = SessionLocal() if own_db else existing_db
+    if db is None:  # pragma: no cover - defensive
+        return active_pool_config()
+    try:
+        config = effective_pool_config(db)
+        current = active_pool_config()
+        if any(current.get(field) != config[field] for field in POOL_CONFIG_FIELDS):
+            apply_pool_config(config)
+        return config
+    finally:
+        if own_db:
+            db.close()
+
+
 def _make_engine(url: str, *, test: bool = False):
     """sqlite — StaticPool (один коннект, общий для потоков тестов);
     остальное — пул как раньше. Тестам — всегда тестовый режим."""
@@ -31,24 +240,13 @@ def _make_engine(url: str, *, test: bool = False):
             connect_args={"check_same_thread": False},
             future=True,
         )
-    try:
-        _pool_size = max(1, int(os.environ.get("DB_POOL_SIZE", "10") or 10))
-    except ValueError:
-        _pool_size = 10
-    try:
-        _max_overflow = max(0, int(os.environ.get("DB_POOL_MAX_OVERFLOW", "20") or 20))
-    except ValueError:
-        _max_overflow = 20
-    try:
-        _pool_timeout = max(1, int(os.environ.get("DB_POOL_TIMEOUT", "30") or 30))
-    except ValueError:
-        _pool_timeout = 30
+    _pool = env_pool_config()
     return create_engine(
         url,
         pool_pre_ping=True,
-        pool_size=_pool_size,
-        max_overflow=_max_overflow,
-        pool_timeout=_pool_timeout,
+        pool_size=_pool["pool_size"],
+        max_overflow=_pool["max_overflow"],
+        pool_timeout=_pool["pool_timeout"],
         # Протухшие соединения PG (перезапуск, idle-timeout) иначе
         # возвращаются в пул мёртвыми и держат слот до первого запроса.
         pool_recycle=1800,

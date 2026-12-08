@@ -15,21 +15,9 @@ def health() -> dict:
 
 @router.get("/db-pool")
 def db_pool() -> dict:
-    from app.db.database import engine
+    from app.db.database import pool_status
 
-    pool = engine.pool
-    out = {"status": pool.status()}
-    for name in ("size", "checkedin", "checkedout", "overflow"):
-        try:
-            fn = getattr(pool, name)
-            out[name] = fn() if callable(fn) else None
-        except Exception:
-            out[name] = None
-    try:
-        out["pool_type"] = type(pool).__name__
-    except Exception:
-        pass
-    return out
+    return pool_status()
 
 
 @router.get("/version")
