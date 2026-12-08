@@ -26,6 +26,15 @@ const OUTCOME_RU: Record<string, string> = {
   no_signal: "нет сигнала",
 };
 
+const SETTING_LABELS: Record<string, string> = {
+  mood: "Настроение",
+  activity: "Занятие",
+  characteristic: "Характер",
+  language: "Язык",
+  country: "Страна",
+  diversity: "Разнообразие",
+};
+
 function fmtSec(s: number | null | undefined): string {
   if (s == null) return "—";
   const m = Math.floor(s / 60);
@@ -264,6 +273,95 @@ export default function StatsPage() {
                   ))}
                 </div>
               )}
+            </Card>
+          </Section>
+
+          <div className="h-4" />
+          <Section title="Какие пилюли работают">
+            <Card>
+              {!data!.by_setting || Object.keys(data!.by_setting).length === 0 ? (
+                <div className="text-sm text-muted">
+                  Пока нет строк со снимком настроек. Появится, когда волна начнёт
+                  сохранять settings_snapshot при выдаче.
+                </div>
+              ) : (
+                <div className="space-y-5">
+                  {Object.entries(data!.by_setting).map(([setting, groups]) => (
+                    <div key={setting}>
+                      <div className="text-xs uppercase tracking-wider text-muted mb-2">
+                        {SETTING_LABELS[setting] ?? setting}
+                      </div>
+                      <table className="kuma-table w-full text-xs">
+                        <thead>
+                          <tr>
+                            <th>Значение</th>
+                            <th>Показов</th>
+                            <th>Скип &lt; 30 с</th>
+                            <th>Дослушали</th>
+                            <th>Лайки</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {groups.map((g) => (
+                            <tr key={`${setting}:${g.key}`}>
+                              <td>{g.key}</td>
+                              <td className="tabular-nums">{g.served}</td>
+                              <td className="tabular-nums">{g.early_skip_rate ?? 0}%</td>
+                              <td className="tabular-nums">{g.completion_rate ?? 0}%</td>
+                              <td className="tabular-nums">{g.like_rate ?? 0}%</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className="text-[11px] text-muted mt-2">
+                Сравнивай строки с похожим числом показов: при малых числах проценты скачут.
+              </div>
+            </Card>
+          </Section>
+
+          <div className="h-4" />
+          <Section title="Какие компоненты скора работают">
+            <Card>
+              {!data!.by_component || data!.by_component.length === 0 ? (
+                <div className="text-sm text-muted">
+                  Нужно минимум несколько показов с исходом и score_breakdown. Как только
+                  накопится — здесь будет видно, какие признаки связаны с дослушиванием.
+                </div>
+              ) : (
+                <table className="kuma-table w-full text-xs">
+                  <thead>
+                    <tr>
+                      <th>Компонент</th>
+                      <th>Среднее у хороших</th>
+                      <th>Среднее у плохих</th>
+                      <th>Разница</th>
+                      <th title="сколько строк: хорошие / плохие">n</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data!.by_component.map((c) => (
+                      <tr key={c.component}>
+                        <td>{c.component}</td>
+                        <td className="tabular-nums">{c.positive_avg}</td>
+                        <td className="tabular-nums">{c.negative_avg}</td>
+                        <td className={`tabular-nums ${c.lift > 0 ? "text-green-500" : c.lift < 0 ? "text-red-500" : ""}`}>
+                          {c.lift > 0 ? "+" : ""}{c.lift}
+                        </td>
+                        <td className="tabular-nums text-muted">{c.n_pos}/{c.n_neg}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+              <div className="text-[11px] text-muted mt-2">
+                Хорошие = дослушанные и лайкнутые, плохие = скипнутые/дизлайкнутые.
+                Плюс значит «компонент чаще у хороших», минус — «чаще у плохих».
+                Это корреляция, а не доказательство причины: компоненты связаны между собой.
+              </div>
             </Card>
           </Section>
 

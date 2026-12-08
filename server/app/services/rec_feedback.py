@@ -376,6 +376,66 @@ def _pct(num: int, den: int) -> float:
     return round(100.0 * num / den, 1) if den else 0.0
 
 
+# Минимум строк каждого класса, чтобы средние компонентов не были шумом
+# одного случайного трека.
+MIN_COMPONENT_SAMPLES = 3
+
+
+def _outcome_class(outcome: str | None) -> str | None:
+    """Полярность исхода для обучения: что хвалим, что ругаем.
+
+    Нейтральные (played, no_signal) не берём: «сыграл» одинаково у всех.
+    """
+    o = str(outcome or "")
+    if o in ("completed", "liked"):
+        return "positive"
+    if o in ("early_skip", "skipped", "abandoned", "disliked"):
+        return "negative"
+    return None
+
+
+def _group_stats(rows: list, key_fn) -> dict[str, dict[str, Any]]:
+    """served/decided/early_skip/completed/liked + ставки по группам строк.
+
+    key_fn(row) -> str | None; None = строку не учитываем.
+    """
+    groups: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        key = key_fn(r)
+        if not key:
+            continue
+        b = groups.setdefault(key, {"key": key, "served": 0, "decided": 0,
+                                    "early_skip": 0, "completed": 0,
+                                    "liked": 0})
+        b["served"] += 1
+        if not r.outcome:
+            continue
+        b["decided"] += 1
+        if r.outcome == "early_skip":
+            b["early_skip"] += 1
+        elif r.outcome == "completed":
+            b["completed"] += 1
+        elif r.outcome == "liked":
+            b["liked"] += 1
+    for b in groups.values():
+        d = b["decided"]
+        b["early_skip_rate"] = _pct(b["early_skip"], d)
+        b["completion_rate"] = _pct(b["completed"], d)
+        b["like_rate"] = _pct(b["liked"], d)
+    return groups
+
+
+def _setting_value(row, key: str) -> str | None:
+    """Значение пилюли из снимка настроек строки (None = не было/сложное)."""
+    snap = row.settings_snapshot
+    if not isinstance(snap, dict):
+        return None
+    value = snap.get(key)
+    if value in (None, "") or isinstance(value, (dict, list)):
+        return None
+    return str(value)[:64]
+
+
 def _window_rates(rows: list) -> dict[str, Any]:
     """Ставки исходов по выборке строк (для тренда: текущее окно vs прошлое)."""
     total = len(rows)
@@ -513,6 +573,70 @@ def summary(db, user_id: str | None = None, days: int = 7, source: str | None = 
             "completion_rate": _pct(cp, len(bucket)),
             "like_rate": _pct(lk, len(bucket)),
         })
+    # Обучение по причинам: машиночитаемый код (mood_match, collab, ...),
+    # а не свободный текст reason — по нему можно сравнивать периоды.
+    by_reason_code = _group_stats(
+        rows, lambda r: (str(r.reason_code)[:80] if r.reason_code else None))
+    # По пилюлям: какие настройки волны дают дослушивания, а какие скипы.
+    by_setting: dict[str, list] = {}
+    for _skey in ("mood", "activity", "characteristic", "language",
+                  "country", "diversity"):
+        _grouped = _group_stats(
+            rows, lambda r, k=_skey: _setting_value(r, k))
+        if _grouped:
+            by_setting[_skey] = sorted(
+                _grouped.values(), key=lambda x: -x["served"])[:12]
+    # Какие компоненты скора реально предсказывают хороший исход. Для каждой
+    # строки с исходом берём score_breakdown, средние по «хорошим» (дослушал/
+    # лайк) и «плохим» (скип/дизлайк). lift = среднее⁺ − среднее⁻.
+    # Это корреляция, а не причинность: компоненты связаны между собой.
+    comp_stats: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        cls = _outcome_class(r.outcome)
+        if cls is None:
+            continue
+        breakdown = r.score_breakdown
+        if not isinstance(breakdown, dict):
+            continue
+        for name, raw in breakdown.items():
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                continue
+            s = comp_stats.setdefault(str(name), {
+                "component": str(name), "n_pos": 0, "n_neg": 0,
+                "pos_sum": 0.0, "neg_sum": 0.0})
+            if cls == "positive":
+                s["n_pos"] += 1
+                s["pos_sum"] += value
+            else:
+                s["n_neg"] += 1
+                s["neg_sum"] += value
+    by_component: list[dict[str, Any]] = []
+    for s in comp_stats.values():
+        if s["n_pos"] < MIN_COMPONENT_SAMPLES or s["n_neg"] < MIN_COMPONENT_SAMPLES:
+            continue
+        pos = s["pos_sum"] / s["n_pos"]
+        neg = s["neg_sum"] / s["n_neg"]
+        by_component.append({
+            "component": s["component"],
+            "n_pos": s["n_pos"], "n_neg": s["n_neg"],
+            "positive_avg": round(pos, 3), "negative_avg": round(neg, 3),
+            "lift": round(pos - neg, 3),
+        })
+    by_component.sort(key=lambda x: -x["lift"])
+
+    def _fallback_key(r) -> str:
+        breakdown = r.score_breakdown
+        try:
+            if isinstance(breakdown, dict) and float(breakdown.get("fallback") or 0) > 0:
+                return "fallback_topup"
+        except (TypeError, ValueError):
+            pass
+        return "regular"
+
+    by_fallback = _group_stats(rows, _fallback_key)
+
     return {
         "days": days,
         "source": source or None,
@@ -528,6 +652,11 @@ def summary(db, user_id: str | None = None, days: int = 7, source: str | None = 
         "avg_early_skip_sec": round(sum(early_pos) / len(early_pos), 1) if early_pos else None,
         "by_source": sorted(by_source.values(), key=lambda x: -x["served"]),
         "by_reason": sorted(by_reason.values(), key=lambda x: -x["served"])[:12],
+        "by_reason_code": sorted(
+            by_reason_code.values(), key=lambda x: -x["served"])[:12],
+        "by_setting": by_setting,
+        "by_component": by_component,
+        "by_fallback": sorted(by_fallback.values(), key=lambda x: -x["served"]),
         "by_score": by_score,
         # Тренд vs прошлое окно той же длины (п.п.; минус у скипов = лучше).
         "trend": _build_trend(rows, prev_rows),
