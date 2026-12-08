@@ -3807,10 +3807,12 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                   change_reason: str | None = None,
                   id_for_from: str | None = None,
                   settings_changed: bool = False,
-                  changed_keys: list[str] | None = None) -> dict:
+                  changed_keys: list[str] | None = None,
+                  settings_version: int | None = None) -> dict:
     """Главная функция: дельта -> сиды -> кандидаты -> скоринг -> следующие N."""
     from app.db.models import Track, TrackDislike
     from app.services import wave_settings as _wset_normalize
+    from app.services.wave_session import MORPH_KEYS as _MORPH_KEYS
 
     settings = dict(settings or {})
     for _k in ('mood', 'activity', 'characteristic', 'language', 'country'):
@@ -3819,6 +3821,16 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     accepted_seeds, generated_id_for_from, serialized_seed = build_setting_seeds(settings)
     if not id_for_from:
         id_for_from = generated_id_for_from
+    # A: смена settings* — это отдельная причина пересборки. Считаем ДО
+    # mark_served(), чтобы в RecommendationFeedback попадал именно
+    # settings_change, а не прежний morph (иначе метрики врут).
+    changed_settings = [str(k) for k in (changed_keys or [])]
+    if (settings_changed and changed_settings
+            and rebuild_reason in (None, '', 'morph')):
+        # morph — сигнал «переход», но причина перехода в этом случае пилюля.
+        rebuild_reason = "settings_change"
+    requested_rebuild_reason = rebuild_reason
+    rebuild = bool(requested_rebuild_reason)
     count = max(1, min(100, int(count or 20)))
     scope_radio_session_id = str(radio_session_id).strip() if radio_session_id else None
     recent_events = _scope_recent_events(recent_events, scope_radio_session_id)
@@ -3922,6 +3934,11 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                ('tempo_max' in _hp and _cur_bpm and _cur_bpm > _hp['tempo_max']) or \
                ('tempo_min' in _hp and _cur_bpm and _cur_bpm < _hp['tempo_min']):
                 morphing = True
+    # A: смена ЛЮБОЙ пилюли — тоже переход (не только mood/activity).
+    # Раньше смена языка/характера/страны приходила как обычная пачка, и
+    # новый контекст был слышен только через десяток треков.
+    if not morphing and (set(changed_settings) & _MORPH_KEYS):
+        morphing = True
     # Целевой сентимент лирики по муд-пресету (иначе держим текущий вайб).
     _POS_MOODS = {"energetic", "excited", "happy", "upbeat"}
     _NEG_MOODS = {"sad", "melancholic", "dark", "aggressive"}
@@ -4955,14 +4972,8 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     # Целевая точка пилюли в муд-пространстве (если пилюля выбрана) —
     # плеер и разборы видят, ЧТО именно означает выбранное настроение.
     _eff_target = MOOD_TARGETS.get(_eff_mood_norm or '') or None
-    # Авто-пересборка: при заметном изменении вкуса/сессии сигнализируем клиенту
-    # и поднимаем version волны, чтобы очередь перестроилась.
-    # Смена пилюли в request — отдельный rebuild reason. stored version при
-    # этом не трогаем: это per-request override, а не глобальная настройка.
-    if settings_changed and not rebuild_reason:
-        rebuild_reason = "settings_change"
-    requested_rebuild_reason = rebuild_reason
-    rebuild = bool(requested_rebuild_reason)
+    # Авто-пересборка по вкусу/сессии. Явная смена settings* имеет приоритет:
+    # её reason уже записан в mark_served и не должен перезаписываться.
     rebuild_reason = requested_rebuild_reason or None
     try:
         rd = [r for r in list(ratings_delta or []) if isinstance(r, dict)]
@@ -4970,7 +4981,9 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
         like_dislike = [r for r in rd if r.get("like") is not None]
         neg_events = [e for e in revents if str(e.get("action")) in ("dislike", "skip", "abandon")]
         pos_events = [e for e in revents if str(e.get("action")) in ("like", "favorite", "complete", "replay")]
-        if len(like_dislike) >= 2:
+        if requested_rebuild_reason == "settings_change":
+            pass
+        elif len(like_dislike) >= 2:
             rebuild = True
             rebuild_reason = "taste_change"
         elif len(neg_events) >= 3 or len(pos_events) >= 3:
@@ -4983,8 +4996,8 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
             from app.services import wave_settings as _ws
             _ws.touch_settings(db, str(user_id))
     except Exception:
-        rebuild = False
-        rebuild_reason = None
+        rebuild = bool(requested_rebuild_reason)
+        rebuild_reason = requested_rebuild_reason or None
     # Добор из отсеянного пула (когда прошедших меньше пачки) не должен
     # вылезать в середину волны: после всех перестановок (дуга, морф, ключи)
     # переносим такие треки в самый хвост — пилюля слышна от начала и до
@@ -5016,6 +5029,14 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
             'requested_rebuild_reason': requested_rebuild_reason,
             'settings_changed': bool(settings_changed),
             'changed_keys': list(changed_keys or []),
+            'changed_settings': changed_settings,
+            'settings_version': settings_version,
+            'morph_settings': sorted(
+                set(changed_settings) & {
+                    'mood', 'activity', 'characteristic', 'language', 'country',
+                    'diversity', 'settingMoodEnergy', 'settingDiversity',
+                    'settingLanguage', 'base_seed',
+                }),
             'accepted_seeds': accepted_seeds,
             'serialized_seed': serialized_seed,
             'session_id': session_id,

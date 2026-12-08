@@ -419,6 +419,42 @@ class PlayEvent(Base):
     __table_args__ = (Index("ix_play_event_user_track", "user_id", "track_id"),)
 
 
+class WaveSession(Base):
+    """Рото-подобная сессия волны (A: session contract).
+
+    Одна строка на radio_session_id. В отличие от wave_settings (общие пилюли
+    пользователя), здесь живёт состояние конкретной ленты: сиды, снимок
+    настроек, очередь, версия/ревизия и id_for_from. Новый radio_session_id —
+    новая сессия; смена settings* поднимает wave_version и rebuild_reason.
+    """
+
+    __tablename__ = "wave_sessions"
+
+    radio_session_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("media_users.id", ondelete="CASCADE"), index=True
+    )
+    device_id: Mapped[Optional[str]] = mapped_column(String(32), nullable=True, index=True)
+    base_seed: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    seeds: Mapped[Optional[list]] = mapped_column(JSONCol(), nullable=True)
+    accepted_seeds: Mapped[Optional[list]] = mapped_column(JSONCol(), nullable=True)
+    setting_diversity: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    setting_mood_energy: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    setting_language: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    settings_snapshot: Mapped[Optional[dict]] = mapped_column(JSONCol(), nullable=True)
+    queue: Mapped[Optional[list]] = mapped_column(JSONCol(), nullable=True)
+    current_track_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    batch_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
+    sequence: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    id_for_from: Mapped[Optional[str]] = mapped_column(String(256), nullable=True)
+    rebuild_reason: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    wave_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    wave_revision: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    ended_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+
 class TrackTimeStat(Base):
     """Паттерн «часто в этот час» (порт mobile time_aware_history).
 

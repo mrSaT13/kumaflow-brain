@@ -258,6 +258,7 @@ def wave_continue(payload: dict, request: Request, db: Session = Depends(get_db)
                                       (payload or {}).get('settings'))
         _eff = _delta['settings']
         p = payload or {}
+        radio_session_id = _pick_non_null(p, 'radio_session_id', 'radioSessionId')
         result = _wave.wave_continue(
             db, str(u.id),
             queue=list(p.get('queue') or []),
@@ -268,7 +269,7 @@ def wave_continue(payload: dict, request: Request, db: Session = Depends(get_db)
             recent_events=list(p.get('recent_events') or p.get('recentEvents') or []),
             ratings_delta=list(p.get('ratings_delta') or p.get('ratingsDelta') or []),
             session_id=p.get('session_id') or p.get('sessionId'),
-            radio_session_id=p.get('radio_session_id') or p.get('radioSessionId'),
+            radio_session_id=radio_session_id,
             batch_id=_pick_non_null(p, 'batch_id', 'batchId'),
             sequence=_pick_non_null(p, 'sequence', 'batchSequence', 'batch_sequence'),
             event_id=_pick_non_null(p, 'event_id', 'eventId'),
@@ -279,10 +280,33 @@ def wave_continue(payload: dict, request: Request, db: Session = Depends(get_db)
             id_for_from=_pick_non_null(p, 'id_for_from', 'idForFrom'),
             settings_changed=bool(_delta['settings_changed']),
             changed_keys=list(_delta['changed_keys']),
+            settings_version=int(_delta.get('version') or 1),
         )
         # result может быть None — раньше он сразу шлёлся в **, и None бы
         # уронил бы ответ. Теперь проверяем до распаковки.
         result = result or {}
+        # A: сохраняем состояние сессии (Rotor-подобный контракт). Ошибка
+        # телеметрии не должна ронять саму выдачу — best effort.
+        try:
+            from app.services import wave_session as _wsess
+
+            _sess = _wsess.upsert_session(
+                db, user_id=str(u.id), radio_session_id=radio_session_id,
+                device_id=dev, settings=_eff,
+                changed_keys=list(_delta['changed_keys']),
+                accepted_seeds=result.get('accepted_seeds'),
+                seeds=result.get('seeds'),
+                queue=list(p.get('queue') or []),
+                current_track_id=p.get('current_track_id') or p.get('currentTrackId'),
+                batch_id=_pick_non_null(p, 'batch_id', 'batchId'),
+                sequence=_pick_non_null(p, 'sequence', 'batchSequence', 'batch_sequence'),
+                id_for_from=result.get('id_for_from') or _pick_non_null(p, 'id_for_from', 'idForFrom'),
+                rebuild_reason=result.get('rebuild_reason'),
+            )
+            if _sess:
+                result['wave_session'] = _sess
+        except Exception:
+            pass
         # Помечаем слот: с этого момента очередь, которую он опубликует, —
         # Моя волна с конкретными пилюлями. Настройки отдаём словарём, а не
         # строкой: подписи формирует клиент своими же waveLabel.
