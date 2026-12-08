@@ -102,6 +102,37 @@ export type DatabasePoolSettings = DatabasePoolConfig & {
   sync_interval_seconds?: number;
 };
 
+export type DatabasePoolIdleTransaction = {
+  pid?: number;
+  usename?: string | null;
+  application_name?: string | null;
+  client_addr?: string | null;
+  state?: string | null;
+  xact_age_seconds?: number | null;
+  idle_age_seconds?: number | null;
+  query_start?: string | null;
+  wait_event_type?: string | null;
+  wait_event?: string | null;
+  query?: string | null;
+};
+
+export type DatabasePoolIdleLock = {
+  pid?: number;
+  locktype?: string;
+  relation?: string | null;
+  mode?: string;
+  granted?: boolean;
+};
+
+export type DatabasePoolBlocked = {
+  blocked_pid?: number;
+  blocked_query?: string;
+  blocking_pids?: number[];
+  wait_event_type?: string | null;
+  wait_event?: string | null;
+  wait_seconds?: number | null;
+};
+
 export type DatabasePoolCheck = {
   ok: boolean;
   database: {
@@ -111,6 +142,11 @@ export type DatabasePoolCheck = {
     active_connections?: number;
     idle_connections?: number;
     idle_in_transaction?: number;
+    idle_in_transaction_aborted?: number;
+    idle_in_transaction_total?: number;
+    idle_in_transaction_details?: DatabasePoolIdleTransaction[];
+    idle_in_transaction_locks?: DatabasePoolIdleLock[];
+    blocked?: DatabasePoolBlocked[];
     per_worker_capacity?: number;
     by_state?: Record<string, number>;
     error?: string;

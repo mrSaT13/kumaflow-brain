@@ -53,6 +53,10 @@ function num(v: number | null | undefined): string {
   return v == null ? "—" : String(v);
 }
 
+function age(seconds: number | null | undefined): string {
+  return seconds == null ? "—" : `${seconds}s`;
+}
+
 export default function DatabasePoolCard() {
   const { data, mutate } = useSWR<DatabasePoolSettings>(
     "/api/settings/database-pool",
@@ -211,10 +215,67 @@ export default function DatabasePoolCard() {
           <div>DB connected: {checkResult.database?.connected ? "yes" : "no"}</div>
           {checkResult.database?.max_connections != null && <div>Postgres max_connections: {checkResult.database.max_connections}</div>}
           {checkResult.database?.total_connections != null && <div>Postgres connections total/active/idle: {checkResult.database.total_connections} / {checkResult.database.active_connections ?? "—"} / {checkResult.database.idle_connections ?? "—"}</div>}
-          {checkResult.database?.idle_in_transaction != null && checkResult.database.idle_in_transaction > 0 && <div>Idle in transaction: {checkResult.database.idle_in_transaction}</div>}
+          {((checkResult.database?.idle_in_transaction ?? 0) + (checkResult.database?.idle_in_transaction_aborted ?? 0)) > 0 && (
+            <div>
+              Idle in transaction: {checkResult.database?.idle_in_transaction_total ?? ((checkResult.database?.idle_in_transaction ?? 0) + (checkResult.database?.idle_in_transaction_aborted ?? 0))}
+              {(checkResult.database?.idle_in_transaction_aborted ?? 0) > 0 ? ` (aborted: ${checkResult.database?.idle_in_transaction_aborted})` : ""}
+            </div>
+          )}
           {checkResult.database?.per_worker_capacity != null && <div>Pool + overflow per worker: {checkResult.database.per_worker_capacity}</div>}
           {checkResult.database?.error && <div className="text-red-500 whitespace-pre-wrap">{checkResult.database.error}</div>}
           {(checkResult.warnings ?? []).map((w) => <div key={w} className="text-amber-500">⚠ {w}</div>)}
+
+          {(checkResult.database?.idle_in_transaction_details ?? []).length > 0 && (
+            <div className="mt-3 space-y-2 max-h-96 overflow-auto">
+              <div className="font-semibold">Кто держит idle transactions</div>
+              {(checkResult.database.idle_in_transaction_details ?? []).map((txn, index) => {
+                const pid = txn.pid;
+                const locks = (checkResult.database.idle_in_transaction_locks ?? []).filter((l) => l.pid === pid);
+                return (
+                  <div key={`${pid ?? "unknown"}-${index}`} className="rounded border border-border p-2 space-y-1">
+                    <div>
+                      <span className="font-semibold">PID {pid ?? "—"}</span>
+                      {" · "}{txn.state ?? "idle in transaction"}
+                      {" · "}age {age(txn.xact_age_seconds)}
+                      {" · idle "}{age(txn.idle_age_seconds)}
+                    </div>
+                    <div>
+                      app {txn.application_name || "—"} · user {txn.usename || "—"} · client {txn.client_addr || "—"}
+                      {txn.wait_event ? ` · wait ${txn.wait_event}` : ""}
+                    </div>
+                    <div className="text-muted">query_start {txn.query_start || "—"}</div>
+                    <pre className="whitespace-pre-wrap break-all rounded bg-surface p-2">{txn.query || "—"}</pre>
+                    {locks.length > 0 && (
+                      <div className="space-y-1">
+                        <div className="font-semibold">Locks held: {locks.length}</div>
+                        {locks.map((lock, lockIndex) => (
+                          <div key={`${lock.pid ?? pid}-${lock.locktype ?? ""}-${lock.relation ?? ""}-${lock.mode ?? ""}-${lockIndex}`}>
+                            {lock.locktype || "lock"} · {lock.relation || "non-table"} · {lock.mode || "—"} · {lock.granted === false ? "waiting" : "granted"}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {(checkResult.database?.blocked ?? []).length > 0 && (
+            <div className="mt-3 space-y-2 max-h-72 overflow-auto">
+              <div className="font-semibold">Кого блокируют</div>
+              {(checkResult.database.blocked ?? []).map((blocked, index) => (
+                <div key={`${blocked.blocked_pid ?? "unknown"}-${index}`} className="rounded border border-border p-2 space-y-1">
+                  <div>
+                    PID {blocked.blocked_pid ?? "—"} waiting {age(blocked.wait_seconds)}
+                    {blocked.wait_event ? ` · ${blocked.wait_event}` : ""}
+                  </div>
+                  <div>blocked by PIDs: {(blocked.blocking_pids ?? []).join(", ") || "—"}</div>
+                  <pre className="whitespace-pre-wrap break-all rounded bg-surface p-2">{blocked.blocked_query || "—"}</pre>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
