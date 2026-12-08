@@ -4217,6 +4217,9 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     mood = target_mood
     _act_code = target_activity
     _hard_act = ACTIVITY_HARD.get(_act_code or '', {})
+    # Треки, добавленные из отсеянного пула при нехватке прошедших, —
+    # в финальной выдаче идут только в хвосте (см. конец функции).
+    _fallback_ids: set[str] = set()
     if (mood or _hard_act) and cand:
         # Фичи уже загружены выше (для дедупа) — второй запрос не делаем.
         try:
@@ -4300,6 +4303,7 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
             start_target=(MOOD_TARGETS.get(start_mood)
                           if (morphing and start_mood) else None),
         )
+        _fallback_ids = set(cand) - set(_kept)
         if len(cand) != len(_kept):
             try:
                 from app.core.logging import get_logger as _gl
@@ -4981,6 +4985,16 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     except Exception:
         rebuild = False
         rebuild_reason = None
+    # Добор из отсеянного пула (когда прошедших меньше пачки) не должен
+    # вылезать в середину волны: после всех перестановок (дуга, морф, ключи)
+    # переносим такие треки в самый хвост — пилюля слышна от начала и до
+    # конца, а компромиссы остаются последними.
+    if _fallback_ids and top:
+        _good = [r for r in top
+                 if str(r.get('track_id')) not in _fallback_ids]
+        _fb = [r for r in top
+               if str(r.get('track_id')) in _fallback_ids]
+        top = _good + _fb
     return {'tracks': top, 'seeds': seeds,
             'applied': applied,
             'current_mood': start_mood,

@@ -126,5 +126,9 @@ def test_wave_does_not_flood_back_with_loud_tracks():
         assert set(got) & calm, "спокойные треки должны остаться в выдаче"
         # Старый код вернул бы весь backup: громких было бы до 10 штук.
         assert len(set(got) & loud) <= 10 - _N_CALM, "полный откат фильтра"
+        got_loud = [i for i, tid in enumerate(got) if tid in loud]
+        got_calm = [i for i, tid in enumerate(got) if tid in calm]
+        if got_loud and got_calm:
+            assert max(got_calm) < min(got_loud), "добор должен быть в хвосте"
     finally:
         db.close()
