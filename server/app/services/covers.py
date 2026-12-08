@@ -288,6 +288,111 @@ def resolve_track_cover_id(db, track) -> str | None:
     return "image/jpeg"
 
 
+def resolve_track_covers(db, tracks: list[object]) -> dict[str, str | None]:
+    """Batch-вариант `resolve_track_cover_id` для набора треков.
+
+    Приоритет для каждого трека сохраняется: own → album → sibling → None.
+    Чтение album / sibling выполняется одним запросом на весь набор, а не
+    1–2 SQL на каждый результат. Best-effort semantics совпадают с single
+    helper: проблема одного fallback-запроса не должна ломать выдачу волны.
+    """
+    result: dict[str, str | None] = {}
+    pending: list[tuple[str, str, str]] = []  # track_id, server_id, album_ext
+    seen_tracks: set[str] = set()
+
+    for track in tracks or []:
+        track_id = str(getattr(track, "id", "") or "")
+        if not track_id or track_id in seen_tracks:
+            continue
+        seen_tracks.add(track_id)
+
+        own = (getattr(track, "cover_art_id", None) or "").strip()
+        if own:
+            result[track_id] = own
+            continue
+
+        album_ext = (getattr(track, "album_external_id", None) or "").strip()
+        server_id = str(getattr(track, "server_id", "") or "")
+        if not album_ext or not server_id:
+            result[track_id] = None
+            continue
+
+        result[track_id] = None  # filled below when album/sibling has cover
+        pending.append((track_id, server_id, album_ext))
+
+    if not pending:
+        return result
+
+    from sqlalchemy import or_
+
+    from app.db.models import Album, Track as _Track
+
+    pairs = {(server_id, album_ext) for _, server_id, album_ext in pending}
+
+    album_covers: dict[tuple[str, str], str] = {}
+    try:
+        conditions = [
+            (Album.server_id == server_id) & (Album.external_id == album_ext)
+            for server_id, album_ext in pairs
+        ]
+        rows = db.query(Album).filter(or_(*conditions)).all()
+        for alb in rows:
+            key = (str(alb.server_id or ""), str(alb.external_id or ""))
+            cover = (alb.cover_art_id or "").strip()
+            if key in pairs and cover:
+                album_covers[key] = cover
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        album_covers = {}
+
+    keys_needed = {
+        (server_id, album_ext)
+        for _, server_id, album_ext in pending
+        if (server_id, album_ext) not in album_covers
+    }
+    sibling_covers: dict[tuple[str, str], str] = {}
+    if keys_needed:
+        server_ids = sorted({server_id for server_id, _ in keys_needed})
+        album_exts = sorted({album_ext for _, album_ext in keys_needed})
+        try:
+            rows = (
+                db.query(_Track.server_id, _Track.album_external_id, _Track.cover_art_id)
+                .filter(
+                    _Track.server_id.in_(server_ids),
+                    _Track.album_external_id.in_(album_exts),
+                    _Track.cover_art_id.isnot(None),
+                    _Track.cover_art_id != "",
+                )
+                .all()
+            )
+            for server_id, album_ext, cover in rows:
+                key = (str(server_id or ""), str(album_ext or ""))
+                if key not in keys_needed or key in sibling_covers:
+                    continue
+                if cover:
+                    sibling_covers[key] = str(cover).strip()
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            sibling_covers = {}
+
+    for track_id, server_id, album_ext in pending:
+        key = (server_id, album_ext)
+        if key in album_covers:
+            result[track_id] = album_covers[key]
+        elif key in sibling_covers:
+            result[track_id] = sibling_covers[key]
+        else:
+            result[track_id] = None
+
+    return result
+
+
 async def prefetch_artist_covers(artist_ids: list[str]) -> int:
     """Параллельно дёргает обложки артистов из Navidrome и кэширует."""
     cfg = _load_cfg()

@@ -4719,13 +4719,15 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     try:
         from app.db.models import Track as _T
         from app.db.models import TrackFeatures as _TF
-        from app.services.covers import resolve_track_cover_id as _resolve_cover
+        from app.services.covers import resolve_track_covers as _resolve_covers
 
         _ids = [str(r.get("track_id") or "") for r in top if r.get("track_id")]
         _fm = {str(f.track_id): f for f in
                db.query(_TF).filter(_TF.track_id.in_(_ids)).all()} if _ids else {}
         _tm = {str(t.id): t for t in
                db.query(_T).filter(_T.id.in_(_ids)).all()} if _ids else {}
+        _cover_tracks = [_tm[tid] for tid in _ids if tid in _tm]
+        _cover_map = _resolve_covers(db, _cover_tracks) if _cover_tracks else {}
         for r in top:
             f = _fm.get(str(r.get("track_id") or ""))
             try:
@@ -4767,8 +4769,8 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
             except Exception:
                 r["key"] = r["scale"] = None
             try:
-                t = _tm.get(str(r.get("track_id") or ""))
-                r["cover_art_id"] = _resolve_cover(db, t) if t is not None else None
+                tid = str(r.get("track_id") or "")
+                r["cover_art_id"] = _cover_map.get(tid)
             except Exception:
                 r["cover_art_id"] = None
             # Длительность трека — клиент умножает её на 1000 в duration_ms;
