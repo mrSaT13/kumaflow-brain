@@ -534,7 +534,81 @@ def check_database_pool():
             database["active_connections"] = by_state.get("active", 0)
             database["idle_connections"] = by_state.get("idle", 0)
             database["idle_in_transaction"] = by_state.get("idle in transaction", 0)
+            database["idle_in_transaction_aborted"] = by_state.get("idle in transaction (aborted)", 0)
+            database["idle_in_transaction_total"] = (
+                by_state.get("idle in transaction", 0) + by_state.get("idle in transaction (aborted)", 0)
+            )
             database["by_state"] = by_state
+
+            # No container/`psql` needed: identify hung transactions, their last
+            # query, age, application/source, locks, and who they are blocking.
+            idle_rows = db.execute(text("""
+                SELECT
+                    pid,
+                    usename,
+                    application_name,
+                    client_addr::text AS client_addr,
+                    state,
+                    EXTRACT(EPOCH FROM (now() - xact_start))::int AS xact_age_seconds,
+                    EXTRACT(EPOCH FROM (now() - state_change))::int AS idle_age_seconds,
+                    query_start,
+                    wait_event_type,
+                    wait_event,
+                    left(coalesce(query, ''), 500) AS query
+                FROM pg_stat_activity
+                WHERE state IN ('idle in transaction', 'idle in transaction (aborted)')
+                ORDER BY xact_start NULLS LAST
+                LIMIT 50
+            """)).mappings().all()
+            idle_details = []
+            for row in idle_rows:
+                item = dict(row)
+                query_start = item.get("query_start")
+                if hasattr(query_start, "isoformat"):
+                    item["query_start"] = query_start.isoformat()
+                idle_details.append(item)
+            database["idle_in_transaction_details"] = idle_details
+
+            idle_pids = [int(row["pid"]) for row in idle_rows if row.get("pid") is not None]
+            idle_locks = []
+            if idle_pids:
+                lock_rows = db.execute(text("""
+                    SELECT
+                        l.pid,
+                        l.locktype,
+                        CASE
+                            WHEN l.relation IS NULL THEN NULL
+                            ELSE l.relation::regclass::text
+                        END AS relation,
+                        l.mode,
+                        l.granted
+                    FROM pg_locks l
+                    WHERE l.pid = ANY(:pids)
+                    ORDER BY l.pid, l.locktype, l.mode
+                    LIMIT 100
+                """), {"pids": idle_pids}).mappings().all()
+                idle_locks = [dict(row) for row in lock_rows]
+            database["idle_in_transaction_locks"] = idle_locks
+
+            blocked_rows = db.execute(text("""
+                SELECT
+                    a.pid AS blocked_pid,
+                    left(coalesce(a.query, ''), 500) AS blocked_query,
+                    pg_blocking_pids(a.pid) AS blocking_pids,
+                    a.wait_event_type,
+                    a.wait_event,
+                    EXTRACT(EPOCH FROM (now() - a.query_start))::int AS wait_seconds
+                FROM pg_stat_activity a
+                WHERE cardinality(pg_blocking_pids(a.pid)) > 0
+                ORDER BY a.query_start NULLS LAST
+                LIMIT 50
+            """)).mappings().all()
+            database["blocked"] = [dict(row) for row in blocked_rows]
+
+            if int(database.get("idle_in_transaction") or 0) or int(database.get("idle_in_transaction_aborted") or 0):
+                warnings.append("Some Postgres connections are idle in transaction; inspect age, query, locks and blocked connections.")
+            if int(database.get("idle_in_transaction_aborted") or 0):
+                warnings.append("Some Postgres connections are idle in transaction (aborted); rollback/close the failed transaction.")
 
             try:
                 configured = effective_pool_config(db)
