@@ -19,9 +19,63 @@ from typing import Any
 KEYS = ("mood", "activity", "characteristic", "language", "country")
 _MAX_LEN = 64
 
+# Канонические коды KumaFlow для пилюль, которые приходят из других плееров.
+# Неизвестные значения остаются как есть: волна не должна ломаться.
+ALIASES: dict[str, dict[str, str]] = {
+    "mood": {
+        # Yandex settingMoodEnergy
+        "active": "energetic",
+        "fun": "happy",
+        "all": "",
+        # русские/старые forms
+        "бодрое": "energetic",
+        "весёлое": "happy",
+        "веселое": "happy",
+        "спокойное": "calm",
+        "грустное": "sad",
+    },
+    "activity": {
+        "wake-up": "wakeup",
+        "fall-asleep": "sleep",
+        "просыпаюсь": "wakeup",
+        "засыпаю": "sleep",
+    },
+    "characteristic": {
+        # Yandex settingDiversity
+        "discover": "unfamiliar",
+        "default": "",
+        "all": "",
+        "любимое": "favorite",
+        "незнакомое": "unfamiliar",
+        "популярное": "popular",
+    },
+    "language": {
+        # Yandex settingLanguage
+        "russian": "ru",
+        "not-russian": "foreign",
+        "without-words": "instrumental",
+        "any": "",
+        "all": "",
+        "default": "",
+        "русский": "ru",
+        "иностранный": "foreign",
+        "без слов": "instrumental",
+    },
+    "country": {},
+}
+
 
 def _norm(v: Any) -> str:
     return str(v or "").strip()[:_MAX_LEN]
+
+
+def normalize_setting(key: str, value: Any) -> str:
+    """Trim + alias -> canonical KumaFlow code. Empty means explicit auto/no filter."""
+    s = _norm(value)
+    if not s:
+        return ""
+    s = s.lower().replace("ё", "е")
+    return ALIASES.get(str(key), {}).get(s, s)
 
 
 def _shape(row) -> dict:
@@ -60,7 +114,7 @@ def save_settings(db, user_id: str, patch: dict | None) -> dict:
         cur = dict(row.settings or {})
         for k in KEYS:
             if k in patch:
-                v = _norm(patch.get(k))
+                v = normalize_setting(k, patch.get(k))
                 if v:
                     cur[k] = v
                 else:
@@ -94,13 +148,35 @@ def touch_settings(db, user_id: str) -> dict:
 def effective_settings(db, user_id: str, request_settings: dict | None) -> dict:
     """Итоговые настройки для одного waveContinue: stored + override запроса."""
     stored = get_settings(db, user_id)["settings"]
-    eff = {k: v for k, v in stored.items() if k in KEYS and v}
+    eff = {k: normalize_setting(k, v) for k, v in stored.items() if k in KEYS}
+    eff = {k: v for k, v in eff.items() if v}
     if isinstance(request_settings, dict):
         for k in KEYS:
             if k in request_settings:
-                v = _norm(request_settings.get(k))
+                v = normalize_setting(k, request_settings.get(k))
                 if v:
                     eff[k] = v
                 else:
                     eff.pop(k, None)
     return eff
+
+
+def settings_delta(db, user_id: str, request_settings: dict | None) -> dict:
+    """Effective settings + explicit per-request changes vs stored pills."""
+    stored = get_settings(db, user_id)["settings"]
+    effective = effective_settings(db, user_id, request_settings)
+    changed_keys: list[str] = []
+    if isinstance(request_settings, dict):
+        for k in KEYS:
+            if k not in request_settings:
+                continue
+            wanted = normalize_setting(k, request_settings.get(k))
+            if wanted != (stored.get(k) or ""):
+                changed_keys.append(k)
+    return {
+        "settings": effective,
+        "stored": stored,
+        "changed_keys": changed_keys,
+        "settings_changed": bool(changed_keys),
+        "version": int(get_settings(db, user_id)["version"]),
+    }

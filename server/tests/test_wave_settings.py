@@ -79,6 +79,31 @@ def test_effective_settings_merge():
         db.close()
 
 
+def test_settings_aliases_and_delta():
+    db = _db()
+    try:
+        _wset.save_settings(db, UID, {"mood": "chill"})
+        request = {
+            "mood": "active",
+            "characteristic": "discover",
+            "language": "russian",
+            "activity": "fall-asleep",
+        }
+        eff = _wset.effective_settings(db, UID, request)
+        assert eff["mood"] == "energetic"
+        assert eff["characteristic"] == "unfamiliar"
+        assert eff["language"] == "ru"
+        assert eff["activity"] == "sleep"
+
+        delta = _wset.settings_delta(db, UID, request)
+        assert delta["settings_changed"] is True
+        assert set(delta["changed_keys"]) == {"mood", "characteristic", "language", "activity"}
+        assert delta["settings"] == eff
+        _wset.reset_settings(db, UID)
+    finally:
+        db.close()
+
+
 def test_like_via_events_creates_favorite_and_outcome():
     db = _db()
     try:

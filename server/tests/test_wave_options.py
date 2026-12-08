@@ -6,6 +6,9 @@ from app.services.wave import (
     CHARACTERISTIC_CATALOG,
     LANGUAGE_CATALOG,
     _norm_activity,
+    _norm_characteristic,
+    build_setting_seeds,
+    norm_mood,
 )
 
 
@@ -22,10 +25,38 @@ def test_russian_aliases():
     assert _norm_activity("работаю") == "work"
     assert _norm_activity("тренируюсь") == "workout"
     assert _norm_activity("засыпаю") == "sleep"
+    assert _norm_activity("wake-up") == "wakeup"
+    assert _norm_activity("fall-asleep") == "sleep"
     assert _norm_activity("") is None
     assert _norm_activity(None) is None
     # неизвестное — как есть (без бонусов, очередь не пустеет)
     assert _norm_activity("медитация") == "медитация"
+
+
+def test_yandex_setting_aliases_and_seeds():
+    assert norm_mood("active") == "energetic"
+    assert norm_mood("fun") == "happy"
+    assert _norm_characteristic("discover") == "unfamiliar"
+
+    accepted, id_for_from, serialized = build_setting_seeds({
+        "characteristic": "unfamiliar",
+        "mood": "happy",
+        "language": "ru",
+    })
+    assert accepted == [
+        {"type": "settingDiversity", "tag": "unfamiliar", "value": "unfamiliar"},
+        {"type": "settingMoodEnergy", "tag": "happy", "value": "happy"},
+        {"type": "settingLanguage", "tag": "ru", "value": "ru"},
+    ]
+    assert id_for_from == (
+        "user-onyourwave_settingDiversity:unfamiliar"
+        "_settingMoodEnergy:happy_settingLanguage:ru"
+    )
+    assert serialized == [
+        "settingDiversity:unfamiliar",
+        "settingMoodEnergy:happy",
+        "settingLanguage:ru",
+    ]
 
 
 def test_catalog_covers_presets():
