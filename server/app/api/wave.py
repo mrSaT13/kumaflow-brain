@@ -254,8 +254,9 @@ def wave_continue(payload: dict, request: Request, db: Session = Depends(get_db)
         # побеждает даже пустым («авто» здесь — значит «авто»).
         from app.services import wave_settings as _wset
 
-        _eff = _wset.effective_settings(db, str(u.id),
-                                        (payload or {}).get('settings'))
+        _delta = _wset.settings_delta(db, str(u.id),
+                                      (payload or {}).get('settings'))
+        _eff = _delta['settings']
         p = payload or {}
         result = _wave.wave_continue(
             db, str(u.id),
@@ -276,6 +277,8 @@ def wave_continue(payload: dict, request: Request, db: Session = Depends(get_db)
             rebuild_reason=_pick_non_null(p, 'rebuild_reason', 'rebuildReason'),
             change_reason=_pick_non_null(p, 'change_reason', 'changeReason'),
             id_for_from=_pick_non_null(p, 'id_for_from', 'idForFrom'),
+            settings_changed=bool(_delta['settings_changed']),
+            changed_keys=list(_delta['changed_keys']),
         )
         # result может быть None — раньше он сразу шлёлся в **, и None бы
         # уронил бы ответ. Теперь проверяем до распаковки.

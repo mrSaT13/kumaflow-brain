@@ -115,6 +115,8 @@ MOOD_ALIASES: dict[str, str] = {
     'эпичное': 'epic', 'эпичный': 'epic',
     # синонимы кодов, которые уже могли прийти из веба/настроек
     'relaxed': 'relaxed', 'peaceful': 'calm', 'excited': 'energetic',
+    # Yandex settingMoodEnergy
+    'active': 'energetic', 'fun': 'happy',
     'upbeat': 'happy', 'angry': 'aggressive', 'dreamy': 'dreamy',
     'warm': 'warm', 'dance': 'dance', 'happy': 'happy', 'calm': 'calm',
     'sad': 'sad', 'dark': 'dark', 'energetic': 'energetic', 'tense': 'tense',
@@ -318,11 +320,13 @@ ACTIVITY_PRESETS: dict[str, dict] = {
 }
 ACTIVITY_ALIASES: dict[str, str] = {
     'просыпаюсь': 'wakeup',
+    'wake-up': 'wakeup',
     'в дороге': 'commute',
     'работаю': 'work',
     'тренируюсь': 'workout',
     'тренировка': 'workout',
     'засыпаю': 'sleep',
+    'fall-asleep': 'sleep',
 }
 # Занятия, где пилюля — это не «настроение», а «темп»: мягкого ctx-бонуса
 # (+0.10) тут недостаточно, потому что энергия входит в скор с весом audio
@@ -420,6 +424,46 @@ LANGUAGE_CATALOG: list[dict] = [
     {'code': 'foreign', 'label': 'Иностранный'},
     {'code': 'instrumental', 'label': 'Без слов'},
 ]
+
+# Контракт «пилюль» для плеера/диагностики. Ключ — внутренний settings key,
+# значение — имя seed в стиле Rotor (settingDiversity и т.п.).
+SEED_SETTING_NAMES: dict[str, str] = {
+    'characteristic': 'settingDiversity',
+    'mood': 'settingMoodEnergy',
+    'language': 'settingLanguage',
+    'activity': 'activity',
+    'country': 'country',
+}
+
+
+def build_setting_seeds(settings: dict | None) -> tuple[list[dict], str, list[str]]:
+    """accepted_seeds + id_for_from + serializedSeed из активных пилюль."""
+    accepted: list[dict] = []
+    serialized: list[str] = []
+    parts: list[str] = ['user-onyourwave']
+    for key, seed_name in SEED_SETTING_NAMES.items():
+        value = str((settings or {}).get(key) or '').strip()
+        if not value:
+            continue
+        accepted.append({'type': seed_name, 'tag': value, 'value': value})
+        serialized.append(f'{seed_name}:{value}')
+        parts.append(f'{seed_name}:{value}')
+    return accepted, '_'.join(parts), serialized
+
+
+CHARACTERISTIC_ALIASES: dict[str, str] = {
+    'discover': 'unfamiliar',
+    'favorite': 'favorite',
+    'unfamiliar': 'unfamiliar',
+    'popular': 'popular',
+}
+
+
+def _norm_characteristic(v: str | None) -> str | None:
+    s = (v or '').strip().lower().replace('ё', 'е')
+    if not s:
+        return None
+    return CHARACTERISTIC_ALIASES.get(s, s)
 
 
 def _norm_activity(v: str | None) -> str | None:
@@ -694,10 +738,11 @@ def select_seeds(db, user_id: str, characteristic: str | None = None,
     if not top:
         return []
     tun = _tun_all(db, user_id)
+    _char = _norm_characteristic(characteristic) or ''
     _suffix = {'favorite': 'favorite', 'unfamiliar': 'unfamiliar',
-               'popular': 'popular'}.get(characteristic or '', 'default')
+               'popular': 'popular'}.get(_char, 'default')
     _dflt = {'favorite': (0.7, 0.2), 'unfamiliar': (0.3, 0.2),
-             'popular': (0.6, 0.3)}.get(characteristic or '', (0.5, 0.25))
+             'popular': (0.6, 0.3)}.get(_char, (0.5, 0.25))
     top_ratio = _tun_float(tun, 'playlists', f'seed_top_{_suffix}', _dflt[0])
     recent_ratio = _tun_float(tun, 'playlists', f'seed_recent_{_suffix}', _dflt[1])
     # round() в питоне — банковское округление (round(2.5) == 2), поэтому
@@ -3718,11 +3763,20 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                   rendered_position: int | None = None,
                   rebuild_reason: str | None = None,
                   change_reason: str | None = None,
-                  id_for_from: str | None = None) -> dict:
+                  id_for_from: str | None = None,
+                  settings_changed: bool = False,
+                  changed_keys: list[str] | None = None) -> dict:
     """Главная функция: дельта -> сиды -> кандидаты -> скоринг -> следующие N."""
     from app.db.models import Track, TrackDislike
+    from app.services import wave_settings as _wset_normalize
 
-    settings = settings or {}
+    settings = dict(settings or {})
+    for _k in ('mood', 'activity', 'characteristic', 'language', 'country'):
+        if _k in settings:
+            settings[_k] = _wset_normalize.normalize_setting(_k, settings[_k])
+    accepted_seeds, generated_id_for_from, serialized_seed = build_setting_seeds(settings)
+    if not id_for_from:
+        id_for_from = generated_id_for_from
     count = max(1, min(100, int(count or 20)))
     scope_radio_session_id = str(radio_session_id).strip() if radio_session_id else None
     recent_events = _scope_recent_events(recent_events, scope_radio_session_id)
@@ -4829,6 +4883,10 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     _eff_target = MOOD_TARGETS.get(_eff_mood_norm or '') or None
     # Авто-пересборка: при заметном изменении вкуса/сессии сигнализируем клиенту
     # и поднимаем version волны, чтобы очередь перестроилась.
+    # Смена пилюли в request — отдельный rebuild reason. stored version при
+    # этом не трогаем: это per-request override, а не глобальная настройка.
+    if settings_changed and not rebuild_reason:
+        rebuild_reason = "settings_change"
     requested_rebuild_reason = rebuild_reason
     rebuild = bool(requested_rebuild_reason)
     rebuild_reason = requested_rebuild_reason or None
@@ -4872,6 +4930,10 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
             'rebuild': rebuild or bool(requested_rebuild_reason),
             'rebuild_reason': rebuild_reason or requested_rebuild_reason,
             'requested_rebuild_reason': requested_rebuild_reason,
+            'settings_changed': bool(settings_changed),
+            'changed_keys': list(changed_keys or []),
+            'accepted_seeds': accepted_seeds,
+            'serialized_seed': serialized_seed,
             'session_id': session_id,
             'radio_session_id': radio_session_id,
             'batch_id': batch_id,
