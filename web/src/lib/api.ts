@@ -94,6 +94,9 @@ export type DatabasePoolSettings = DatabasePoolConfig & {
   active?: DatabasePoolConfig;
   saved?: Partial<DatabasePoolConfig>;
   env_defaults?: DatabasePoolConfig;
+  /** Потолок pool_size + max_overflow на один процесс (DB_POOL_MAX_TOTAL). */
+  max_total?: number | null;
+  capped?: boolean;
   sources?: Record<string, string>;
   env_vars?: Record<string, string>;
   pool?: DatabasePoolPoolStatus;

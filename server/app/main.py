@@ -195,10 +195,11 @@ def create_app() -> FastAPI:
                 _dur = _t.monotonic() - _start
                 if _dur >= 5.0:
                     import logging as _lg
+                    import os as _os
 
                     _lg.getLogger("kumaflow.slow").warning(
-                        "SLOW %s %s %.1fs -> %s",
-                        request.method, request.url.path, _dur,
+                        "SLOW pid=%s %s %s %.1fs -> %s",
+                        _os.getpid(), request.method, request.url.path, _dur,
                         getattr(resp, "status_code", "?"),
                     )
             except Exception:

@@ -68,6 +68,15 @@ services:
       POSTGRES_PASSWORD: CHANGE_ME_postgres_password
       POSTGRES_DB: kumaflow
       REDIS_HOST: redis
+      # Потолок пула на ОДИН процесс (pool_size + max_overflow). Веб-настройка
+      # пула ОБЩАЯ для всех контейнеров, поэтому без капа 30 на процесс ×
+      # 2 uvicorn-воркера + 4 воркера перекрывали max_connections=100.
+      # Здесь: 2 воркера × 12 = 24 соединения на весь backend.
+      DB_POOL_MAX_TOTAL: "12"
+      # Postgres сам оборвёт сессию, которая висит в транзакции без запроса
+      # 3 минуты, и вернёт слот пула. Только backend: у RQ-воркеров бывают
+      # долгие аудио-задачи внутри одной сессии.
+      DB_IDLE_IN_TX_TIMEOUT_MS: "180000"
       # ВАЖНО: backend/worker'ы НЕ стартуют с плейсхолдерами токенов/ключей
       # CHANGE_ME_* (fail-fast) — кроме POSTGRES_PASSWORD (там только warning:
       # pgdata помнит пароль первой инициализации, смена только в env даст
@@ -132,6 +141,9 @@ services:
       POSTGRES_PASSWORD: CHANGE_ME_postgres_password
       POSTGRES_DB: kumaflow
       REDIS_HOST: redis
+      # Потолок пула на процесс для фоновых воркеров/шедулера: им хватает
+      # нескольких соединений, а не 30 каждому.
+      DB_POOL_MAX_TOTAL: "6"
       BRAIN_API_TOKEN: CHANGE_ME_brain_token
       # Сейф паролей для автообновления вкусов (тот же ключ, что у backend).
       TASTE_VAULT_KEY: CHANGE_ME_taste_vault_key
@@ -173,6 +185,9 @@ services:
       POSTGRES_PASSWORD: CHANGE_ME_postgres_password
       POSTGRES_DB: kumaflow
       REDIS_HOST: redis
+      # Потолок пула на процесс для фоновых воркеров/шедулера: им хватает
+      # нескольких соединений, а не 30 каждому.
+      DB_POOL_MAX_TOTAL: "6"
       BRAIN_API_TOKEN: CHANGE_ME_brain_token
       TASTE_VAULT_KEY: CHANGE_ME_taste_vault_key
       MEDIA_SERVER_TYPE: navidrome
@@ -210,6 +225,9 @@ services:
       POSTGRES_PASSWORD: CHANGE_ME_postgres_password
       POSTGRES_DB: kumaflow
       REDIS_HOST: redis
+      # Потолок пула на процесс для фоновых воркеров/шедулера: им хватает
+      # нескольких соединений, а не 30 каждому.
+      DB_POOL_MAX_TOTAL: "6"
       BRAIN_API_TOKEN: CHANGE_ME_brain_token
       TASTE_VAULT_KEY: CHANGE_ME_taste_vault_key
       MEDIA_SERVER_TYPE: navidrome
@@ -249,6 +267,9 @@ services:
       POSTGRES_PASSWORD: CHANGE_ME_postgres_password
       POSTGRES_DB: kumaflow
       REDIS_HOST: redis
+      # Потолок пула на процесс для фоновых воркеров/шедулера: им хватает
+      # нескольких соединений, а не 30 каждому.
+      DB_POOL_MAX_TOTAL: "6"
       BRAIN_API_TOKEN: CHANGE_ME_brain_token
       TASTE_VAULT_KEY: CHANGE_ME_taste_vault_key
     # У образа есть HEALTHCHECK на :8000/health — scheduler порт не слушает,

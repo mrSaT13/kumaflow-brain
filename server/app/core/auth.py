@@ -15,7 +15,10 @@ username для маппинга user_id + external_id треков. Vault (opt-
 """
 from __future__ import annotations
 
+import hashlib
 import hmac
+import os
+import time
 
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -23,6 +26,62 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from app.core.config import get_settings
 
 _bearer = HTTPBearer(auto_error=False)
+
+# --- Кеш проверки токена -----------------------------------------------------
+# Каждый запрос плеера раньше открывал ОТДЕЛЬНУЮ транзакцию только ради auth:
+# count токенов, SELECT токена, UPDATE last_used_at, COMMIT. Под поллингом это
+# удваивало число соединений с БД (auth-сессия + сессия эндпоинта) и держало
+# пул. Кешируем УСПЕШНУЮ проверку на короткий TTL: отзыв/выключение токена
+# подхватывается максимум через TTL, а в этом же процессе — сразу
+# (api_tokens инвалидирует кеш при create/delete/enable).
+AUTH_CACHE_TTL_ENV = "AUTH_CACHE_TTL_SEC"
+
+
+def _auth_cache_ttl() -> float:
+    raw = (os.environ.get(AUTH_CACHE_TTL_ENV) or "").strip()
+    if not raw:
+        return 15.0
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 15.0
+
+
+_TOKEN_CACHE: dict[str, tuple[float, dict]] = {}
+_TOKEN_CACHE_MAX = 512
+
+
+def invalidate_auth_cache() -> None:
+    """Сбросить кеш токенов (после create/delete/enable, в тестах)."""
+    _TOKEN_CACHE.clear()
+
+
+def _cache_key(raw: str) -> str:
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _cache_get(raw: str) -> dict | None:
+    ttl = _auth_cache_ttl()
+    if ttl <= 0 or not raw:
+        return None
+    hit = _TOKEN_CACHE.get(_cache_key(raw))
+    if hit is None:
+        return None
+    expires, info = hit
+    if expires <= time.monotonic():
+        _TOKEN_CACHE.pop(_cache_key(raw), None)
+        return None
+    return info
+
+
+def _cache_put(raw: str, info: dict) -> None:
+    ttl = _auth_cache_ttl()
+    if ttl <= 0 or not raw or not info:
+        return
+    if len(_TOKEN_CACHE) >= _TOKEN_CACHE_MAX:
+        _TOKEN_CACHE.clear()
+    _TOKEN_CACHE[_cache_key(raw)] = (time.monotonic() + ttl, dict(info))
+
 
 # Пути, всегда открытые (health/docs + логин из LAN-веба; сами токены
 # защищают API, а не веб-морду). tokens/meta открыт чтобы UI мог показать
@@ -61,6 +120,10 @@ def _auth_state(request: Request, creds: HTTPAuthorizationCredentials | None) ->
     if env_token and got and hmac.compare_digest(got, env_token):
         return {"is_admin": True, "scopes": ["admin"], "owner_user_id": None,
                 "source": "env"}
+    # Недавно проверенный токен: не открываем ради auth ещё одну транзакцию.
+    cached = _cache_get(got)
+    if cached is not None:
+        return cached
     # 2) есть ли вообще DB-токены? нет — auth выключен
     try:
         from app.db.database import session_scope
@@ -90,6 +153,7 @@ def _auth_state(request: Request, creds: HTTPAuthorizationCredentials | None) ->
         return None
     if info is None:
         raise HTTPException(401, "invalid brain token")
+    _cache_put(got, info)
     return info
 
 

@@ -41,6 +41,16 @@ def _hash(raw: str) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+def _invalidate_auth_cache() -> None:
+    """Изменение токена должно сразу перестать действовать в этом процессе."""
+    try:
+        from app.core.auth import invalidate_auth_cache
+
+        invalidate_auth_cache()
+    except Exception:
+        pass
+
+
 def normalize_scopes(scopes: list[str] | None) -> list[str]:
     out: list[str] = []
     for s in scopes or []:
@@ -75,6 +85,7 @@ def create_token(db, owner_user_id: str | None, name: str, scopes: list[str] | N
     db.add(row)
     db.commit()
     db.refresh(row)
+    _invalidate_auth_cache()
     return {
         "id": str(row.id),
         "name": row.name,
@@ -123,6 +134,7 @@ def delete_token(db, token_id: str) -> bool:
         return False
     db.delete(r)
     db.commit()
+    _invalidate_auth_cache()
     return True
 
 
@@ -134,6 +146,7 @@ def set_enabled(db, token_id: str, enabled: bool) -> dict | None:
         return None
     r.enabled = bool(enabled)
     db.commit()
+    _invalidate_auth_cache()
     return to_dict(r)
 
 

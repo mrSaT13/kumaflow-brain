@@ -3818,6 +3818,13 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     from app.db.models import Track, TrackDislike
     from app.services import wave_settings as _wset_normalize
     from app.services.wave_session import MORPH_KEYS as _MORPH_KEYS
+    from app.services.wave_timing import PhaseTimer
+
+    _wtm = PhaseTimer(user_id=user_id, count=count)
+    try:
+        db.info["wave_timer"] = _wtm
+    except Exception:
+        pass
 
     settings = dict(settings or {})
     for _k in ('mood', 'activity', 'characteristic', 'language', 'country'):
@@ -3852,10 +3859,12 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     _fatigue_days = _lim["fatigue_days"]
 
     applied = apply_delta(db, user_id, ratings_delta, recent_events, scope_radio_session_id)
+    _wtm.mark("apply_delta")
 
     # Сессионный дрейф (порт MoodDriftDetector): скипы подряд остужают волну,
     # скипнутое исключаем из кандидатов — только на этот запрос, в БД не пишем.
     drift = session_drift(db, recent_events, user_id, scope_radio_session_id)
+    _wtm.mark("drift")
 
     _raw_queue = list(queue or []) + list(exclude_ids or [])
     played = set(_resolve_ids(db, _raw_queue))
@@ -3954,6 +3963,7 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
         elif target_mood in _NEG_MOODS:
             target_sentiment = "negative"
 
+    _wtm.mark("seeds")
     # Исключения: очередь + дизлайки + баны (имена ИЛИ Navidrome-ID).
     dis = {str(r.track_id) for r in
            db.query(TrackDislike).filter_by(user_id=user_id).all()}
@@ -3981,6 +3991,7 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
             _gl("wave").warning("collab recommend failed: {}", e)
         except Exception:
             pass
+    _wtm.mark("collab")
 
     # Пул кандидатов: всё кроме сыгранного/дизлайков/банов, капом 2000.
     # Только то, что реально сыграет плеер. Локальные файлы (disk:/demo-) в
@@ -4211,6 +4222,7 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
             cand = deduped
     except Exception:
         pass
+    _wtm.mark("pool_dedup")
     # Немузыкальные треки (скиты/интерлюдии): разговорные вставки в волну
     # не берём — раздражают. Тумблер: Автоматизация → wave_skip_non_music.
     cand = drop_non_music_tracks(db, cand)
@@ -4620,6 +4632,7 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     # добавленные в cand сверх лимита, в это окно не попали бы — и их вклад
     # в скор снова исчез бы. Поэтому берём обычные 800 и сверху добавляем
     # сами коллаборативные (их не больше 200, всего ~1000 строк на скоринг).
+    _wtm.mark("filters")
     _score_pool = cand[:_score_win]
     if collab_scores:
         _in_pool = set(_score_pool)
@@ -4656,6 +4669,7 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                               mood_arm=mood_arm_map or None,
                               cur_energy=_cur_en2,
                               release_read_only_transaction=True)
+    _wtm.mark("score")
     # Недавнее реже (новизна как у cold-start novelty=True): уже учтено
     # novelty-членом, дубли очереди на всякий случай режем ещё раз
     ranked = [r for r in ranked if r['track_id'] not in played]
@@ -4685,6 +4699,7 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                          vec_map=_vecs_own, spread_min=_spread,
                          mmr_lambda=_tun_float(_sel_tun, 'playlists',
                                                'mmr_lambda', 0.1))
+    _wtm.mark("select")
     # Финальная страховка на ответе: id + баны артистов + «та же песня».
     # Ловит всё, что просочилось через срез пула (cand[:_score_win]/топ).
     if top and (dis or ban_names):
@@ -4785,6 +4800,7 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                 r["duration_sec"] = None
     except Exception:
         pass
+    _wtm.mark("enrich")
     # Тембровые векторы пачки — для попарного ограничения потока (соседние
     # треки не должны шокировать тембром). Считаем только для отобранных.
     _timbre_map: dict[str, Any] = {}
@@ -4977,6 +4993,7 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
             _gl("wave").warning("rec_feedback mark_served failed: {}", e)
         except Exception:
             pass
+    _wtm.mark("served")
     # Целевая точка пилюли в муд-пространстве (если пилюля выбрана) —
     # плеер и разборы видят, ЧТО именно означает выбранное настроение.
     _eff_target = MOOD_TARGETS.get(_eff_mood_norm or '') or None
@@ -5016,6 +5033,7 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
         _fb = [r for r in top
                if str(r.get('track_id')) in _fallback_ids]
         top = _good + _fb
+    _wtm.mark("post")
     return {'tracks': top, 'seeds': seeds,
             'applied': applied,
             'current_mood': start_mood,
