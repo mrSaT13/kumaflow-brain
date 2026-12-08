@@ -947,10 +947,18 @@ def log_history(user_id: str, payload: dict, db: Session = Depends(get_db)):
     raw_ts = (payload or {}).get('played_at')
     if raw_ts:
         try:
-            played_at = datetime.fromisoformat(str(raw_ts).replace('Z', ''))
+            raw_text = str(raw_ts).strip()
+            if raw_text.endswith('Z'):
+                raw_text = raw_text[:-1] + '+00:00'
+            played_at = datetime.fromisoformat(raw_text)
         except (TypeError, ValueError):
             played_at = None
     now = played_at or datetime.utcnow()
+    if now.tzinfo is not None:
+        from datetime import timezone
+
+        # В БД timestamps are naive UTC; aware ISO (`Z`, `+03:00`) нормализуем.
+        now = now.astimezone(timezone.utc).replace(tzinfo=None)
     db.add(_PH(user_id=str(u.id), track_id=str(t.id), played_at=now))
     db.add(_PE(user_id=str(u.id), track_id=str(t.id), action='play',
                hour=now.hour, day_of_week=now.isoweekday() % 7))
@@ -959,6 +967,10 @@ def log_history(user_id: str, payload: dict, db: Session = Depends(get_db)):
         st = _TS(user_id=str(u.id), track_id=str(t.id))
         db.add(st)
     st.plays = (st.plays or 0) + 1
+    if st.last_played is not None and st.last_played.tzinfo is not None:
+        from datetime import timezone
+
+        st.last_played = st.last_played.astimezone(timezone.utc).replace(tzinfo=None)
     if not st.last_played or now > st.last_played:
         st.last_played = now
     db.commit()
