@@ -72,6 +72,55 @@ export type LogLine = {
   created_at: string;
 };
 
+export type DatabasePoolConfig = {
+  pool_size: number;
+  max_overflow: number;
+  pool_timeout: number;
+};
+
+export type DatabasePoolPoolStatus = {
+  status?: string;
+  pool_type?: string;
+  size?: number | null;
+  checkedin?: number | null;
+  checkedout?: number | null;
+  overflow?: number | null;
+  total_connections?: number | null;
+};
+
+export type DatabasePoolSettings = DatabasePoolConfig & {
+  ok: boolean;
+  configured?: DatabasePoolConfig;
+  active?: DatabasePoolConfig;
+  saved?: Partial<DatabasePoolConfig>;
+  env_defaults?: DatabasePoolConfig;
+  sources?: Record<string, string>;
+  env_vars?: Record<string, string>;
+  pool?: DatabasePoolPoolStatus;
+  pool_settings_supported?: boolean;
+  scope?: string;
+  sync_interval_seconds?: number;
+};
+
+export type DatabasePoolCheck = {
+  ok: boolean;
+  database: {
+    connected: boolean;
+    max_connections?: number;
+    total_connections?: number;
+    active_connections?: number;
+    idle_connections?: number;
+    idle_in_transaction?: number;
+    per_worker_capacity?: number;
+    by_state?: Record<string, number>;
+    error?: string;
+    error_type?: string;
+  };
+  pool?: DatabasePoolPoolStatus;
+  pool_settings_supported?: boolean;
+  warnings?: string[];
+};
+
 /** Результат авто-выгрузки плейлиста в Navidrome (тумблер в Настройки → Автоматизация).
  *  `ok: false` с `error` = пуш не прошёл; `pushed: false` без push = тумблер выключен. */
 export type PushResult = {
@@ -698,6 +747,12 @@ export const api = {
     http<{ ok: boolean; lan_admin_enabled: boolean }>(`/api/settings/security`, { method: "PUT", body: JSON.stringify(body) }),
   getAutomation: () =>
     http<{ ok: boolean; flags: { analysis_fetch_lyrics?: boolean; analysis_ai_mood?: boolean; playlists_push_navidrome?: boolean; clap_enabled?: boolean; clap_audio_enabled?: boolean; sonar_enabled?: boolean; wave_skip_non_music?: boolean } }>(`/api/settings/automation`),
+  getDatabasePool: () =>
+    http<DatabasePoolSettings>(`/api/settings/database-pool`),
+  saveDatabasePool: (body: Partial<DatabasePoolConfig>) =>
+    http<DatabasePoolSettings>(`/api/settings/database-pool`, { method: "PUT", body: JSON.stringify(body) }),
+  checkDatabasePool: () =>
+    http<DatabasePoolCheck>(`/api/settings/database-pool/check`, { method: "POST", body: "{}", timeoutMs: 45000 }),
   getTimezone: () =>
     http<{ ok: boolean; timezone: string; from_db: boolean; env_default: string; options: string[] }>(`/api/settings/timezone`),
   getRecTuning: (user_id?: string) =>

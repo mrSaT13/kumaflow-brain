@@ -6,6 +6,7 @@ import { Check, RefreshCw, Sparkles, Trash2, Wifi } from "lucide-react";
 import { Badge, Button, Card, Input, PageHeader, Section } from "@/components/ui";
 import Automation from "@/components/Automation";
 import About from "@/components/About";
+import DatabasePoolCard from "@/components/DatabasePoolCard";
 import RecTuning from "@/components/RecTuning";
 import ApiTokens from "@/components/ApiTokens";
 import YandexImport from "@/components/YandexImport";
@@ -675,7 +676,8 @@ export default function SettingsPage() {
       }
 
       {tab === "diag" && <Section title="Диагностика">
-        <Card>
+        <DatabasePoolCard />
+        <Card className="mt-4">
           {!data ? (
             <div className="text-sm text-muted">Загрузка… (если висит — проверьте, что backend доступен через /api)</div>
           ) : (

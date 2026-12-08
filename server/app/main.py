@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -35,6 +36,21 @@ from app.db import init_db
 from app.services.queue import init_redis, shutdown_redis
 
 
+async def _pool_settings_sync_loop() -> None:
+    """Propagate shared web pool settings across uvicorn workers/containers."""
+    while True:
+        await asyncio.sleep(3)
+        try:
+            from app.db.database import sync_pool_settings_from_db
+
+            await asyncio.to_thread(sync_pool_settings_from_db)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Pool pressure/DB restart must not kill this worker; retry later.
+            pass
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
@@ -47,6 +63,14 @@ async def lifespan(app: FastAPI):
             "Для доступа извне задай токен: openssl rand -hex 32."
         )
     init_db()
+    # Web-saved DB pool overrides survive restarts and are shared by workers.
+    try:
+        from app.db.database import sync_pool_settings_from_db
+
+        sync_pool_settings_from_db()
+    except Exception:
+        pass
+    pool_sync_task = asyncio.create_task(_pool_settings_sync_loop())
     # зависшие задачи прошлого запуска (queued/running) — в failure, иначе
     # новые запуски той же фазы вечно упираются в 409 «уже выполняется»,
     # а анализ продолжает пропускать уже проанализированное (resume по факту).
@@ -88,6 +112,9 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        pool_sync_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await pool_sync_task
         shutdown_redis()
 
 
