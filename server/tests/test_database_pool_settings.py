@@ -192,7 +192,30 @@ def test_apply_pool_config_respects_max_total(monkeypatch):
 def test_connect_options_add_idle_timeout_only_when_configured(monkeypatch):
     monkeypatch.delenv(database.IDLE_IN_TX_TIMEOUT_ENV, raising=False)
     assert database._connect_options() == "-c statement_timeout=30000"
+    assert database.idle_in_tx_timeout_ms() is None
     monkeypatch.setenv(database.IDLE_IN_TX_TIMEOUT_ENV, "180000")
     assert "idle_in_transaction_session_timeout=180000" in database._connect_options()
+    assert database.idle_in_tx_timeout_ms() == 180000
     monkeypatch.setenv(database.IDLE_IN_TX_TIMEOUT_ENV, "abc")
     assert "idle_in_transaction" not in database._connect_options()
+
+
+def test_web_max_total_tightens_but_never_raises_env_cap(monkeypatch):
+    monkeypatch.setenv(database.POOL_MAX_TOTAL_ENV, "12")
+    db = SessionLocal()
+    try:
+        result = save_database_pool({"max_total": 20}, db=db)
+        # Env-кап контейнера остаётся верхней границей для веб-значения.
+        assert result["max_total"] == 12
+        assert result["max_total_saved"] == 20
+        assert result["max_total_env"] == 12
+
+        result = save_database_pool({"max_total": 6}, db=db)
+        assert result["max_total"] == 6
+        assert database.pool_max_total() == 6
+
+        result = save_database_pool({"max_total": 0}, db=db)
+        assert result["max_total"] == 12
+        assert result["max_total_saved"] is None
+    finally:
+        db.close()

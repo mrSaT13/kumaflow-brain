@@ -44,12 +44,19 @@ def _schema():
 
 @pytest.fixture(autouse=True)
 def _test_tx():
-    # Кеш проверки токенов живёт в процессе, а БД откатывается между тестами:
-    # без сброса тест мог увидеть токен из предыдущего теста.
+    # Кеш проверки токенов и веб-потолок пула живут в процессе, а БД
+    # откатывается между тестами: без сброса тест мог увидеть значения из
+    # предыдущего теста.
     try:
         from app.core.auth import invalidate_auth_cache
 
         invalidate_auth_cache()
+    except Exception:
+        pass
+    try:
+        from app.db.database import set_pool_max_total
+
+        set_pool_max_total(None)
     except Exception:
         pass
     conn = engine.connect()

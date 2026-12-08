@@ -76,6 +76,8 @@ export type DatabasePoolConfig = {
   pool_size: number;
   max_overflow: number;
   pool_timeout: number;
+  /** Потолок pool_size + max_overflow на процесс; 0 = без веб-потолка. */
+  max_total?: number;
 };
 
 export type DatabasePoolPoolStatus = {
@@ -96,6 +98,10 @@ export type DatabasePoolSettings = DatabasePoolConfig & {
   env_defaults?: DatabasePoolConfig;
   /** Потолок pool_size + max_overflow на один процесс (DB_POOL_MAX_TOTAL). */
   max_total?: number | null;
+  max_total_env?: number | null;
+  max_total_saved?: number | null;
+  /** idle_in_transaction_session_timeout из env (мс), применяется к новым соединениям. */
+  idle_in_tx_timeout_ms?: number | null;
   capped?: boolean;
   sources?: Record<string, string>;
   env_vars?: Record<string, string>;
