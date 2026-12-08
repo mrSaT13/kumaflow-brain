@@ -3,7 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from typing import Iterator
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -83,6 +83,30 @@ def session_scope() -> Iterator[Session]:
         db.close()
 
 
+@contextmanager
+def _schema_lock():
+    """Один DDL-владелец на все воркеры uvicorn.
+
+    Без блокировки несколько процессов одновременно делают create_all и
+    падают с `duplicate key ... pg_type_typname_nsp_index` на новой таблице
+    (было с wave_sessions). Advisory lock держится на отдельном соединении,
+    поэтому его видят все остальные воркеры/процессы.
+    """
+    if engine.dialect.name != "postgresql":
+        yield
+        return
+    _conn = engine.connect()
+    try:
+        _conn.execute(text("SELECT pg_advisory_lock(714733)"))
+        yield
+    finally:
+        try:
+            _conn.execute(text("SELECT pg_advisory_unlock(714733)"))
+        except Exception:
+            pass
+        _conn.close()
+
+
 def init_db() -> None:
     from app.core.config import get_settings as _gs
 
@@ -118,20 +142,21 @@ def init_db() -> None:
         _lg.getLogger("db").warning(
             "prod init_db: версий alembic нет, создаём схему через create_all"
         )
-    Base.metadata.create_all(bind=engine)
-    # create_all создаёт только ОТСУТСТВУЮЩИЕ таблицы и никогда не добавляет
-    # колонки в уже существующие. Без этого шага обновление на живой базе
-    # даёт UndefinedColumn (playlists.comment, cron_jobs.last_status и др.).
-    try:
-        from app.db.schema_patch import ensure_columns as _ensure_cols
-        from app.db.schema_patch import ensure_indexes as _ensure_idx
+    with _schema_lock():
+        Base.metadata.create_all(bind=engine)
+        # create_all создаёт только ОТСУТСТВУЮЩИЕ таблицы и никогда не
+        # добавляет колонки в уже существующие. Без этого шага обновление
+        # на живой базе даёт UndefinedColumn (playlists.comment и др.).
+        try:
+            from app.db.schema_patch import ensure_columns as _ensure_cols
+            from app.db.schema_patch import ensure_indexes as _ensure_idx
 
-        _ensure_cols(engine)
-        _ensure_idx(engine)
-    except Exception:
-        import logging as _lg
+            _ensure_cols(engine)
+            _ensure_idx(engine)
+        except Exception:
+            import logging as _lg
 
-        _lg.getLogger("db").warning("schema patch не отработал", exc_info=True)
+            _lg.getLogger("db").warning("schema patch не отработал", exc_info=True)
     # Канон жанров для старых строк: distinct-жанров сотни, UPDATE только
     # по изменившимся (идемпотентно). Без этого рваные теги прошлых сканов
     # («numetal» vs «nu metal») вечно ломают похожих артистов.
