@@ -595,6 +595,70 @@ def country_map(db: Session, track_ids: list[str]) -> dict[str, str]:
     return out
 
 
+_RU_LANGUAGE_COUNTRIES = frozenset({"RU", "BY", "KZ", "KG"})
+_RU_LANGUAGE_TAGS = frozenset({
+    "russian", "русский", "русская", "русские", "россия", "russia", "ru",
+})
+_FOREIGN_LANGUAGE_TAGS = frozenset({
+    "korean", "корейский", "japanese", "японский", "english", "английский",
+    "chinese", "китайский", "spanish", "испанский", "french", "французский",
+    "german", "немецкий", "italian", "итальянский", "turkish", "турецкий",
+    "hindi", "хинди", "portuguese", "португальский", "arabic", "арабский",
+    "thai", "тайский", "vietnamese", "вьетнамский",
+})
+
+
+def language_hint_map(db: Session, track_ids: list[str]) -> dict[str, str]:
+    """track_id -> ru/foreign из тегов и страны артиста моста.
+
+    Только fallback: вызывается, когда у трека нет Lyrics.language.
+    Страна и теги артиста — не доказательство языка конкретной песни,
+    поэтому неоднозначные/конфликтующие сигналы игнорируются.
+    """
+    if not track_ids:
+        return {}
+    from app.db.models import ArtistMetadata, Track
+
+    try:
+        hints: dict[str, tuple[str, list[str]]] = {}
+        for row in db.query(ArtistMetadata).all():
+            key = artist_key(str(row.name or ""))
+            if not key:
+                continue
+            hints[key] = (
+                str(row.country or "").upper(),
+                [str(tag).strip().lower().replace("ё", "е") for tag in (row.tags or [])],
+            )
+    except Exception:
+        return {}
+    if not hints:
+        return {}
+
+    out: dict[str, str] = {}
+    try:
+        for i in range(0, len(track_ids), 500):
+            for tid, aname in db.query(Track.id, Track.artist_name).filter(
+                    Track.id.in_(track_ids[i:i + 500])).all():
+                info = hints.get(artist_key(str(aname or "")))
+                if not info:
+                    continue
+                country, tags = info
+                ru_tag = bool(_RU_LANGUAGE_TAGS.intersection(tags))
+                foreign_tag = bool(_FOREIGN_LANGUAGE_TAGS.intersection(tags))
+                if ru_tag != foreign_tag:
+                    out[str(tid)] = "ru" if ru_tag else "foreign"
+                    continue
+                if ru_tag and foreign_tag:
+                    continue
+                if country in _RU_LANGUAGE_COUNTRIES:
+                    out[str(tid)] = "ru"
+                elif country:
+                    out[str(tid)] = "foreign"
+    except Exception:
+        pass
+    return out
+
+
 def countries_catalog(db: Session) -> list[dict[str, object]]:
     """Список стран из сохранённых метаданных артистов: [{code, artists}]."""
     from sqlalchemy import func
