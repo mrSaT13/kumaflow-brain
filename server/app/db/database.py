@@ -9,6 +9,11 @@ from sqlalchemy.pool import StaticPool
 
 from app.core.config import get_settings
 
+try:  # pragma: no cover - diagnostic safety net
+    from sqlalchemy import event as _sa_event
+except Exception:  # pragma: no cover
+    _sa_event = None
+
 
 class Base(DeclarativeBase):
     pass
@@ -44,6 +49,35 @@ def _make_engine(url: str, *, test: bool = False):
 _settings = get_settings()
 engine = _make_engine(_settings.database_url)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+
+
+def _attach_db_error_log(engine_obj) -> None:
+    """Print ORIGINAL DB errors, including ones later swallowed by `except`.
+
+    `InFailedSqlTransaction` always comes after an earlier DBAPI error in the
+    same transaction. Application code has many best-effort `except Exception`
+    blocks, so logging only endpoint tracebacks loses the actual cause.
+    """
+    if _sa_event is None:
+        return
+    try:
+        @_sa_event.listens_for(engine_obj, "handle_error")
+        def _log_original_db_error(context):  # pragma: no cover - diagnostic
+            try:
+                orig = getattr(context, "original_exception", None) or getattr(context, "exception", None)
+                err_type = type(orig).__name__ if orig is not None else "Unknown"
+                err_msg = str(orig or "")[:500]
+                print(f"ORIGINAL_DB_ERROR {err_type}: {err_msg}", flush=True)
+                stmt = getattr(context, "statement", None)
+                if stmt:
+                    print(f"ORIGINAL_DB_ERROR_SQL {str(stmt)[:1000]}", flush=True)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+_attach_db_error_log(engine)
 
 
 def reset_engine(url: str):
