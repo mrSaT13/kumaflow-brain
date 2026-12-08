@@ -117,6 +117,64 @@ def active_pool_config() -> dict[str, int]:
     }
 
 
+def release_read_only_transaction(db: Session) -> bool:
+    """Release a read-only checkout while preserving loaded ORM attributes.
+
+    SQLAlchemy `rollback()` releases the pool checkout but expires persistent
+    objects. We snapshot attributes already loaded in memory, rollback, and
+    restore them without triggering lazy refresh. This must only be called at a
+    checkpoint where no ORM/DDL/DML writes are pending; `new`, `dirty`, `deleted`
+    are checked, but callers are responsible for not having issued raw DML.
+
+    Failure is best-effort: callers can simply retain their current checkout.
+    """
+    try:
+        if not db.in_transaction():
+            return False
+        if db.new or db.dirty or db.deleted:
+            return False
+    except Exception:
+        return False
+
+    snapshots: list[tuple[object, dict[str, object]]] = []
+    try:
+        identity_values = list(db.identity_map.values())
+    except Exception:
+        identity_values = []
+    for obj in identity_values:
+        try:
+            attrs = {k: v for k, v in vars(obj).items() if k != "_sa_instance_state"}
+            snapshots.append((obj, attrs))
+        except Exception:
+            continue
+
+    try:
+        db.rollback()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            return False
+
+    for obj, attrs in snapshots:
+        try:
+            vars(obj).update(attrs)
+            state = getattr(obj, "_sa_instance_state", None)
+            if state is not None:
+                state.expired = False
+                try:
+                    state.expired_attributes.clear()
+                except Exception:
+                    pass
+                try:
+                    state.callables.clear()
+                except Exception:
+                    pass
+        except Exception:
+            continue
+    return True
+
+
 def pool_status() -> dict[str, object]:
     pool = engine.pool
     out: dict[str, object] = {"status": pool.status(), "pool_type": type(pool).__name__}
