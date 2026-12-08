@@ -1168,6 +1168,48 @@ def mood_filter_passes(feat, genre: str | None, want: set[str],
     return True
 
 
+def top_up_mood_pool(kept, backup, min_keep, *, fm, gvecs, genre_moods,
+                     genre_auto, want, target, start_target=None) -> list:
+    """Мягко добрать пул до минимума, НЕ откатывая mood-фильтр целиком.
+
+    Раньше при нехватке прошедших треков весь отсеянный пул возвращался
+    обратно — и пилюля «Спокойное» превращалась в обычный микс уже через
+    несколько треков. Здесь отсеянные добавляются только в хвост и только
+    в порядке близости к пилюле: сначала самые «похожие», при морфе — к
+    стартовому настроению (мостик для лестницы перехода).
+
+    Число добавлений ровно такое, сколько не хватило до `min_keep`; если
+    прошедших хватает, пул не меняется.
+    """
+    kept = list(kept)
+    backup = list(backup)
+    if len(kept) >= min_keep:
+        return kept
+    kept_ids = set(kept)
+    failed = [(i, c) for i, c in enumerate(backup) if c not in kept_ids]
+    _fb_target = start_target or target
+
+    def _key(item):
+        _idx, _cid = item
+        _f = fm.get(_cid)
+        _v = mood_vector(_f) if _f is not None else None
+        if not _v:
+            _gn = str((genre_moods or {}).get(_cid) or '').strip().lower()
+            _v = (gvecs or {}).get(_gn) or {}
+        try:
+            _d = mood_vec_dist(_v, _fb_target) if (_v and _fb_target) else 1.0
+        except Exception:
+            _d = 1.0
+        _gm = _genre_mood((genre_moods or {}).get(_cid), genre_auto)
+        if _gm and want and _gm not in want:
+            _d += 1.0
+        return (round(_d, 6), _idx)
+
+    failed.sort(key=_key)
+    _need = min(len(failed), min_keep - len(kept))
+    return kept + [c for _, c in failed[:_need]]
+
+
 def _clap_weight(tun: dict | None = None) -> float:
     """Вес CLAP-косинуса в волне. 0 = выключено → поведение 1в1 как раньше.
 
@@ -4243,21 +4285,33 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                 genre_auto=_genre_auto,
                 bridge_codes=set(_bridge_moods.get(c) or ()) if f is None else None)
 
+        # Раньше при нехватке прошедших треков фильтр откатывался ЦЕЛИКОМ
+        # (`cand = _mood_backup`): «Спокойное» слышалось только в первой
+        # пачке, а дальше снова шли громкие треки. Теперь добираем только
+        # ближайшие к пилюле и кладём их в хвост — прошедшие идут первыми.
         _before_mood = len(cand)
         _mood_backup = list(cand)
-        cand = [c for c in cand if _passes(c)]
+        _kept = [c for c in cand if _passes(c)]
         _min_keep = max(10, int(count or 20))
-        if len(cand) < _min_keep:
+        cand = top_up_mood_pool(
+            _kept, _mood_backup, _min_keep,
+            fm=fm, gvecs=_gvecs, genre_moods=_gm2,
+            genre_auto=_genre_auto, want=_want, target=_mood_target,
+            start_target=(MOOD_TARGETS.get(start_mood)
+                          if (morphing and start_mood) else None),
+        )
+        if len(cand) != len(_kept):
             try:
                 from app.core.logging import get_logger as _gl
 
                 _gl("wave").warning(
                     "context filter (mood={}, activity={}): {} из {} кандидатов — "
-                    "ниже минимума {}, фильтр откачен (иначе волна пустеет)",
-                    mood, _act_code, len(cand), _before_mood, _min_keep)
+                    "ниже минимума {}; добавлено {} ближайших к пилюле "
+                    "(полный откат фильтра больше не применяется)",
+                    mood, _act_code, len(_kept), _before_mood, _min_keep,
+                    len(cand) - len(_kept))
             except Exception:
                 pass
-            cand = _mood_backup
         elif len(cand) != _before_mood:
             try:
                 from app.core.logging import get_logger as _gl
