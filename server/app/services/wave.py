@@ -3795,6 +3795,28 @@ def _radio_cluster_pool(db, anchor_id: str, limit: int = 300) -> list[str]:
         return []
 
 
+# Машиночитаемые коды причин выдачи. Человеческий `reason` остаётся для UI,
+# код нужен агрегатам rec_feedback: по нему видно, какая причина реально даёт
+# дослушивания, а какая только красиво звучит.
+_REASON_CODES: tuple[tuple[str, str], ...] = (
+    ("Под настроение", "mood_match"),
+    ("Loved by friends", "collab"),
+    ("Similar to what you love", "audio_similar"),
+    ("Похоже на ваш лайк", "liked_anchor"),
+    ("New discovery", "novelty"),
+    ("By ", "artist"),
+    ("you enjoy", "genre"),
+)
+
+
+def reason_code_for(reason: Any) -> str:
+    text = str(reason or "")
+    for prefix, code in _REASON_CODES:
+        if text.startswith(prefix) or prefix in text:
+            return code
+    return "explore"
+
+
 def wave_continue(db, user_id: str, queue: list[str] | None = None,
                   current_track_id: str | None = None, count: int = 20,
                   settings: dict | None = None,
@@ -4700,6 +4722,15 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                          mmr_lambda=_tun_float(_sel_tun, 'playlists',
                                                'mmr_lambda', 0.1))
     _wtm.mark("select")
+    # Провенанс для обучения: машинный код причины + признак добора из
+    # отсеянного (попадёт в score_breakdown). По этим полям rec_feedback
+    # сопоставляет причину и компоненты скора с исходами прослушивания.
+    for _r in top:
+        _r['reason_code'] = reason_code_for(_r.get('reason'))
+        if _fallback_ids and str(_r.get('track_id')) in _fallback_ids:
+            _rc = _r.get('comp')
+            if isinstance(_rc, dict):
+                _rc['fallback'] = 1.0
     # Финальная страховка на ответе: id + баны артистов + «та же песня».
     # Ловит всё, что просочилось через срез пула (cand[:_score_win]/топ).
     if top and (dis or ban_names):

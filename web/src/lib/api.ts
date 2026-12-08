@@ -176,6 +176,18 @@ export type PushResult = {
   error?: string;
 };
 
+/** Счётчики показов и исходов (общие для групп). */
+type WaveFeedbackRates = {
+  served: number;
+  decided?: number;
+  early_skip: number;
+  completed: number;
+  liked: number;
+  early_skip_rate?: number;
+  completion_rate?: number;
+  like_rate?: number;
+};
+
 /** Сводка метрик волны (server/app/services/rec_feedback.py). */
 export type WaveFeedback = {
   ok: boolean;
@@ -190,8 +202,19 @@ export type WaveFeedback = {
   completion_rate: number;
   like_rate: number;
   avg_early_skip_sec: number | null;
-  by_source: { source: string; served: number; early_skip: number; completed: number; liked: number }[];
-  by_reason: { reason: string; served: number; early_skip: number; completed: number; liked: number }[];
+  by_source: (WaveFeedbackRates & { source: string })[];
+  by_reason: (WaveFeedbackRates & { reason: string })[];
+  by_reason_code?: (WaveFeedbackRates & { key: string })[];
+  by_setting?: Record<string, (WaveFeedbackRates & { key: string })[]>;
+  by_component?: {
+    component: string;
+    n_pos: number;
+    n_neg: number;
+    positive_avg: number;
+    negative_avg: number;
+    lift: number;
+  }[];
+  by_fallback?: (WaveFeedbackRates & { key: string })[];
   by_score: { bucket: string; served: number; early_skip_rate: number; completion_rate: number; like_rate: number }[];
 };
 
