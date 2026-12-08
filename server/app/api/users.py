@@ -914,17 +914,15 @@ def refresh_async(user_id: str, db: Session = Depends(get_db)):
 def _resolve_track(db: Session, raw: str):
     """Наш uuid как есть, иначе external_id (мобильный id) -> трек."""
     from app.db.models import Track
+    from app.services.track_resolve import get_track as _get_track
 
     s = (raw or '').strip()
     if not s:
         return None
-    try:
-        t = db.get(Track, s)
-    except Exception:
-        t = None
-    if t is not None:
-        return t
-    return db.query(Track).filter(Track.external_id == s).first()
+    # Переиспользуем безопасный резолвер: db.get(Track, s) с Navidrome id
+    # на Postgres кладёт транзакцию в aborted (`invalid input syntax for uuid`),
+    # а следующий запрос падает InFailedSqlTransaction — /history отдаёт 500.
+    return _get_track(db, s)
 
 
 @router.post("/{user_id}/history")
