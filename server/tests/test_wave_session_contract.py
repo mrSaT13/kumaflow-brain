@@ -92,6 +92,48 @@ def test_settings_change_wins_over_morph_and_is_recorded():
         db.close()
 
 
+def test_repeated_recent_events_do_not_break_wave_continue():
+    """Регресс прода: повторная отправка 3 скипов → skip3-дизлайк,
+    который уже есть в БД, больше не роняет волну UniqueViolation."""
+    db, uid, tid = _seed("dupdislike")
+    try:
+        events = [
+            {"track_id": tid, "action": "skip", "position_sec": 2}
+            for _ in range(3)
+        ]
+        for _ in range(3):
+            r = _wave.wave_continue(
+                db, uid, queue=[], count=3,
+                settings={"mood": "calm"}, recent_events=events,
+            )
+            assert r["tracks"] is not None
+    finally:
+        db.close()
+
+
+def test_wave_continue_http_with_session():
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    db, uid, _ = _seed("sesshttp")
+    try:
+        c = TestClient(app)
+        r = c.post("/api/wave/continue", json={
+            "user_id": uid, "queue": [], "count": 5,
+            "settings": {"mood": "calm", "language": "foreign"},
+            "radio_session_id": "sess-http-1", "batch_id": "sess-http-1:b1",
+            "sequence": 1, "rebuild_reason": "radio_start",
+        })
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["wave_session"]["wave_version"] == 1
+        assert body["wave_session"]["wave_revision"] == 0
+        assert body["settings_version"] >= 1
+    finally:
+        db.close()
+
+
 def test_only_settings_change_survives_feedback_override():
     db, uid, tid = _seed("sesspriority")
     try:

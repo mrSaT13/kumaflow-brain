@@ -860,6 +860,32 @@ def record_events(db, user_id: str, events: list[dict], limit: int = 500) -> dic
                     _add_dislike(db, user_id, tid, "skip3")
                     pend_dis.add(tid)
                     auto_dislikes.append(tid)
+    # Защита от повторной отправки recent_events и гонки двух воркеров:
+    # авто-дизлайк 'skip3' мог оказаться и в БД, и в pending этого пакета —
+    # flush падал UniqueViolation и ронял весь wave/continue (500).
+    # Убираем дубли до flush; последний TrackDislike остаётся.
+    try:
+        from app.db.models import TrackDislike as _TD
+
+        pending = [o for o in list(db.new) if isinstance(o, _TD)]
+        if pending:
+            seen: set[str] = set()
+            for o in pending:
+                key = f"{o.user_id}|{o.track_id}"
+                if key in seen:
+                    db.expunge(o)
+                else:
+                    seen.add(key)
+            existing = {
+                str(r.track_id) for r in db.query(_TD).filter(
+                    _TD.user_id == user_id,
+                    _TD.track_id.in_([o.track_id for o in pending])).all()
+            }
+            for o in list(db.new):
+                if isinstance(o, _TD) and str(o.track_id) in existing:
+                    db.expunge(o)
+    except Exception:
+        pass
     db.commit()
     return {"ok": True, "stored": stored, "skipped": skipped,
             "auto_dislikes": auto_dislikes, "auto_bans": auto_bans}
