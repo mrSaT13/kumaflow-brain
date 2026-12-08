@@ -22,7 +22,9 @@ class Base(DeclarativeBase):
 
 DATABASE_POOL_SETTING_KEY = "database_pool"
 POOL_CONFIG_FIELDS = ("pool_size", "max_overflow", "pool_timeout")
-POOL_MIN_VALUES = {"pool_size": 1, "max_overflow": 0, "pool_timeout": 1}
+POOL_MIN_VALUES = {"pool_size": 1, "max_overflow": 0, "pool_timeout": 1,
+                   # Веб-потолок пула: 0 = снять веб-ограничение.
+                   "max_total": 0}
 POOL_ENV_VARS = {
     "pool_size": "DB_POOL_SIZE",
     "max_overflow": "DB_POOL_MAX_OVERFLOW",
@@ -36,6 +38,9 @@ POOL_DEFAULTS = {"pool_size": 10, "max_overflow": 20, "pool_timeout": 30}
 # отдельно каждому сервису (DB_POOL_MAX_TOTAL) и ограничивает любой источник
 # (env ИЛИ веб-настройка), не ломая остальные ручки.
 POOL_MAX_TOTAL_ENV = "DB_POOL_MAX_TOTAL"
+# Веб-значение database_pool.max_total применяется без рестарта. Env-кап из
+# compose остаётся верхней границей: веб может только ужесточить лимит.
+_POOL_MAX_TOTAL_RUNTIME: int | None = None
 # Сколько процесс может висеть idle in transaction, прежде чем Postgres сам
 # закроет соединение (мс). Пусто = не ограничиваем. Рекомендуется только для
 # backend (короткие HTTP-запросы), НЕ для воркеров с долгим анализом аудио.
@@ -92,8 +97,37 @@ def _env_positive_int(name: str) -> int | None:
 
 
 def pool_max_total() -> int | None:
-    """Per-process cap for pool_size + max_overflow (None = no cap)."""
+    """Per-process cap for pool_size + max_overflow (None = no cap).
+
+    Env cap (compose) is the ceiling; the web-saved value can only tighten it.
+    """
+    env_cap = env_pool_max_total()
+    web_cap = _POOL_MAX_TOTAL_RUNTIME
+    if web_cap is None:
+        return env_cap
+    if env_cap is None:
+        return web_cap
+    return min(env_cap, web_cap)
+
+
+def env_pool_max_total() -> int | None:
     return _env_positive_int(POOL_MAX_TOTAL_ENV)
+
+
+def set_pool_max_total(value: object) -> None:
+    """Web override for the cap; 0/None removes it (env cap still applies)."""
+    global _POOL_MAX_TOTAL_RUNTIME
+    try:
+        number = int(value) if value is not None else 0
+    except (TypeError, ValueError):
+        number = 0
+    _POOL_MAX_TOTAL_RUNTIME = number if number > 0 else None
+
+
+def idle_in_tx_timeout_ms() -> int | None:
+    """Postgres idle-in-transaction cap for NEW connections (env, ms)."""
+    return _env_positive_int(IDLE_IN_TX_TIMEOUT_ENV)
+
 
 
 def _cap_pool_config(config: dict[str, int]) -> dict[str, int]:
@@ -136,6 +170,14 @@ def read_saved_pool_config(db: Session) -> dict[str, int | str]:
     return dict(row.value)
 
 
+def merged_pool_config(db: Session | None = None) -> dict[str, int]:
+    """Saved web settings over env, WITHOUT the per-process cap applied."""
+    base = env_pool_config()
+    if db is None:
+        return base
+    return _safe_pool_config(read_saved_pool_config(db), base=base)
+
+
 def effective_pool_config(db: Session | None = None) -> dict[str, int]:
     """Saved web settings override env; missing fields inherit env.
 
@@ -143,10 +185,7 @@ def effective_pool_config(db: Session | None = None) -> dict[str, int]:
     source so one shared web setting cannot exhaust Postgres connections
     across every container.
     """
-    base = env_pool_config()
-    if db is None:
-        return _cap_pool_config(base)
-    return _cap_pool_config(_safe_pool_config(read_saved_pool_config(db), base=base))
+    return _cap_pool_config(merged_pool_config(db))
 
 
 def active_pool_config() -> dict[str, int]:
@@ -322,6 +361,8 @@ def sync_pool_settings_from_db(existing_db: Session | None = None) -> dict[str, 
     if db is None:  # pragma: no cover - defensive
         return active_pool_config()
     try:
+        # Веб-потолок из общей настройки действует и в остальных процессах.
+        set_pool_max_total(read_saved_pool_config(db).get("max_total"))
         config = effective_pool_config(db)
         current = active_pool_config()
         if any(current.get(field) != config[field] for field in POOL_CONFIG_FIELDS):

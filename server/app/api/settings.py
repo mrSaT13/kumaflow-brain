@@ -417,6 +417,8 @@ def _database_pool_response(db: Session) -> dict:
         active_pool_config,
         effective_pool_config,
         env_pool_config,
+        env_pool_max_total,
+        idle_in_tx_timeout_ms,
         pool_max_total,
         pool_settings_supported,
         pool_status,
@@ -438,6 +440,9 @@ def _database_pool_response(db: Session) -> dict:
         "saved": {k: saved[k] for k in configured if k in saved},
         "env_defaults": env,
         "max_total": cap,
+        "max_total_env": env_pool_max_total(),
+        "max_total_saved": saved.get("max_total"),
+        "idle_in_tx_timeout_ms": idle_in_tx_timeout_ms(),
         "capped": bool(cap is not None
                        and desired["pool_size"] + desired["max_overflow"] > cap),
         "sources": {k: ("db" if k in saved else "env") for k in configured},
@@ -459,22 +464,26 @@ def get_database_pool(db: Session = Depends(get_db)):
 
 @router.put("/database-pool")
 def save_database_pool(payload: dict, db: Session = Depends(get_db)):
-    """Persist + hot-apply `pool_size`, `max_overflow`, `pool_timeout`.
+    """Persist + hot-apply `pool_size`, `max_overflow`, `pool_timeout`, `max_total`.
 
     Values saved in app_settings override DB_POOL_SIZE / DB_POOL_MAX_OVERFLOW /
     DB_POOL_TIMEOUT. Partial updates inherit current effective values.
+    `max_total` is a per-process cap on pool_size + max_overflow (0 = снять);
+    env DB_POOL_MAX_TOTAL остаётся верхней границей.
     """
     from app.db.database import (
         DATABASE_POOL_SETTING_KEY,
         POOL_CONFIG_FIELDS,
         active_pool_config,
         apply_pool_config,
-        effective_pool_config,
+        merged_pool_config,
+        set_pool_max_total,
         validate_pool_value,
     )
 
     incoming = dict(payload or {})
-    unknown = sorted(set(incoming) - set(POOL_CONFIG_FIELDS))
+    allowed = set(POOL_CONFIG_FIELDS) | {"max_total"}
+    unknown = sorted(set(incoming) - allowed)
     if unknown:
         raise HTTPException(400, f"unknown pool setting(s): {', '.join(unknown)}")
 
@@ -486,20 +495,40 @@ def save_database_pool(payload: dict, db: Session = Depends(get_db)):
             updates[field] = validate_pool_value(field, incoming[field])
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+    cap_update: int | None = None
+    if "max_total" in incoming:
+        try:
+            cap_update = validate_pool_value("max_total", incoming["max_total"])
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     old_runtime = active_pool_config()
     old_row = db.get(AppSetting, DATABASE_POOL_SETTING_KEY)
+    old_saved = dict(old_row.value) if old_row is not None and isinstance(old_row.value, dict) else {}
 
-    configured = effective_pool_config(db)
+    if cap_update is not None:
+        set_pool_max_total(cap_update)
+
+    # Persist желаемые значения БЕЗ капа: потолок применяется только на
+    # рантайме, чтобы снижение/снятие капа возвращало прежний pool_size.
+    configured = merged_pool_config(db)
     new_config = {**configured, **updates}
     applied_runtime = apply_pool_config(new_config)
 
+    persisted = dict(old_saved)
+    persisted.update(new_config)
+    if cap_update is not None:
+        if cap_update > 0:
+            persisted["max_total"] = cap_update
+        else:
+            persisted.pop("max_total", None)
+
     try:
         if old_row is None:
-            old_row = AppSetting(key=DATABASE_POOL_SETTING_KEY, value=new_config)
+            old_row = AppSetting(key=DATABASE_POOL_SETTING_KEY, value=persisted)
             db.add(old_row)
         else:
-            old_row.value = new_config
+            old_row.value = persisted
         db.commit()
     except Exception:
         db.rollback()

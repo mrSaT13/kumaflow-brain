@@ -49,6 +49,12 @@ function parseInteger(label: string, raw: string, min: number): number {
   return value;
 }
 
+/** Пустое поле = 0 = снять веб-потолок. */
+function parseCap(raw: string): number {
+  const trimmed = raw.trim();
+  return trimmed ? parseInteger("DB_POOL_MAX_TOTAL / max_total", trimmed, 0) : 0;
+}
+
 function num(v: number | null | undefined): string {
   return v == null ? "—" : String(v);
 }
@@ -66,6 +72,7 @@ export default function DatabasePoolCard() {
   const [poolSize, setPoolSize] = useState("10");
   const [maxOverflow, setMaxOverflow] = useState("20");
   const [poolTimeout, setPoolTimeout] = useState("30");
+  const [maxTotal, setMaxTotal] = useState("");
   const [dirty, setDirty] = useState(false);
   const [saveBusy, setSaveBusy] = useState(false);
   const [checkBusy, setCheckBusy] = useState(false);
@@ -78,6 +85,7 @@ export default function DatabasePoolCard() {
     setPoolSize(String(data.pool_size ?? data.configured?.pool_size ?? 10));
     setMaxOverflow(String(data.max_overflow ?? data.configured?.max_overflow ?? 20));
     setPoolTimeout(String(data.pool_timeout ?? data.configured?.pool_timeout ?? 30));
+    setMaxTotal(data.max_total_saved == null ? "" : String(data.max_total_saved));
   }, [data, dirty]);
 
   function change(setter: (value: string) => void, value: string) {
@@ -93,6 +101,7 @@ export default function DatabasePoolCard() {
         pool_size: parseInteger("DB_POOL_SIZE / pool size", poolSize, 1),
         max_overflow: parseInteger("DB_POOL_MAX_OVERFLOW / overflow", maxOverflow, 0),
         pool_timeout: parseInteger("DB_POOL_TIMEOUT / timeout", poolTimeout, 1),
+        max_total: parseCap(maxTotal),
       };
     } catch (e: unknown) {
       toast(fmtErr(e), "err");
@@ -107,6 +116,7 @@ export default function DatabasePoolCard() {
       setPoolSize(String(saved.pool_size));
       setMaxOverflow(String(saved.max_overflow));
       setPoolTimeout(String(saved.pool_timeout));
+      setMaxTotal(saved.max_total_saved == null ? "" : String(saved.max_total_saved));
       setMessage("Сохранено в базе и применено без перезапуска контейнера. Остальные workers подхватят настройки автоматически.");
       toast("Настройки DB pool сохранены ✓", "ok");
       await mutate(saved, { revalidate: true });
@@ -177,6 +187,7 @@ export default function DatabasePoolCard() {
         <Mini label="Pool size / лимит" value={num(size)} />
         <Mini label="Max overflow" value={num(active?.max_overflow ?? data?.max_overflow)} />
         <Mini label="Checkout timeout" value={active?.pool_timeout == null ? "—" : `${active.pool_timeout}s`} />
+        <Mini label="Idle-in-tx timeout (env)" value={data?.idle_in_tx_timeout_ms == null ? "не задан" : `${data.idle_in_tx_timeout_ms} ms`} />
         <Mini label="Pool type" value={pool?.pool_type ?? "—"} />
       </div>
 
@@ -201,6 +212,13 @@ export default function DatabasePoolCard() {
           value={poolTimeout}
           min={1}
           onChange={(v) => change(setPoolTimeout, v)}
+        />
+        <NumberField
+          label="DB_POOL_MAX_TOTAL"
+          hint={`потолок pool_size + max_overflow на процесс · 0 или пусто = без веб-потолка · env ${data?.max_total_env ?? "—"} · сейчас ${data?.max_total ?? "—"}`}
+          value={maxTotal}
+          min={0}
+          onChange={(v) => change(setMaxTotal, v)}
         />
       </div>
 
