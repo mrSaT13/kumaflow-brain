@@ -4314,19 +4314,35 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                 _meta_ru = _meta_ru_ids(db, [c for c in cand[:_pool_limit] if c not in _lm])
             except Exception:
                 _meta_ru = set()
+        # Fallback, когда нет Lyrics.language: теги/страна артиста из моста.
+        # Приоритет: Lyrics.language > кириллица > bridge tags > country.
+        _lang_hints: dict[str, str] = {}
+        try:
+            from app.services.bridge import language_hint_map
+
+            _lang_hints = language_hint_map(
+                db, [c for c in cand[:_pool_limit] if c not in _lm])
+        except Exception:
+            _lang_hints = {}
+        _hint_ru = {c for c, v in _lang_hints.items() if v == 'ru'}
+        _hint_foreign = {c for c, v in _lang_hints.items() if v == 'foreign'}
         if lang == 'ru':
             if strict:
                 cand = [c for c in cand
-                        if (_lm.get(c) or '') == 'ru' or c in _meta_ru]
+                        if (_lm.get(c) or '') == 'ru' or c in _meta_ru
+                        or (c not in _lm and c in _hint_ru)]
             else:
                 cand = [c for c in cand
                         if c not in _lm or (_lm.get(c) or '') == 'ru']
         elif lang == 'foreign':
             if strict:
-                cand = [c for c in cand if (_lm.get(c) or '') == 'foreign']
+                cand = [c for c in cand
+                        if (_lm.get(c) or '') == 'foreign'
+                        or (c not in _lm and c in _hint_foreign and c not in _meta_ru)]
             else:
                 cand = [c for c in cand
-                        if (_lm.get(c) or '') != 'ru' and c not in _meta_ru]
+                        if (_lm.get(c) or '') != 'ru' and c not in _meta_ru
+                        and not (c not in _lm and c in _hint_ru)]
         elif lang == 'instrumental':
             if strict:
                 cand = [c for c in cand if (_lm.get(c) or '') == 'instrumental']
