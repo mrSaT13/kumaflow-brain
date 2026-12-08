@@ -258,7 +258,11 @@ def _acquire_wave_slot():
     if limiter is None:
         return None
     if not limiter.acquire(blocking=False):
-        raise HTTPException(429, "wave is busy, retry in a few seconds")
+        raise HTTPException(
+            429,
+            "wave is busy, retry in a few seconds",
+            headers={"Retry-After": "5"},
+        )
     return limiter
 
 
