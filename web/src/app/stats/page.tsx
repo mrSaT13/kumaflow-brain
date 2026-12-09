@@ -324,6 +324,59 @@ export default function StatsPage() {
           </Section>
 
           <div className="h-4" />
+          <Section title="Сравнение пилюль (A/B)">
+            <Card>
+              {!data!.comparison?.pairs || data!.comparison.pairs.length === 0 ? (
+                <div className="text-sm text-muted">
+                  Пока нет пар пилюль с {data!.comparison?.min_decided ?? 10}+ исходами в каждой.
+                  Здесь появится сравнение favorite / unfamiliar / popular, calm / energetic и
+                  ru / foreign по скипам, дослушиваниям и лайкам.
+                </div>
+              ) : (
+                <table className="kuma-table w-full text-xs">
+                  <thead>
+                    <tr>
+                      <th>Настройка</th>
+                      <th>A → B</th>
+                      <th>Исходов A/B</th>
+                      <th title="скипы <30 с: B минус A; минус — B лучше">Скип Δ</th>
+                      <th title="дослушивания: B минус A; плюс — B лучше">Дослушали Δ</th>
+                      <th>Лайки Δ</th>
+                      <th>Слушали Δ, с</th>
+                      <th>Данных</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data!.comparison!.pairs!.map((p) => (
+                      <tr key={`${p.setting}:${p.a}:${p.b}`}>
+                        <td>{SETTING_LABELS[p.setting] ?? p.setting}</td>
+                        <td>{p.a} → {p.b}</td>
+                        <td className="tabular-nums text-muted">{p.decided_a}/{p.decided_b}</td>
+                        <td className={`tabular-nums ${p.early_skip_delta < 0 ? "text-green-500" : p.early_skip_delta > 0 ? "text-red-500" : ""}`}>
+                          {p.early_skip_delta > 0 ? "+" : ""}{p.early_skip_delta}
+                        </td>
+                        <td className={`tabular-nums ${p.completion_delta > 0 ? "text-green-500" : p.completion_delta < 0 ? "text-red-500" : ""}`}>
+                          {p.completion_delta > 0 ? "+" : ""}{p.completion_delta}
+                        </td>
+                        <td className={`tabular-nums ${p.like_delta > 0 ? "text-green-500" : p.like_delta < 0 ? "text-red-500" : ""}`}>
+                          {p.like_delta > 0 ? "+" : ""}{p.like_delta}
+                        </td>
+                        <td className="tabular-nums">{p.listened_delta_sec > 0 ? "+" : ""}{p.listened_delta_sec}</td>
+                        <td className="text-muted">{p.reliable ? "надёжно" : "мало"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+              <div className="text-[11px] text-muted mt-2">
+                Δ = B − A. Минус в скипах и плюс в дослушиваниях — вторая пилюля лучше.
+                «Надёжно»: {data!.comparison?.reliable_decided ?? 30}+ исходов в каждой;
+                ниже порога — только оценка на глаз, не вывод.
+              </div>
+            </Card>
+          </Section>
+
+          <div className="h-4" />
           <Section title="Какие компоненты скора работают">
             <Card>
               {!data!.by_component || data!.by_component.length === 0 ? (

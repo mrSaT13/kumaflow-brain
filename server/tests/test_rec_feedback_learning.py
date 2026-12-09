@@ -94,6 +94,50 @@ def test_summary_learns_from_settings_reasons_and_components():
         db.close()
 
 
+def test_compare_settings_reports_cohorts_and_pair_deltas():
+    """Измеритель для A/B: когорты, парные дельты и порог минимальных показов."""
+    from types import SimpleNamespace
+
+    def _row(outcome, value, *, listened, fallback=False):
+        return SimpleNamespace(
+            outcome=outcome,
+            listened_seconds=listened,
+            position_sec=None,
+            settings_snapshot={"characteristic": value},
+            score_breakdown={"fallback": 1.0, "novelty": 0.6} if fallback else {"novelty": 0.2},
+        )
+
+    rows: list = []
+    # favorite: 2 early skip / 8 completed / 2 liked из 12 решённых
+    rows += [_row("early_skip", "favorite", listened=3)] * 2
+    rows += [_row("completed", "favorite", listened=180)] * 8
+    rows += [_row("like", "favorite", listened=200)] * 2
+    # unfamiliar: 6 early skip / 4 completed / 2 liked, часть — добор
+    rows += [_row("early_skip", "unfamiliar", listened=4, fallback=True)] * 6
+    rows += [_row("completed", "unfamiliar", listened=150)] * 4
+    rows += [_row("like", "unfamiliar", listened=160)] * 2
+    # тройка показов в другой когорте — в сравнение не попадает
+    rows += [_row("completed", "popular", listened=120)] * 3
+
+    c = _rfb._compare_settings(rows)
+    vals = {v["value"]: v for v in c["by_value"]["characteristic"]}
+    assert set(vals) == {"favorite", "unfamiliar"}
+    assert vals["favorite"]["early_skip_rate"] == 16.7
+    assert vals["favorite"]["completion_rate"] == 66.7
+    assert vals["unfamiliar"]["early_skip_rate"] == 50.0
+    assert vals["unfamiliar"]["fallback_share"] == 50.0
+    assert vals["favorite"]["avg_listened_sec"] > 100
+    # 12 исходов достаточно для показа, но мало для «надёжного» вывода (< 30).
+    assert all(v["reliable"] is False for v in vals.values())
+
+    pair = next(p for p in c["pairs"] if p["a"] == "favorite" and p["b"] == "unfamiliar")
+    assert pair["early_skip_delta"] == 33.3   # unfamiliar скипается чаще
+    assert pair["completion_delta"] == -33.4
+    assert pair["decided_a"] == 12 and pair["decided_b"] == 12
+    assert "popular" not in c["by_value"] or all(
+        p["b"] != "popular" for p in c["pairs"])
+
+
 def test_reason_code_for_maps_human_reasons():
     from app.services.wave import reason_code_for
 
