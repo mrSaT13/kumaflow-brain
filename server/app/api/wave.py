@@ -306,7 +306,90 @@ def wave_continue(payload: dict, request: Request, db: Session = Depends(get_db)
         p = payload or {}
         radio_session_id = _pick_non_null(p, 'radio_session_id', 'radioSessionId')
         base_seed = _pick_non_null(p, 'base_seed', 'baseSeed')
-        result = _wave.wave_continue(
+        # --- тёплая пачка: мгновенная отдача предрассчитанного (Redis).
+        # Только без rebuild и без смены пилюль: скипы/дрейф/настройки —
+        # честный синхронный путь ниже. Любой сбой -> промах -> синхронно.
+        # Управляется тумблером 'warm' в веб-панели (по умолчанию выключен).
+        _warm_result = None
+        try:
+            from app.services import warm_batch as _wb
+            if _wb.enabled(db):
+                _current_id = p.get('current_track_id') or p.get('currentTrackId')
+                _count_req = int(p.get('count') or 20)
+                _rebuild_req = _pick_non_null(p, 'rebuild_reason', 'rebuildReason')
+                _ratings_req = list(p.get('ratings_delta') or p.get('ratingsDelta') or [])
+                _events_req = list(p.get('recent_events') or p.get('recentEvents') or [])
+                # Скипы/дизлайки меняют настроение — их всегда ведём синхронно,
+                # иначе тёплая пачка «не заметит» реакцию пользователя.
+                _neg_events = any(
+                    str(e.get('action') or '') in ('skip', 'dislike', 'abandon')
+                    for e in _events_req if isinstance(e, dict))
+                if (not _delta['settings_changed'] and not _rebuild_req
+                        and not _ratings_req and not _neg_events):
+                    _warm = _wb.get(str(u.id), _current_id, _eff, _count_req,
+                                    radio_session_id, db=db)
+                    if _warm:
+                        _wt = _wb.filter_for_request(
+                            _warm, list(p.get('queue') or []),
+                            list(p.get('exclude_ids') or p.get('excludeIds') or []),
+                            _count_req)
+                        if _wt:
+                            # Позиции после фильтрации могли измениться —
+                            # пересчитываем, чтобы аналитика не поплыла.
+                            for _i, _t in enumerate(_wt):
+                                _t['rendered_position'] = _i
+                                _t['renderedPosition'] = _i
+                                _t['rendered'] = _i
+                                _t['rank'] = _i
+                            _scope_rsid = (str(radio_session_id).strip()
+                                           if radio_session_id else None)
+                            _applied = _wave.apply_delta(
+                                db, str(u.id), _ratings_req,
+                                _events_req, _scope_rsid)
+                            try:
+                                from app.services import rec_feedback as _rfb
+                                _rfb.mark_served(
+                                    db, str(u.id), _wt, source='wave',
+                                    session_id=p.get('session_id') or p.get('sessionId'),
+                                    radio_session_id=radio_session_id,
+                                    batch_id=_pick_non_null(p, 'batch_id', 'batchId'),
+                                    sequence=_pick_non_null(p, 'sequence', 'batchSequence', 'batch_sequence'),
+                                    event_id=_pick_non_null(p, 'event_id', 'eventId'),
+                                    play_id=_pick_non_null(p, 'play_id', 'playId'),
+                                    rendered_position=_pick_non_null(p, 'rendered_position', 'renderedPosition'),
+                                    settings_snapshot=dict(_eff),
+                                    change_reason=_pick_non_null(p, 'change_reason', 'changeReason'),
+                                    id_for_from=_pick_non_null(p, 'id_for_from', 'idForFrom'),
+                                )
+                            except Exception:
+                                pass
+                            _warm_result = dict(_warm)
+                            _warm_result['tracks'] = _wt
+                            _warm_result['applied'] = _applied
+                            _warm_result['warm'] = True
+                            _warm_result['count_effective'] = len(_wt)
+                            _warm_result['session_id'] = p.get('session_id') or p.get('sessionId')
+                            _warm_result['radio_session_id'] = radio_session_id
+                            _warm_result['batch_id'] = _pick_non_null(p, 'batch_id', 'batchId')
+                            _warm_result['sequence'] = _pick_non_null(p, 'sequence', 'batchSequence', 'batch_sequence')
+                            _warm_result['event_id'] = _pick_non_null(p, 'event_id', 'eventId')
+                            _warm_result['play_id'] = _pick_non_null(p, 'play_id', 'playId')
+                            _warm_result['rendered_position'] = _pick_non_null(p, 'rendered_position', 'renderedPosition')
+                            _warm_result['change_reason'] = _pick_non_null(p, 'change_reason', 'changeReason')
+                            _warm_result['id_for_from'] = _pick_non_null(p, 'id_for_from', 'idForFrom')
+                            try:
+                                _wb.speculate(
+                                    user_id=str(u.id),
+                                    queue=list(p.get('queue') or []),
+                                    served_tracks=_wt, settings=_eff,
+                                    count=_count_req,
+                                    radio_session_id=radio_session_id,
+                                    base_seed=base_seed, db=db)
+                            except Exception:
+                                pass
+        except Exception:
+            _warm_result = None
+        result = _warm_result if _warm_result is not None else _wave.wave_continue(
             db, str(u.id),
             queue=list(p.get('queue') or []),
             current_track_id=p.get('current_track_id') or p.get('currentTrackId'),
@@ -333,6 +416,25 @@ def wave_continue(payload: dict, request: Request, db: Session = Depends(get_db)
         # result может быть None — раньше он сразу шлёлся в **, и None бы
         # уронил бы ответ. Теперь проверяем до распаковки.
         result = result or {}
+        # Кэш повтора + предрасчёт СЛЕДУЮЩЕЙ пачки, пока юзер слушает.
+        # Ошибка не влияет на ответ; выключено тумблером 'warm'.
+        try:
+            if result.get('tracks') and not result.get('warm'):
+                from app.services import warm_batch as _wb2
+                if _wb2.enabled(db):
+                    _wb2.put(str(u.id),
+                             p.get('current_track_id') or p.get('currentTrackId'),
+                             _eff, int(p.get('count') or 20), result,
+                             radio_session_id, db=db)
+                    _wb2.speculate(
+                        user_id=str(u.id),
+                        queue=list(p.get('queue') or []),
+                        served_tracks=result['tracks'], settings=_eff,
+                        count=int(p.get('count') or 20),
+                        radio_session_id=radio_session_id,
+                        base_seed=base_seed, db=db)
+        except Exception:
+            pass
         # A: сохраняем состояние сессии (Rotor-подобный контракт). Ошибка
         # телеметрии не должна ронять саму выдачу — best effort.
         try:

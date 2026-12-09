@@ -1068,3 +1068,78 @@ def whoami(request: Request, db: Session = Depends(get_db)):
             "owner_user_id": info.get("owner_user_id"), "prefix": prefix,
             "locked": locked, "tokens_exist": total > 0,
             "env_configured": bool(env_token)}
+
+
+# ---------------------------------------------------------------------------
+# Тяжёлые функции: recall / ranker / warm. Всё по умолчанию ВЫКЛЮЧЕНО.
+# Роутер уже под require_admin — отдельная проверка не нужна.
+# ---------------------------------------------------------------------------
+
+_HEAVY_GROUPS = ("recall", "ranker", "warm")
+_HEAVY_MODULES = {"recall": "recall", "ranker": "ranker", "warm": "warm_batch"}
+
+
+def _heavy_module(name: str):
+    from importlib import import_module
+    return import_module(f"app.services.{_HEAVY_MODULES.get(name, name)}")
+
+
+def _heavy_status(db: Session) -> dict:
+    out: dict = {"ok": True, "defaults_off": True}
+    for name in _HEAVY_GROUPS:
+        try:
+            mod = _heavy_module(name)
+            st = mod.status(db)
+            flags = st.get("flags") if isinstance(st, dict) else {}
+            out[name] = {"available": True, **(st if isinstance(st, dict) else {}),
+                         "enabled": bool((flags or {}).get("enabled"))}
+        except Exception as e:  # noqa: BLE001
+            out[name] = {"available": False, "enabled": False,
+                         "error": str(e)[:240]}
+    return out
+
+
+@router.get("/heavy")
+def get_heavy(db: Session = Depends(get_db)):
+    """Состояние тяжёлых функций + флаги. Ничего не запускает и не грузит."""
+    return _heavy_status(db)
+
+
+@router.put("/heavy")
+def save_heavy(payload: dict, db: Session = Depends(get_db)):
+    """Включить/выключить тяжёлые функции. Принимает только известные поля.
+
+    Пример: {"recall": {"enabled": true, "knn": 150},
+             "ranker": {"enabled": false, "weight": 0.25},
+             "warm":   {"enabled": false}}
+    """
+    body = payload or {}
+    for name in _HEAVY_GROUPS:
+        patch = body.get(name)
+        if not isinstance(patch, dict):
+            continue
+        try:
+            _heavy_module(name).set_flags(db, patch)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(400, f"{name}: {str(e)[:200]}")
+    return _heavy_status(db)
+
+
+@router.post("/heavy/ranker/train")
+def heavy_ranker_train():
+    """Запустить переобучение ранкера в фоне (не блокирует запрос)."""
+    try:
+        started = bool(_heavy_module("ranker").train_now())
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, f"ranker: {str(e)[:200]}")
+    return {"ok": True, "started": started}
+
+
+@router.post("/heavy/recall/reload")
+def heavy_recall_reload():
+    """Сбросить кэши recall (матрица/co-occurrence/playable id)."""
+    try:
+        _heavy_module("recall").invalidate()
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, f"recall: {str(e)[:200]}")
+    return {"ok": True}
