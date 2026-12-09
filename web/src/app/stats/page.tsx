@@ -296,6 +296,7 @@ export default function StatsPage() {
                           <tr>
                             <th>Значение</th>
                             <th>Показов</th>
+                            <th title="показов с хоть каким-то исходом">Исходов</th>
                             <th>Скип &lt; 30 с</th>
                             <th>Дослушали</th>
                             <th>Лайки</th>
@@ -306,6 +307,7 @@ export default function StatsPage() {
                             <tr key={`${setting}:${g.key}`}>
                               <td>{g.key}</td>
                               <td className="tabular-nums">{g.served}</td>
+                              <td className="tabular-nums">{g.decided ?? 0}</td>
                               <td className="tabular-nums">{g.early_skip_rate ?? 0}%</td>
                               <td className="tabular-nums">{g.completion_rate ?? 0}%</td>
                               <td className="tabular-nums">{g.like_rate ?? 0}%</td>
@@ -318,7 +320,10 @@ export default function StatsPage() {
                 </div>
               )}
               <div className="text-[11px] text-muted mt-2">
-                Сравнивай строки с похожим числом показов: при малых числах проценты скачут.
+                «Показов» — все выдачи. «Исходов» — показов с хоть каким-то ответом
+                (дослушали / лайк / скип / брошено и т.п.). Проценты считаются от
+                «Исходов», не от «Показов». Сравнивать лучше когорты с похожим
+                числом исходов; при малых числах проценты скачут.
               </div>
             </Card>
           </Section>
