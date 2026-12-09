@@ -141,6 +141,17 @@ export type HeavyFeatures = {
   warm: HeavyFeatureGroup;
 };
 
+export type ClapSelftest = {
+  available: boolean;
+  audio_available: boolean;
+  session: boolean;
+  tokenizer: boolean;
+  audio_session: boolean;
+  ok: boolean;
+  dim: number;
+  error?: string;
+};
+
 export type HeavyVerify = {
   ok: boolean;
   tracks: { total: number; analyzed: number; analyzed_pct: number };
@@ -588,6 +599,10 @@ export const api = {
   startClusters: () => http<{ queued: boolean; run_id: string }>(`/api/scan/clusters`, { method: "POST" }),
   startCollab: () => http<{ queued: boolean; run_id: string }>(`/api/scan/collab`, { method: "POST" }),
   startSmart: () => http<{ queued: boolean; run_id: string }>(`/api/scan/smart`, { method: "POST" }),
+  startClap: () => http<{ queued: boolean; run_id: string }>(`/api/scan/clap`, { method: "POST" }),
+  startClapAudio: () => http<{ queued: boolean; run_id: string }>(`/api/scan/clap-audio`, { method: "POST" }),
+  clapSelftest: () =>
+    http<ClapSelftest>(`/api/analysis/clap-selftest`, { method: "POST", body: "{}" }),
   sonarStatus: () =>
     http<{ ok: boolean; enabled: boolean; coverage: { tracks_total: number; fingerprinted: number; hashes_total: number; coverage_pct: number } }>(`/api/sonar/`),
   sonarEnroll: (limit = 500, force = false) =>
