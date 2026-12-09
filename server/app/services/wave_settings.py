@@ -19,6 +19,28 @@ from typing import Any
 KEYS = ("mood", "activity", "characteristic", "language", "country")
 _MAX_LEN = 64
 
+# Внешние клиенты (колонка / Rotor-совместимые) могут слать канонические
+# сиды Яндекса вместо наших ключей. Приводим их к тем же четырём пилюлям:
+# в БД по-прежнему хранятся только canonical KEYS, схема не меняется.
+_INPUT_KEY_ALIASES = {
+    "settingdiversity": "characteristic",
+    "settingmoodenergy": "mood",
+    "settinglanguage": "language",
+}
+
+
+def canonical_input(settings: dict | None) -> dict:
+    """Ключи запроса -> канон. Известные setting* мапятся, остальные не трогаем.
+
+    Неизвестные значения НЕ отбрасываются: живой каталог mood'ов динамический,
+    а лишние ключи ниже отрезаются циклом по KEYS. Никаких запросов в БД нет.
+    """
+    out: dict = {}
+    for k, v in (settings or {}).items():
+        key = str(k or "").strip()
+        out[_INPUT_KEY_ALIASES.get(key.lower(), key)] = v
+    return out
+
 # Канонические коды KumaFlow для пилюль, которые приходят из других плееров.
 # Неизвестные значения остаются как есть: волна не должна ломаться.
 ALIASES: dict[str, dict[str, str]] = {
@@ -104,6 +126,7 @@ def save_settings(db, user_id: str, patch: dict | None) -> dict:
     Пустой патч ({} / None) — полный сброс: все пилюли сняты."""
     from app.db.models import WaveSettings as _WS
 
+    patch = canonical_input(patch)
     row = db.get(_WS, str(user_id))
     if row is None:
         row = _WS(user_id=str(user_id), settings={}, version=1)
@@ -150,6 +173,7 @@ def effective_settings(db, user_id: str, request_settings: dict | None) -> dict:
     stored = get_settings(db, user_id)["settings"]
     eff = {k: normalize_setting(k, v) for k, v in stored.items() if k in KEYS}
     eff = {k: v for k, v in eff.items() if v}
+    request_settings = canonical_input(request_settings)
     if isinstance(request_settings, dict):
         for k in KEYS:
             if k in request_settings:
@@ -164,6 +188,7 @@ def effective_settings(db, user_id: str, request_settings: dict | None) -> dict:
 def settings_delta(db, user_id: str, request_settings: dict | None) -> dict:
     """Effective settings + explicit per-request changes vs stored pills."""
     stored = get_settings(db, user_id)["settings"]
+    request_settings = canonical_input(request_settings)
     effective = effective_settings(db, user_id, request_settings)
     changed_keys: list[str] = []
     if isinstance(request_settings, dict):

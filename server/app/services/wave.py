@@ -3835,7 +3835,8 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                   id_for_from: str | None = None,
                   settings_changed: bool = False,
                   changed_keys: list[str] | None = None,
-                  settings_version: int | None = None) -> dict:
+                  settings_version: int | None = None,
+                  base_seed: str | None = None) -> dict:
     """Главная функция: дельта -> сиды -> кандидаты -> скоринг -> следующие N."""
     from app.db.models import Track, TrackDislike
     from app.services import wave_settings as _wset_normalize
@@ -3852,6 +3853,8 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     for _k in ('mood', 'activity', 'characteristic', 'language', 'country'):
         if _k in settings:
             settings[_k] = _wset_normalize.normalize_setting(_k, settings[_k])
+    if base_seed:
+        settings['base_seed'] = str(base_seed).strip()[:128]
     accepted_seeds, generated_id_for_from, serialized_seed = build_setting_seeds(settings)
     if not id_for_from:
         id_for_from = generated_id_for_from
@@ -3859,6 +3862,8 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     # mark_served(), чтобы в RecommendationFeedback попадал именно
     # settings_change, а не прежний morph (иначе метрики врут).
     changed_settings = [str(k) for k in (changed_keys or [])]
+    if base_seed:
+        changed_settings.append('base_seed')
     if (settings_changed and changed_settings
             and rebuild_reason in (None, '', 'morph')):
         # morph — сигнал «переход», но причина перехода в этом случае пилюля.
@@ -4900,6 +4905,10 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
             # ветках.
             top = _smooth_energy_pass(top, start_energy=_cur_en, tun=_mtun)
             top = _smooth_flow_order(top, _mtun, timbre_map=_timbre_map)
+        # morph может прийти не только от mood/activity: в changed_settings
+        # бывают characteristic/language/country/base_seed/setting*.
+        if morph is not None:
+            morph['changed'] = sorted(set(changed_settings) & _MORPH_KEYS)
     elif len(top) > 3:
         # Форма волны: разгон -> вершина -> спад.
         # Раньше здесь была монотонная раскладка по энергии (smooth_energy_order):

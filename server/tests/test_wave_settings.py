@@ -104,6 +104,57 @@ def test_settings_aliases_and_delta():
         db.close()
 
 
+def test_setting_seed_keys_are_accepted_on_input():
+    """Внешние setting* мапятся в наш канон, в БД хранятся только KEYS."""
+    db = _db()
+    try:
+        _wset.reset_settings(db, UID)
+        s = _wset.save_settings(db, UID, {
+            "settingDiversity": "discover",
+            "settingMoodEnergy": "active",
+            "settingLanguage": "russian",
+            "junk": "x",
+        })
+        assert s["settings"] == {
+            "characteristic": "unfamiliar",
+            "mood": "energetic",
+            "language": "ru",
+        }
+        eff = _wset.effective_settings(db, UID, {
+            "settingMoodEnergy": "fun",
+            "settingLanguage": "without-words",
+        })
+        assert eff == {
+            "characteristic": "unfamiliar",
+            "mood": "happy",
+            "language": "instrumental",
+        }
+        delta = _wset.settings_delta(db, UID, {"settingDiversity": "popular"})
+        assert delta["settings"]["characteristic"] == "popular"
+        assert delta["changed_keys"] == ["characteristic"]
+        assert delta["settings_changed"] is True
+        _wset.reset_settings(db, UID)
+    finally:
+        db.close()
+
+
+def test_setting_seed_keys_http_roundtrip():
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    c = TestClient(app)
+    r = c.put("/api/wave/settings", json={
+        "user_id": UID,
+        "settings": {"settingMoodEnergy": "calm", "settingLanguage": "not-russian"},
+    })
+    assert r.status_code == 200
+    body = r.json()
+    assert body["settings"]["mood"] == "calm"
+    assert body["settings"]["language"] == "foreign"
+    c.delete("/api/wave/settings", params={"user_id": UID})
+
+
 def test_like_via_events_creates_favorite_and_outcome():
     db = _db()
     try:

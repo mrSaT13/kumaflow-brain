@@ -147,3 +147,60 @@ def test_auto_off_means_silence():
     finally:
         db.close()
         _wipe()
+
+
+def test_learning_slices_are_conservative_and_pure():
+    """Новые срезы 0.3.83: чистые правила, вето, маленькие шаги."""
+    eff = {"repeats": {
+        "novelty_extra": 0.08,
+        "artist_penalty": [0.05, 0.10, 0.15],
+        "genre_penalty": [0.03, 0.08, 0.12],
+        "mood_penalty": [0.02, 0.04, 0.06],
+    }}
+    signals = {
+        "by_reason_code": [
+            {"key": "novelty", "decided": 20, "early_skip_rate": 30.0},
+            {"key": "artist", "decided": 20, "early_skip_rate": 30.0},
+            {"key": "genre", "decided": 2, "early_skip_rate": 100.0},  # шум
+        ],
+        "by_setting": {"mood": [
+            {"key": "calm", "decided": 20, "early_skip_rate": 5.0},
+        ]},
+        "by_fallback": [
+            {"key": "regular", "decided": 20, "early_skip_rate": 5.0},
+        ],
+        "by_component": [
+            {"component": "novelty", "lift": -0.2, "n_pos": 5, "n_neg": 5},
+        ],
+    }
+    p, r = _at._rules_learning(signals, eff)
+    assert p["repeats"]["novelty_extra"] == pytest.approx(0.07)
+    assert p["repeats"]["artist_penalty"] == pytest.approx([0.055, 0.11, 0.165])
+    assert "genre_penalty" not in p["repeats"]  # 2 показа — молчим
+    assert any("новизн" in x for x in r)
+
+    # Плохой fallback и хороший компонент novelty запрещают обе крайности.
+    veto = dict(signals)
+    veto["by_fallback"] = [
+        {"key": "fallback_topup", "decided": 20, "early_skip_rate": 40.0},
+    ]
+    veto["by_reason_code"] = [
+        {"key": "novelty", "decided": 20, "early_skip_rate": 5.0},
+    ]
+    p2, _ = _at._rules_learning(veto, eff)
+    assert "novelty_extra" not in p2.get("repeats", {})
+
+    good = dict(signals)
+    good["by_fallback"] = [{"key": "fallback_topup", "decided": 20,
+                            "early_skip_rate": 5.0}]
+    good["by_component"] = [{"component": "novelty", "lift": 0.3,
+                             "n_pos": 5, "n_neg": 5}]
+    good["by_reason_code"] = [
+        {"key": "novelty", "decided": 20, "early_skip_rate": 30.0},
+    ]
+    p3, _ = _at._rules_learning(good, eff)
+    assert "novelty_extra" not in p3.get("repeats", {})
+
+    # Чистота: signals/eff не меняются, БД не нужна.
+    assert signals["by_reason_code"][0]["decided"] == 20
+    assert eff["repeats"]["novelty_extra"] == 0.08
