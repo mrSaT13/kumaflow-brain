@@ -141,6 +141,23 @@ export type HeavyFeatures = {
   warm: HeavyFeatureGroup;
 };
 
+export type HeavyVerify = {
+  ok: boolean;
+  tracks: { total: number; analyzed: number; analyzed_pct: number };
+  embeddings: Record<string, number>;
+  clap: { model: string; count: number; coverage_pct: number; ram_mb_est: number };
+  feedback: {
+    total: number;
+    decided: number;
+    by_outcome: Record<string, number>;
+    ranker_ready: boolean;
+    ranker_min_rows: number;
+    ranker_min_pos: number;
+  };
+  redis: { ok: boolean; ping_ms?: number; error?: string };
+  warnings: string[];
+};
+
 export type DatabasePoolIdleTransaction = {
   pid?: number;
   usename?: string | null;
@@ -1014,6 +1031,7 @@ export const api = {
       method: "POST",
       body: "{}",
     }),
+  verifyHeavy: () => http<HeavyVerify>(`/api/settings/heavy/verify`),
   saveMediaServer: (body: Record<string, string>) =>
     http<{ ok: boolean; saved?: Record<string, string>; error?: string }>(`/api/settings/media-server`, {
       method: "POST",

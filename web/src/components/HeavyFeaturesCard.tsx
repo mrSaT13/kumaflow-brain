@@ -4,7 +4,7 @@ import useSWR from "swr";
 import { useEffect, useState } from "react";
 import { Badge, Button, Card, Input } from "@/components/ui";
 import { api } from "@/lib/api";
-import type { HeavyFeatureGroup, HeavyFeatures } from "@/lib/api";
+import type { HeavyFeatureGroup, HeavyFeatures, HeavyVerify } from "@/lib/api";
 import { fmtErr, useToast } from "@/components/toasts";
 
 function Toggle({
@@ -94,6 +94,8 @@ export default function HeavyFeaturesCard() {
     { refreshInterval: 10000, shouldRetryOnError: false },
   );
   const [busy, setBusy] = useState<string | null>(null);
+  const [verify, setVerify] = useState<HeavyVerify | null>(null);
+  const [verifyBusy, setVerifyBusy] = useState(false);
   const [editing, setEditing] = useState(false);
   const [weight, setWeight] = useState("0.25");
   const [knn, setKnn] = useState("150");
@@ -147,6 +149,19 @@ export default function HeavyFeaturesCard() {
     }
   }
 
+  async function runVerify() {
+    setVerifyBusy(true);
+    try {
+      const r = await api.verifyHeavy();
+      setVerify(r);
+      toast("Проверка готовности завершена", "ok");
+    } catch (e: unknown) {
+      toast(fmtErr(e), "err");
+    } finally {
+      setVerifyBusy(false);
+    }
+  }
+
   if (error) {
     return (
       <Card>
@@ -174,6 +189,47 @@ export default function HeavyFeaturesCard() {
           Всё по умолчанию выключено. Включайте по одному и смотрите на
           «Статистику волны»; выключение применяется без перезапуска (≈30 с).
         </div>
+
+        <div className="flex flex-wrap items-center gap-3 mb-3">
+          <Button variant="ghost" onClick={runVerify} disabled={verifyBusy}>
+            {verifyBusy ? "Проверяю…" : "Проверить готовность"}
+          </Button>
+          <span className="text-[11px] text-muted">
+            Лёгкая проверка: покрытие, CLAP, feedback, Redis. Полная
+            (матрица/k-NN/co-occurrence) — только в консоли с `--full`.
+          </span>
+        </div>
+        {verify ? (
+          <div className="rounded-lg border border-border p-3 mb-4">
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+              <Meta label="треков" value={verify.tracks.total} />
+              <Meta label="Sonic-анализ" value={`${verify.tracks.analyzed_pct}%`} />
+              <Meta label="CLAP" value={`${verify.clap.count} (${verify.clap.coverage_pct}%)`} />
+              <Meta label="RAM CLAP, ~МБ" value={verify.clap.ram_mb_est} />
+              <Meta
+                label="feedback размечено"
+                value={`${verify.feedback.decided} / ${verify.feedback.total}`}
+              />
+              <Meta
+                label="ранкер"
+                value={verify.feedback.ranker_ready ? "READY" : "WAIT"}
+              />
+              <Meta
+                label="Redis"
+                value={verify.redis.ok ? `${verify.redis.ping_ms ?? 0} ms` : "нет"}
+              />
+            </div>
+            {verify.warnings.length ? (
+              <ul className="text-[11px] text-amber-600 mt-2 space-y-1">
+                {verify.warnings.map((w) => (
+                  <li key={w}>• {w}</li>
+                ))}
+              </ul>
+            ) : (
+              <div className="text-[11px] text-emerald-600 mt-2">Всё готово.</div>
+            )}
+          </div>
+        ) : null}
 
         <GroupHeader
           title="Recall — k-NN по CLAP"

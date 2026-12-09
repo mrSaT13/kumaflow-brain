@@ -1143,3 +1143,99 @@ def heavy_recall_reload():
     except Exception as e:  # noqa: BLE001
         raise HTTPException(400, f"recall: {str(e)[:200]}")
     return {"ok": True}
+
+
+@router.get("/heavy/verify")
+def heavy_verify(db: Session = Depends(get_db)):
+    """Лёгкая read-only проверка готовности — без загрузки матрицы и обучения.
+
+    Это тот же смысл, что `python -m app.verify_recall` без `--full`:
+    покрытие библиотеки, CLAP, feedback для ранкера и Redis. Тяжёлые секции
+    (матрица/k-NN/co-occurrence/датасет) намеренно не запускаются из веба.
+    """
+    import time as _time
+    from sqlalchemy import func as _func
+    from app.db.models import (Track, TrackFeatures, TrackEmbedding,
+                               RecommendationFeedback)
+
+    warnings: list[str] = []
+    n_tracks = int(db.query(Track).count() or 0)
+    n_feat = int(db.query(TrackFeatures).count() or 0)
+
+    emb: dict[str, int] = {}
+    for model, in db.query(TrackEmbedding.model).distinct().all():
+        emb[str(model)] = int(db.query(TrackEmbedding).filter(
+            TrackEmbedding.model == model).count() or 0)
+    clap_n = int(emb.get("clap_audio", 0) or 0)
+    clap_pct = (100.0 * clap_n / n_tracks) if n_tracks else 0.0
+    # 512 — типичная размерность CLAP; для оценки RAM этого достаточно.
+    ram_mb_est = clap_n * 512 * 4 / 1e6
+
+    total_fb = int(db.query(RecommendationFeedback).count() or 0)
+    by_outcome: dict[str, int] = {}
+    try:
+        rows = db.query(RecommendationFeedback.outcome, _func.count()).filter(
+            RecommendationFeedback.outcome.isnot(None)
+        ).group_by(RecommendationFeedback.outcome).all()
+        by_outcome = {str(o): int(c) for o, c in rows}
+    except Exception:
+        by_outcome = {}
+    decided = sum(by_outcome.values())
+    early = int(by_outcome.get("early_skip", 0) or 0) + int(
+        by_outcome.get("disliked", 0) or 0)
+    # Грубая оценка: точный датасет строится в ranker.build_dataset (--full).
+    ranker_ready = decided >= 1500 and early >= 150
+
+    redis_res: dict = {"ok": False}
+    try:
+        import redis as _redis
+        from app.core.config import get_settings as _gs
+        r = _redis.from_url(_gs().redis_url, socket_connect_timeout=1.5,
+                            socket_timeout=1.5)
+        try:
+            t0 = _time.monotonic()
+            r.ping()
+            redis_res = {"ok": True,
+                         "ping_ms": round((_time.monotonic() - t0) * 1000, 1)}
+        finally:
+            try:
+                r.close()
+            except Exception:
+                pass
+    except Exception as e:  # noqa: BLE001
+        redis_res = {"ok": False, "error": str(e)[:200]}
+
+    if n_tracks and clap_n == 0:
+        warnings.append("CLAP не заполнен — k-NN канал recall не заработает.")
+    elif n_tracks and clap_pct < 50.0:
+        warnings.append(
+            f"CLAP покрыт только {clap_pct:.1f}% — recall видит часть библиотеки.")
+    if n_tracks and n_feat < n_tracks * 0.8:
+        warnings.append(
+            f"Sonic-анализ покрыт {100.0 * n_feat / n_tracks:.1f}% — "
+            "часть аудио-признаков обнулена.")
+    if not ranker_ready:
+        warnings.append(
+            f"Ранкеру мало данных: {decided} размеченных показов / "
+            f"{early} ранних скипов (нужно ≥1500 / ≥150).")
+    if not redis_res.get("ok"):
+        warnings.append("Redis недоступен — тёплые пачки не включатся.")
+
+    return {
+        "ok": True,
+        "tracks": {
+            "total": n_tracks,
+            "analyzed": n_feat,
+            "analyzed_pct": round(100.0 * n_feat / n_tracks, 1) if n_tracks else 0.0,
+        },
+        "embeddings": emb,
+        "clap": {"model": "clap_audio", "count": clap_n,
+                 "coverage_pct": round(clap_pct, 1),
+                 "ram_mb_est": round(ram_mb_est, 1)},
+        "feedback": {"total": total_fb, "decided": decided,
+                     "by_outcome": by_outcome,
+                     "ranker_ready": ranker_ready,
+                     "ranker_min_rows": 1500, "ranker_min_pos": 150},
+        "redis": redis_res,
+        "warnings": warnings,
+    }
