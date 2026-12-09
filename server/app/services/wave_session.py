@@ -38,6 +38,7 @@ def upsert_session(
     sequence: Any = None,
     id_for_from: str | None = None,
     rebuild_reason: str | None = None,
+    base_seed: str | None = None,
 ) -> dict | None:
     """Создать/обновить сессию. Возвращает версии, или None без session id."""
     from app.db.models import WaveSession as _WS
@@ -78,6 +79,8 @@ def upsert_session(
 
     snap = dict(settings or {})
     row.device_id = (str(device_id)[:32] if device_id else row.device_id)
+    if base_seed:
+        row.base_seed = str(base_seed).strip()[:128]
     row.settings_snapshot = snap
     row.setting_diversity = snap.get("characteristic") or snap.get("settingDiversity") or None
     row.setting_mood_energy = snap.get("mood") or snap.get("settingMoodEnergy") or None
@@ -100,6 +103,7 @@ def upsert_session(
     db.commit()
     return {
         "radio_session_id": sid,
+        "base_seed": row.base_seed,
         "wave_version": int(row.wave_version or 1),
         "wave_revision": int(row.wave_revision or 0),
         "settings_changed": bool(changed),

@@ -305,6 +305,7 @@ def wave_continue(payload: dict, request: Request, db: Session = Depends(get_db)
         _eff = _delta['settings']
         p = payload or {}
         radio_session_id = _pick_non_null(p, 'radio_session_id', 'radioSessionId')
+        base_seed = _pick_non_null(p, 'base_seed', 'baseSeed')
         result = _wave.wave_continue(
             db, str(u.id),
             queue=list(p.get('queue') or []),
@@ -327,6 +328,7 @@ def wave_continue(payload: dict, request: Request, db: Session = Depends(get_db)
             settings_changed=bool(_delta['settings_changed']),
             changed_keys=list(_delta['changed_keys']),
             settings_version=int(_delta.get('version') or 1),
+            base_seed=base_seed,
         )
         # result может быть None — раньше он сразу шлёлся в **, и None бы
         # уронил бы ответ. Теперь проверяем до распаковки.
@@ -348,6 +350,7 @@ def wave_continue(payload: dict, request: Request, db: Session = Depends(get_db)
                 sequence=_pick_non_null(p, 'sequence', 'batchSequence', 'batch_sequence'),
                 id_for_from=result.get('id_for_from') or _pick_non_null(p, 'id_for_from', 'idForFrom'),
                 rebuild_reason=result.get('rebuild_reason'),
+                base_seed=base_seed,
             )
             if _sess:
                 result['wave_session'] = _sess
@@ -389,14 +392,46 @@ def wave_continue(payload: dict, request: Request, db: Session = Depends(get_db)
 
 
 @router.get('/options')
-def wave_options(db: Session = Depends(get_db)):
+def wave_options(db: Session = Depends(get_db), user_id: str | None = None,
+                 request: Request = None):
     """Каталог опций волны для плеера (канон — сервер, а не зашитые списки).
 
-    {activities[{code,label,hint}], characteristics, languages,
-     moods[{name,count}]}. Настроения — живые (из sonic-анализа, пополняются
-    по мере скана). Плеер кеширует; без мозга — свой зашитый список (офлайн).
+    Старые поля {code,label,hint} сохраняются. Аддитивно добавляются
+    {value,name,serializedSeed,unspecified,restrictions2,currentValue} на
+    каждую опцию и version сверху — чтобы внешние клиенты могли构建一个
+    Rotor-подобный seeds-контракт без зашитых списков.
+
+    Для currentValue/version делается одно чтение wave_settings по user_id;
+    без user_id дополнительных запросов к БД нет.
     """
     from app.services import wave as _wave
+
+    current: dict = {}
+    version = None
+    if user_id:
+        if request is not None:
+            check_body_user(getattr(request.state, "brain_token", None), user_id)
+        from app.services import wave_settings as _wset
+
+        _s = _wset.get_settings(db, str(user_id))
+        current = _s.get("settings") or {}
+        version = _s.get("version")
+
+    def _decorate(items: list, seed_name: str, settings_key: str) -> list:
+        out: list = []
+        for item in items or []:
+            code = str(item.get("code") or "")
+            row = dict(item)
+            row.update({
+                "value": code,
+                "name": row.get("name") or row.get("label"),
+                "serializedSeed": f"{seed_name}:{code}" if seed_name and code else None,
+                "unspecified": not bool(code),
+                "restrictions2": {},
+                "currentValue": bool(code) and str(current.get(settings_key) or "") == code,
+            })
+            out.append(row)
+        return out
 
     try:
         from app.api.library import list_moods as _moods
@@ -405,10 +440,12 @@ def wave_options(db: Session = Depends(get_db)):
     except Exception:
         moods = []
     return {"ok": True,
-            "activities": list(_wave.ACTIVITY_CATALOG),
-            "characteristics": list(_wave.CHARACTERISTIC_CATALOG),
-            "languages": list(_wave.LANGUAGE_CATALOG),
-            "moods": moods}
+            "activities": _decorate(_wave.ACTIVITY_CATALOG, 'activity', 'activity'),
+            "characteristics": _decorate(_wave.CHARACTERISTIC_CATALOG,
+                                         'settingDiversity', 'characteristic'),
+            "languages": _decorate(_wave.LANGUAGE_CATALOG, 'settingLanguage', 'language'),
+            "moods": _decorate(moods, 'settingMoodEnergy', 'mood'),
+            "version": version}
 
 
 @router.get('/seeds')

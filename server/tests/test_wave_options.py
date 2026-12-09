@@ -130,5 +130,51 @@ def test_options_endpoint_shape():
         assert r["ok"] is True
         assert len(r["activities"]) == len(ACTIVITY_CATALOG)
         assert isinstance(r["moods"], list)
+        # Аддитивные Rotor-поля не ломают старый контракт
+        assert r["activities"][0]["value"] == r["activities"][0]["code"]
+        assert r["activities"][0]["serializedSeed"].startswith("activity:")
+        assert r["version"] is None
+    finally:
+        db.close()
+
+
+def test_options_rotor_fields_and_current_value():
+    from app.api.wave import wave_options
+    from app.db.database import SessionLocal, init_db
+    from app.db.models import MediaUser
+    from app.services import wave_settings as _wset
+
+    init_db()
+    db = SessionLocal()
+    try:
+        srv = db.query(MediaServer).first()
+        if srv is None:
+            srv = MediaServer(id=str(_uuid.uuid4()), type="navidrome", name="t",
+                              url="http://x", enabled=True)
+            db.add(srv)
+            db.commit()
+        u = db.query(MediaUser).filter_by(username="waveopts_tester").first()
+        if u is None:
+            u = MediaUser(id=str(_uuid.uuid4()), server_id=srv.id,
+                          external_id="waveopts_tester", username="waveopts_tester")
+            db.add(u)
+            db.commit()
+        uid = str(u.id)
+        _wset.save_settings(db, uid, {"characteristic": "favorite", "mood": "calm"})
+
+        r = wave_options(db=db, user_id=uid)
+        assert r["ok"] is True
+        assert r["version"] >= 2
+        fav = next(x for x in r["characteristics"] if x["code"] == "favorite")
+        assert fav["value"] == "favorite"
+        assert fav["name"] == "Любимое"
+        assert fav["serializedSeed"] == "settingDiversity:favorite"
+        assert fav["currentValue"] is True
+        assert fav["unspecified"] is False
+        assert fav["restrictions2"] == {}
+        ru = next(x for x in r["languages"] if x["code"] == "ru")
+        assert ru["serializedSeed"] == "settingLanguage:ru"
+        assert ru["currentValue"] is False
+        _wset.reset_settings(db, uid)
     finally:
         db.close()

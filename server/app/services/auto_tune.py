@@ -13,7 +13,14 @@ MVP-правила (ключи repeats + forgotten_days):
   `... you enjoy` -> штраф жанра ×1.15, `New discovery` сыпется ->
   новизна −, заходит -> новизна +;
 - forgotten_days (только при auto.playlists): любят старое -> окно уже,
-  скипают -> окно шире.
+  скипают -> окно шире;
+
+Срезы 0.3.83 (тоже только при auto.repeats, без лишних запросов в БД):
+- machine-причины из by_reason_code: artist/genre/mood_match с высоким
+  early_skip -> штраф ×1.1; novelty -> новизна ±0.01;
+- by_setting/by_fallback/by_component работают как ВЕТО, а не как команда:
+  при плохой пилюле/фолбэке новизну не увеличиваем, при положительном
+  lift компонента novelty не уменьшаем. Корреляция не есть причина.
 
 Характер (только при auto.character, шаги маленькие):
 - скипов много -> разболтать (jitter +0.02) и меньше залипать в тот же
@@ -77,6 +84,90 @@ def _signals(db, user_id: str) -> dict[str, Any]:
 
     s = _rfb.summary(db, user_id=str(user_id), days=WINDOW_DAYS)
     return s
+
+
+def _cohort_rate(entry: dict[str, Any]) -> float | None:
+    """early_skip_rate (%) из среза summary. Мало решённых — шум, молчим."""
+    try:
+        decided = int(entry.get("decided") or 0)
+        if decided < 10:
+            return None
+        return float(entry.get("early_skip_rate") or 0.0)
+    except (TypeError, ValueError):
+        return None
+
+
+def _rules_learning(signals: dict[str, Any], eff: dict[str, Any]) -> tuple[dict, list[str]]:
+    """Осторожный «руль» к срезам 0.3.83. Чистая функция: только signals + eff.
+
+    Никаких новых запросов в БД: tune_user уже загрузил summary() и оверлей.
+    Шаги те же, что в _rules (×1.1 / ×0.95, новизна ±0.01), плюс вето от
+    by_setting / by_fallback / by_component.
+    """
+    patch: dict[str, dict[str, Any]] = {}
+    reasons: list[str] = []
+    rep = (eff or {}).get("repeats", {}) or {}
+
+    def _put(group: str, key: str, value: Any) -> None:
+        patch.setdefault(group, {})[key] = value
+
+    # Вето на «добавить новизны»: плохая пилюля или плохой добор.
+    bad_setting = False
+    for group in (signals.get("by_setting") or {}).values():
+        for entry in group or []:
+            rate = _cohort_rate(entry)
+            if rate is not None and rate >= SKIP_HIGH:
+                bad_setting = True
+                break
+        if bad_setting:
+            break
+
+    bad_fallback = False
+    for entry in signals.get("by_fallback") or []:
+        if str(entry.get("key") or "") == "fallback_topup":
+            rate = _cohort_rate(entry)
+            bad_fallback = rate is not None and rate >= SKIP_HIGH
+            break
+
+    comp_lift = None
+    for entry in signals.get("by_component") or []:
+        if str(entry.get("component") or "") == "novelty":
+            try:
+                comp_lift = float(entry.get("lift") or 0.0)
+            except (TypeError, ValueError):
+                comp_lift = None
+            break
+
+    penalty_for = {
+        "artist": "artist_penalty",
+        "genre": "genre_penalty",
+        "mood_match": "mood_penalty",
+    }
+    for entry in signals.get("by_reason_code") or []:
+        code = str(entry.get("key") or "")
+        rate = _cohort_rate(entry)
+        if rate is None:
+            continue
+        if code in penalty_for and rate >= SKIP_HIGH:
+            v = _mul(rep.get(penalty_for[code]), 1.1)
+            if v is not None:
+                _put("repeats", penalty_for[code], v)
+                reasons.append(f"причина {code}: скипают ({rate:.0f}%), штраф +")
+        elif code == "novelty":
+            try:
+                cur = float(rep.get("novelty_extra"))
+            except (TypeError, ValueError):
+                continue
+            if rate >= SKIP_HIGH:
+                # Если компонент novelty явно положительный — не давим.
+                if comp_lift is not None and comp_lift > 0.05:
+                    continue
+                _put("repeats", "novelty_extra", max(0.0, cur - 0.01))
+                reasons.append(f"новизну скипают ({rate:.0f}%): новизна −")
+            elif rate <= SKIP_LOW and not bad_setting and not bad_fallback:
+                _put("repeats", "novelty_extra", cur + 0.01)
+                reasons.append(f"новизна заходит ({rate:.0f}%): новизна +")
+    return patch, reasons
 
 
 def _rules(signals: dict[str, Any], eff: dict[str, dict[str, Any]],
@@ -275,6 +366,11 @@ def tune_user(db, user_id: str) -> dict[str, Any]:
             for g, sub in p.items():
                 patch.setdefault(g, {}).update(sub)
             reasons.extend(r)
+            # Срезы 0.3.83: те же сигналы и оверлей, без нового чтения БД.
+            p4, r4 = _rules_learning(signals, eff)
+            for g, sub in p4.items():
+                patch.setdefault(g, {}).update(sub)
+            reasons.extend(r4)
         if auto_pl:
             _p = dict(patch.get("playlists", {}))
             p2, r2 = _rules(signals, eff, allow_playlists=True)
