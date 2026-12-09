@@ -400,7 +400,7 @@ def _outcome_class(outcome: str | None) -> str | None:
 
 
 def _group_stats(rows: list, key_fn) -> dict[str, dict[str, Any]]:
-    """served/decided/early_skip/completed/liked + ставки по группам строк.
+    """served/decided + outcomes + fallback + no_signal + noise warnings.
 
     key_fn(row) -> str | None; None = строку не учитываем.
     """
@@ -411,9 +411,11 @@ def _group_stats(rows: list, key_fn) -> dict[str, dict[str, Any]]:
             continue
         b = groups.setdefault(key, {"key": key, "served": 0, "decided": 0,
                                     "early_skip": 0, "completed": 0,
-                                    "liked": 0})
+                                    "liked": 0, "no_signal": 0,
+                                    "fallback": 0})
         b["served"] += 1
-        if not r.outcome:
+        if not r.outcome or r.outcome == "no_signal":
+            b["no_signal"] += 1
             continue
         b["decided"] += 1
         if r.outcome == "early_skip":
@@ -422,11 +424,31 @@ def _group_stats(rows: list, key_fn) -> dict[str, dict[str, Any]]:
             b["completed"] += 1
         elif r.outcome == "liked":
             b["liked"] += 1
+        breakdown = r.score_breakdown
+        try:
+            if isinstance(breakdown, dict) and float(breakdown.get("fallback") or 0) > 0:
+                b["fallback"] += 1
+        except (TypeError, ValueError):
+            pass
     for b in groups.values():
         d = b["decided"]
+        served = b["served"]
         b["early_skip_rate"] = _pct(b["early_skip"], d)
         b["completion_rate"] = _pct(b["completed"], d)
         b["like_rate"] = _pct(b["liked"], d)
+        b["fallback_share"] = _pct(b["fallback"], d)
+        b["reliable"] = d >= COMPARE_RELIABLE_DECIDED
+        warnings: list[str] = []
+        if d == 0:
+            warnings.append("no_decided")
+        elif d < MIN_COMPARE_DECIDED:
+            warnings.append("low_decided")
+        if (served >= MIN_COMPARE_DECIDED and
+                b["no_signal"] / served >= 0.5):
+            warnings.append("high_no_signal")
+        if b["fallback_share"] >= 25.0:
+            warnings.append("fallback_topup")
+        b["noise_warnings"] = warnings
     return groups
 
 
@@ -448,9 +470,11 @@ COMPARE_KEYS = ("characteristic", "mood", "language", "activity")
 COMPARE_PAIRS: dict[str, tuple[tuple[str, str], ...]] = {
     "characteristic": (("favorite", "unfamiliar"), ("favorite", "popular"),
                        ("unfamiliar", "popular")),
-    "mood": (("calm", "energetic"), ("calm", "happy"), ("calm", "sad")),
+    "mood": (("calm", "energetic"), ("calm", "happy"), ("calm", "sad"),
+             ("calm", "relaxed"), ("calm", "dreamy")),
     "language": (("ru", "foreign"), ("ru", "instrumental"),
                  ("foreign", "instrumental")),
+    "activity": (("work", "commute"), ("work", "study"), ("work", "rest")),
 }
 
 
@@ -472,7 +496,7 @@ def _compare_settings(rows: list) -> dict[str, Any]:
                 buckets.setdefault(value, []).append(r)
         stats: list[dict[str, Any]] = []
         for value, group in buckets.items():
-            decided = [r for r in group if r.outcome]
+            decided = [r for r in group if r.outcome and r.outcome != "no_signal"]
             if len(decided) < MIN_COMPARE_DECIDED:
                 continue
             early = sum(1 for r in decided if r.outcome == "early_skip")

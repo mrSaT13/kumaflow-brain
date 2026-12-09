@@ -94,6 +94,38 @@ def test_summary_learns_from_settings_reasons_and_components():
         db.close()
 
 
+def test_group_stats_noise_fallback_no_signal_and_new_pairs():
+    """Малые выборки, fallback и no_signal подсвечиваются, а пары аддитивны."""
+    from types import SimpleNamespace
+
+    rows = [
+        SimpleNamespace(outcome=None, score_breakdown=None) for _ in range(6)
+    ] + [
+        SimpleNamespace(outcome="completed", score_breakdown={"fallback": 1.0})
+        for _ in range(3)
+    ] + [
+        SimpleNamespace(outcome="early_skip", score_breakdown={})
+        for _ in range(3)
+    ]
+    b = _rfb._group_stats(rows, lambda _r: "x")["x"]
+    assert b["served"] == 12
+    assert b["no_signal"] == 6
+    assert b["decided"] == 6
+    assert b["fallback_share"] == 50.0
+    assert "low_decided" in b["noise_warnings"]
+    assert "high_no_signal" in b["noise_warnings"]
+    assert "fallback_topup" in b["noise_warnings"]
+    assert b["reliable"] is False
+
+    activity_pairs = _rfb.COMPARE_PAIRS["activity"]
+    assert ("work", "commute") in activity_pairs
+    assert ("work", "study") in activity_pairs
+    assert ("work", "rest") in activity_pairs
+    mood_pairs = _rfb.COMPARE_PAIRS["mood"]
+    assert ("calm", "relaxed") in mood_pairs
+    assert ("calm", "dreamy") in mood_pairs
+
+
 def test_mark_outcome_preserves_serve_time_settings_snapshot():
     """event-time pills не затирают снимок пилюль при выдаче; пустой можно заполнить."""
     db = SessionLocal()
