@@ -7,6 +7,7 @@ import { Badge, Button, Card, Input, PageHeader, Section } from "@/components/ui
 import Automation from "@/components/Automation";
 import About from "@/components/About";
 import DatabasePoolCard from "@/components/DatabasePoolCard";
+import HeavyFeaturesCard from "@/components/HeavyFeaturesCard";
 import RecTuning from "@/components/RecTuning";
 import ApiTokens from "@/components/ApiTokens";
 import YandexImport from "@/components/YandexImport";
@@ -451,7 +452,7 @@ export default function SettingsPage() {
     }
   }
 
-  const [tab, setTab] = useState<"connections" | "ai" | "bridge" | "sync" | "tokens" | "auto" | "wave" | "diag" | "yandex" | "about">("connections");
+  const [tab, setTab] = useState<"connections" | "ai" | "bridge" | "sync" | "tokens" | "auto" | "wave" | "heavy" | "diag" | "yandex" | "about">("connections");
   const rt = (data?.runtime ?? {}) as Record<string, unknown>;
 
   return (
@@ -465,9 +466,9 @@ export default function SettingsPage() {
       {(!whoami || whoami.is_admin) && (
       <>
       <div className="flex gap-1 mb-4 border-b border-border overflow-x-auto">
-        {(["connections", "yandex", "ai", "bridge", "sync", "tokens", "auto", "wave", "diag", "about"] as const).map((t) => (
+        {(["connections", "yandex", "ai", "bridge", "sync", "tokens", "auto", "wave", "heavy", "diag", "about"] as const).map((t) => (
           <button key={t} onClick={() => setTab(t)} className={`px-4 py-2 text-sm border-b-2 -mb-px whitespace-nowrap ${tab === t ? "border-accent text-text" : "border-transparent text-muted hover:text-text"}`}>
-            {t === "connections" ? "Подключения" : t === "yandex" ? "Яндекс" : t === "ai" ? "AI" : t === "bridge" ? "Мост" : t === "sync" ? "Library Sync" : t === "tokens" ? "Токены" : t === "auto" ? "Автоматизация" : t === "wave" ? "Волна" : t === "about" ? "О программе" : "Диагностика"}
+            {t === "connections" ? "Подключения" : t === "yandex" ? "Яндекс" : t === "ai" ? "AI" : t === "bridge" ? "Мост" : t === "sync" ? "Library Sync" : t === "tokens" ? "Токены" : t === "auto" ? "Автоматизация" : t === "wave" ? "Волна" : t === "heavy" ? "Эксперименты" : t === "about" ? "О программе" : "Диагностика"}
           </button>
         ))}
       </div>
@@ -667,6 +668,11 @@ export default function SettingsPage() {
 
       {tab === "wave" && <Section title="Волна и рекомендации — per-user тюнинг">
         <RecTuning />
+      </Section>
+      }
+
+      {tab === "heavy" && <Section title="Тяжёлые функции (по умолчанию выключены)">
+        <HeavyFeaturesCard />
       </Section>
       }
 

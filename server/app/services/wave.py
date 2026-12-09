@@ -3836,7 +3836,8 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                   settings_changed: bool = False,
                   changed_keys: list[str] | None = None,
                   settings_version: int | None = None,
-                  base_seed: str | None = None) -> dict:
+                  base_seed: str | None = None,
+                  dry_run: bool = False) -> dict:
     """Главная функция: дельта -> сиды -> кандидаты -> скоринг -> следующие N."""
     from app.db.models import Track, TrackDislike
     from app.services import wave_settings as _wset_normalize
@@ -3885,7 +3886,11 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     _seed_limit = _lim["seed_limit"]
     _fatigue_days = _lim["fatigue_days"]
 
-    applied = apply_delta(db, user_id, ratings_delta, recent_events, scope_radio_session_id)
+    if dry_run:
+        # Спекулятивный расчёт тёплой пачки: только чтение, без записи дельты.
+        applied = {}
+    else:
+        applied = apply_delta(db, user_id, ratings_delta, recent_events, scope_radio_session_id)
     _wtm.mark("apply_delta")
 
     # Сессионный дрейф (порт MoodDriftDetector): скипы подряд остужают волну,
@@ -4115,23 +4120,56 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
             _anchor_artist_pool = []
     _rand_limit = max(1, _pool_limit - len(_radio_pool) - len(_vec_pool)
                      - len(_anchor_artist_pool))
-    cand = list(_radio_pool) + list(_vec_pool) + list(_anchor_artist_pool)
+    _pool_head = list(_radio_pool) + list(_vec_pool) + list(_anchor_artist_pool)
+    cand = list(_pool_head)
+    # --- recall: многоканальный добор из ВСЕЙ библиотеки (флаг 'recall').
+    # k-NN по CLAP в RAM + co-occurrence по сессиям + коллаборативка +
+    # случайная квота из кэша id (без ORDER BY random() на каждый запрос).
+    # Выключен/ошибка -> старый случайный путь ниже, поведение 1в1.
+    _recall_ids: list[str] = []
+    _recall_used = False
     try:
-                cand += [str(r[0]) for r in
-                         q.order_by(func.random()).limit(_rand_limit + skip_n).all()]
-
-    except Exception as e:  # noqa: BLE001
-        # Нет random() (старый SQLite/другая БД) — падаем на прежнее поведение
-        # с честной пометкой в лог: это тихо ломает разнообразие выдачи.
+        from app.services import recall as _recall
+        if _recall.enabled(db):
+            _sess_q = list(cur_ids)
+            for _e in (recent_events or [])[-6:]:
+                if str(_e.get("action") or "") in ("play", "complete", "replay", "like"):
+                    _tid = str(_e.get("track_id") or "")
+                    if _tid and _tid not in _sess_q:
+                        _sess_q.append(_tid)
+            _rcand, _rstats = _recall.recall_pool(
+                db, seed_ids=seeds, session_ids=_sess_q,
+                played=played, dis=dis, limit=_rand_limit,
+                collab_ids=list(collab_scores or {}),
+                score_window=_score_win)
+            if _rcand:
+                _head_set = set(_pool_head)
+                _recall_ids = [c for c in _rcand if c not in _head_set]
+                cand += _recall_ids
+                _recall_used = True
+                try:
+                    from app.core.logging import get_logger as _glr
+                    _glr("wave").info("recall pool: {}", _rstats)
+                except Exception:
+                    pass
+    except Exception:
+        _recall_used = False
+        _recall_ids = []
+    if not _recall_used:
         try:
-            from app.core.logging import get_logger as _gl
-
-            _gl("wave").warning(
-                "random() unavailable ({}), пул снова фиксированный — "
-                "на большой библиотеке это 1% треков без ротации", e)
-        except Exception:
-            pass
-        cand += [str(r[0]) for r in q.limit(_rand_limit + skip_n).all()]
+            cand += [str(r[0]) for r in
+                     q.order_by(func.random()).limit(_rand_limit + skip_n).all()]
+        except Exception as e:  # noqa: BLE001
+            # Нет random() (старый SQLite/другая БД) — падаем на прежнее поведение
+            # с честной пометкой в лог: это тихо ломает разнообразие выдачи.
+            try:
+                from app.core.logging import get_logger as _gl
+                _gl("wave").warning(
+                    "random() unavailable ({}), пул снова фиксированный — "
+                    "на большой библиотеке это 1% треков без ротации", e)
+            except Exception:
+                pass
+            cand += [str(r[0]) for r in q.limit(_rand_limit + skip_n).all()]
     cand = [c for c in cand if c not in played and c not in dis][:_pool_limit]
 
     # Порядок пула — ДЕТЕРМИНИРОВАННЫЙ. Пул выше собран через ORDER BY
@@ -4141,7 +4179,17 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     #   * штрафы за повтор артиста/жанра/настроения — считаются по обходу.
     # При случайном порядке побеждал случайный дубль, а одна и та же пилюля
     # давала разную выдачу от вызова к вызову. Порядок по id стабилен.
-    cand = sorted(cand)
+    # Целевые каналы (радио/вектор/артист + recall) держим в голове пула,
+    # чтобы они гарантированно попадали в окно скоринга cand[:_score_win];
+    # сортируем только «хвост».
+    if _recall_used:
+        _head = [c for c in dict.fromkeys(_pool_head + _recall_ids)
+                 if c not in played and c not in dis][:_pool_limit]
+        _hset = set(_head)
+        cand = _head + sorted(c for c in cand if c not in _hset)
+        cand = cand[:_pool_limit]
+    else:
+        cand = sorted(cand)
     # Гарантируем, что коллаборативные треки в пуле есть: если библиотека
     # больше 2000 и limit без ORDER BY отсёк нужные строки, добавляем их явно.
     # Без этого collab-вес просто не участвовал бы в скоре части треков.
@@ -4673,7 +4721,17 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     # Из-за случайного порядка штраф получал СЛУЧАЙНЫЙ трек из пары, и одна
     # и та же пилюля давала разную выдачу от запроса к запросу. Теперь
     # порядок стабилен — разнообразие обеспечивает сам джиттер (seeded).
-    _score_pool = sorted(_score_pool)
+    if _recall_used:
+        # Recall-кандидаты должны реально попасть в окно скоринга, а не
+        # раствориться в алфавитной сортировке. Голову пула держим первой,
+        # сортируем только хвост.
+        _prio = list(dict.fromkeys(_pool_head + _recall_ids))
+        _pset = set(_prio)
+        _sp_set = set(_score_pool)
+        _score_pool = ([c for c in _prio if c in _sp_set]
+                       + sorted(c for c in _score_pool if c not in _pset))
+    else:
+        _score_pool = sorted(_score_pool)
     ranked = score_candidates(db, user_id, _score_pool, seeds, settings_eff,
                               norm_events, collab_scores,
                               current_hour=_cur_hour,
@@ -4700,6 +4758,13 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     # Недавнее реже (новизна как у cold-start novelty=True): уже учтено
     # novelty-членом, дубли очереди на всякий случай режем ещё раз
     ranked = [r for r in ranked if r['track_id'] not in played]
+    # Обученный ранкер поверх эвристики (флаг 'ranker', по умолчанию выкл).
+    # Нет модели/выключен -> список как есть. Никогда не бросает.
+    try:
+        from app.services import ranker as _ranker
+        ranked = _ranker.apply(db, user_id, ranked)
+    except Exception:
+        pass
     # Адаптивная пачка: при смене настроения — меньше, чтобы новый вайб
     # было слышно через 4-5 треков, а не через 10. Капы — личные.
     _sel_tun = _tun_all(db, user_id)
@@ -5009,30 +5074,30 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     # Метрики волны: фиксируем, что эти треки реально показаны, с их score и
     # причиной. Без этого в истории не отличить «мозг предложил» от «юзер сам
     # поставил», и улучшать скоринг приходится вслепую.
-    try:
-        from app.services import rec_feedback as _rfb
-
-        _rfb.mark_served(
-            db, user_id, top, source="wave",
-            session_id=session_id,
-            radio_session_id=radio_session_id,
-            batch_id=batch_id,
-            sequence=sequence,
-            event_id=event_id,
-            play_id=play_id,
-            rendered_position=rendered_position,
-            settings_snapshot=dict(settings or {}),
-            rebuild_reason=rebuild_reason,
-            change_reason=change_reason,
-            id_for_from=id_for_from,
-        )
-    except Exception as e:
+    if not dry_run:
         try:
-            from app.core.logging import get_logger as _gl
+            from app.services import rec_feedback as _rfb
 
-            _gl("wave").warning("rec_feedback mark_served failed: {}", e)
-        except Exception:
-            pass
+            _rfb.mark_served(
+                db, user_id, top, source="wave",
+                session_id=session_id,
+                radio_session_id=radio_session_id,
+                batch_id=batch_id,
+                sequence=sequence,
+                event_id=event_id,
+                play_id=play_id,
+                rendered_position=rendered_position,
+                settings_snapshot=dict(settings or {}),
+                rebuild_reason=rebuild_reason,
+                change_reason=change_reason,
+                id_for_from=id_for_from,
+            )
+        except Exception as e:
+            try:
+                from app.core.logging import get_logger as _gl
+                _gl("wave").warning("rec_feedback mark_served failed: {}", e)
+            except Exception:
+                pass
     _wtm.mark("served")
     # Целевая точка пилюли в муд-пространстве (если пилюля выбрана) —
     # плеер и разборы видят, ЧТО именно означает выбранное настроение.
@@ -5057,7 +5122,8 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
         elif drift.get("severity") in ("moderate", "strong") or drift.get("warmth") in ("moderate", "strong"):
             rebuild = True
             rebuild_reason = "session_drift"
-        if rebuild and rebuild_reason in ("taste_change", "session_feedback"):
+        if (rebuild and rebuild_reason in ("taste_change", "session_feedback")
+                and not dry_run):
             from app.services import wave_settings as _ws
             _ws.touch_settings(db, str(user_id))
     except Exception:

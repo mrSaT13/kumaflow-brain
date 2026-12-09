@@ -1,0 +1,303 @@
+"use client";
+
+import useSWR from "swr";
+import { useEffect, useState } from "react";
+import { Badge, Button, Card, Input } from "@/components/ui";
+import { api } from "@/lib/api";
+import type { HeavyFeatureGroup, HeavyFeatures } from "@/lib/api";
+import { fmtErr, useToast } from "@/components/toasts";
+
+function Toggle({
+  checked,
+  disabled,
+  onChange,
+}: {
+  checked: boolean;
+  disabled?: boolean;
+  onChange: (value: boolean) => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition ${
+        checked ? "bg-accent" : "bg-border"
+      } ${disabled ? "cursor-not-allowed opacity-50" : ""}`}
+    >
+      <span
+        className={`inline-block h-4 w-4 transform rounded-full bg-white transition ${
+          checked ? "translate-x-6" : "translate-x-1"
+        }`}
+      />
+    </button>
+  );
+}
+
+function Meta({ label, value }: { label: string; value: string | number }) {
+  return (
+    <div className="rounded-lg border border-border p-2">
+      <div className="text-[11px] text-muted">{label}</div>
+      <div className="text-sm font-semibold">{value}</div>
+    </div>
+  );
+}
+
+function GroupHeader({
+  title,
+  hint,
+  group,
+  busy,
+  onToggle,
+}: {
+  title: string;
+  hint: string;
+  group: HeavyFeatureGroup;
+  busy: boolean;
+  onToggle: (value: boolean) => void;
+}) {
+  return (
+    <div className="flex items-start justify-between gap-4">
+      <div>
+        <div className="flex items-center gap-2">
+          <div className="text-sm font-semibold">{title}</div>
+          {!group.available ? (
+            <Badge tone="err">не установлено</Badge>
+          ) : group.enabled ? (
+            <Badge tone="ok">включено</Badge>
+          ) : (
+            <Badge>выключено</Badge>
+          )}
+          {group.training ? <Badge tone="info">обучается</Badge> : null}
+        </div>
+        <div className="text-xs text-muted mt-1">{hint}</div>
+        {!group.available && group.error ? (
+          <div className="text-[11px] text-rose-500 mt-1 break-all">{group.error}</div>
+        ) : null}
+      </div>
+      <Toggle
+        checked={!!group.enabled}
+        disabled={!group.available || busy}
+        onChange={onToggle}
+      />
+    </div>
+  );
+}
+
+export default function HeavyFeaturesCard() {
+  const toast = useToast();
+  const { data, error, mutate } = useSWR<HeavyFeatures>(
+    "/api/settings/heavy",
+    () => api.heavyFeatures(),
+    { refreshInterval: 10000, shouldRetryOnError: false },
+  );
+  const [busy, setBusy] = useState<string | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [weight, setWeight] = useState("0.25");
+  const [knn, setKnn] = useState("150");
+  const [cooccur, setCooccur] = useState("100");
+
+  useEffect(() => {
+    if (!data || editing) return;
+    const r = (data.recall?.flags ?? {}) as Record<string, unknown>;
+    const k = (data.ranker?.flags ?? {}) as Record<string, unknown>;
+    if (r.knn != null) setKnn(String(r.knn));
+    if (r.cooccur != null) setCooccur(String(r.cooccur));
+    if (k.weight != null) setWeight(String(k.weight));
+  }, [data, editing]);
+
+  async function save(group: "recall" | "ranker" | "warm", patch: Record<string, unknown>) {
+    setBusy(group);
+    try {
+      await api.saveHeavyFeatures({ [group]: patch });
+      toast("Сохранено ✓", "ok");
+      mutate();
+    } catch (e: unknown) {
+      toast(fmtErr(e), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function trainRanker() {
+    setBusy("ranker-train");
+    try {
+      const r = await api.trainRanker();
+      toast(r.started ? "Обучение запущено в фоне" : "Обучение уже идёт", "ok");
+      mutate();
+    } catch (e: unknown) {
+      toast(fmtErr(e), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function reloadRecall() {
+    setBusy("recall-reload");
+    try {
+      await api.reloadRecall();
+      toast("Кэш recall сброшен, перезагрузится в фоне", "ok");
+      mutate();
+    } catch (e: unknown) {
+      toast(fmtErr(e), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  if (error) {
+    return (
+      <Card>
+        <div className="text-sm text-rose-500">Не удалось загрузить: {fmtErr(error)}</div>
+      </Card>
+    );
+  }
+  if (!data) {
+    return (
+      <Card>
+        <div className="text-sm text-muted">Загрузка…</div>
+      </Card>
+    );
+  }
+
+  const recall = data.recall;
+  const ranker = data.ranker;
+  const warm = data.warm;
+  const rankerMetrics = (ranker.metrics ?? {}) as Record<string, unknown>;
+
+  return (
+    <div className="space-y-4">
+      <Card>
+        <div className="text-xs text-muted mb-3">
+          Всё по умолчанию выключено. Включайте по одному и смотрите на
+          «Статистику волны»; выключение применяется без перезапуска (≈30 с).
+        </div>
+
+        <GroupHeader
+          title="Recall — k-NN по CLAP"
+          hint="Кандидаты из всей библиотеки: звуковые соседи, «звучало рядом», коллаборативка. Главный прирост точности, но ест RAM."
+          group={recall}
+          busy={busy === "recall"}
+          onToggle={(v) => save("recall", { enabled: v })}
+        />
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-2 mt-3">
+          <Meta label="треков в матрице" value={recall.matrix_rows ?? 0} />
+          <Meta label="RAM матрицы, МБ" value={recall.matrix_ram_mb ?? 0} />
+          <Meta label="co-occurrence" value={recall.cooccur_items ?? 0} />
+          <Meta label="playable id" value={recall.playable_ids ?? 0} />
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-3">
+          <label className="block">
+            <div className="text-xs text-muted mb-1">k-NN кандидатов</div>
+            <Input
+              type="number"
+              min={0}
+              max={2000}
+              value={knn}
+              onChange={(e) => setKnn(e.target.value)}
+              onFocus={() => setEditing(true)}
+              onBlur={() => {
+                save("recall", { knn: Number(knn) });
+                setEditing(false);
+              }}
+              disabled={!recall.available}
+            />
+          </label>
+          <label className="block">
+            <div className="text-xs text-muted mb-1">co-occurrence кандидатов</div>
+            <Input
+              type="number"
+              min={0}
+              max={2000}
+              value={cooccur}
+              onChange={(e) => setCooccur(e.target.value)}
+              onFocus={() => setEditing(true)}
+              onBlur={() => {
+                save("recall", { cooccur: Number(cooccur) });
+                setEditing(false);
+              }}
+              disabled={!recall.available}
+            />
+          </label>
+          <div className="flex items-end">
+            <Button
+              variant="ghost"
+              onClick={reloadRecall}
+              disabled={!recall.available || busy === "recall-reload"}
+            >
+              Перезагрузить кэш
+            </Button>
+          </div>
+        </div>
+      </Card>
+
+      <Card>
+        <GroupHeader
+          title="Ranker — GBDT на rec_feedback"
+          hint="Учит порядок внутри пула по вашим ранним скипам. Включать только когда данных ≥1500 показов / ≥150 скипов; обучение идёт в фоне."
+          group={ranker}
+          busy={busy === "ranker" || busy === "ranker-train"}
+          onToggle={(v) => save("ranker", { enabled: v })}
+        />
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-2 mt-3">
+          <Meta label="active" value={rankerMetrics.active == null ? "—" : String(rankerMetrics.active)} />
+          <Meta label="AUC holdout" value={rankerMetrics.auc_holdout == null ? "—" : String(rankerMetrics.auc_holdout)} />
+          <Meta label="строк" value={rankerMetrics.n == null ? "—" : String(rankerMetrics.n)} />
+          <Meta label="скипов" value={rankerMetrics.pos == null ? "—" : String(rankerMetrics.pos)} />
+        </div>
+        {rankerMetrics.reason ? (
+          <div className="text-[11px] text-muted mt-2">{String(rankerMetrics.reason)}</div>
+        ) : null}
+        <div className="flex flex-wrap items-end gap-3 mt-3">
+          <label className="block w-40">
+            <div className="text-xs text-muted mb-1">Вес штрафа (0…0.6)</div>
+            <Input
+              type="number"
+              min={0}
+              max={0.6}
+              step={0.05}
+              value={weight}
+              onChange={(e) => setWeight(e.target.value)}
+              onFocus={() => setEditing(true)}
+              onBlur={() => {
+                save("ranker", { weight: Number(weight) });
+                setEditing(false);
+              }}
+              disabled={!ranker.available}
+            />
+          </label>
+          <Button
+            variant="ghost"
+            onClick={trainRanker}
+            disabled={!ranker.available || busy === "ranker-train"}
+          >
+            Переобучить сейчас
+          </Button>
+        </div>
+      </Card>
+
+      <Card>
+        <GroupHeader
+          title="Warm batches — тёплые пачки в Redis"
+          hint="Предрасчёт следующей выдачи, пока играет пачка. Смотрите hit/miss: если hit почти 0 — клиент просит refill в другом состоянии, тогда выключите."
+          group={warm}
+          busy={busy === "warm"}
+          onToggle={(v) => save("warm", { enabled: v })}
+        />
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-2 mt-3">
+          <Meta label="hit" value={warm.stats?.hit ?? 0} />
+          <Meta label="miss" value={warm.stats?.miss ?? 0} />
+          <Meta label="put" value={warm.stats?.put ?? 0} />
+          <Meta label="speculate" value={warm.stats?.speculate ?? 0} />
+        </div>
+        {warm.dry_run_unsupported ? (
+          <div className="text-[11px] text-amber-500 mt-2">
+            dry_run не найден в wave_continue — спекуляция отключена сама.
+          </div>
+        ) : null}
+      </Card>
+    </div>
+  );
+}

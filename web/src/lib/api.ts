@@ -111,6 +111,36 @@ export type DatabasePoolSettings = DatabasePoolConfig & {
   sync_interval_seconds?: number;
 };
 
+export type HeavyFeatureGroup = {
+  available: boolean;
+  enabled: boolean;
+  error?: string;
+  flags?: Record<string, unknown>;
+  metrics?: Record<string, unknown> | null;
+  training?: boolean;
+  model_in_memory?: boolean;
+  matrix_rows?: number;
+  matrix_ram_mb?: number;
+  matrix_load_ms?: number | null;
+  matrix_loading?: boolean;
+  cooccur_items?: number;
+  cooccur_pairs?: number;
+  cooccur_loading?: boolean;
+  playable_ids?: number;
+  stats?: Record<string, number>;
+  ttl_sec?: number;
+  max_concurrency?: number;
+  dry_run_unsupported?: boolean;
+};
+
+export type HeavyFeatures = {
+  ok: boolean;
+  defaults_off: boolean;
+  recall: HeavyFeatureGroup;
+  ranker: HeavyFeatureGroup;
+  warm: HeavyFeatureGroup;
+};
+
 export type DatabasePoolIdleTransaction = {
   pid?: number;
   usename?: string | null;
@@ -970,7 +1000,21 @@ export const api = {
   fetchLyrics: () => http<{ queued: boolean }>(`/api/playlists/fetch-lyrics`, { method: "POST" }),
 
   settings: () =>
-    http<{ runtime: Record<string, unknown>; db: Record<string, unknown> }>(`/api/settings/`),  saveMediaServer: (body: Record<string, string>) =>
+    http<{ runtime: Record<string, unknown>; db: Record<string, unknown> }>(`/api/settings/`),
+  heavyFeatures: () => http<HeavyFeatures>(`/api/settings/heavy`),
+  saveHeavyFeatures: (body: Record<string, unknown>) =>
+    http<HeavyFeatures>(`/api/settings/heavy`, { method: "PUT", body: JSON.stringify(body) }),
+  trainRanker: () =>
+    http<{ ok: boolean; started: boolean }>(`/api/settings/heavy/ranker/train`, {
+      method: "POST",
+      body: "{}",
+    }),
+  reloadRecall: () =>
+    http<{ ok: boolean }>(`/api/settings/heavy/recall/reload`, {
+      method: "POST",
+      body: "{}",
+    }),
+  saveMediaServer: (body: Record<string, string>) =>
     http<{ ok: boolean; saved?: Record<string, string>; error?: string }>(`/api/settings/media-server`, {
       method: "POST",
       body: JSON.stringify(body),
