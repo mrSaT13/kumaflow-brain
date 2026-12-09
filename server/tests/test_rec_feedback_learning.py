@@ -94,6 +94,40 @@ def test_summary_learns_from_settings_reasons_and_components():
         db.close()
 
 
+def test_mark_outcome_preserves_serve_time_settings_snapshot():
+    """event-time pills не затирают снимок пилюль при выдаче; пустой можно заполнить."""
+    db = SessionLocal()
+    try:
+        uid, tids = _setup(db)
+        original = {"mood": "calm", "characteristic": "favorite", "language": "ru"}
+        assert _rfb.mark_served(
+            db, uid, [{"track_id": tids[0], "score": 0.9}],
+            source="wave", settings_snapshot=original,
+        ) == 1
+        assert _rfb.mark_outcome(
+            db, uid, tids[0], "skip", listened_seconds=1,
+            settings_snapshot={"mood": "energetic", "characteristic": "unfamiliar"},
+        ) is True
+        row = db.query(models.RecommendationFeedback).filter_by(
+            user_id=uid, track_id=tids[0]).one()
+        assert row.settings_snapshot == original
+
+        assert _rfb.mark_served(
+            db, uid, [{"track_id": tids[1], "score": 0.8}],
+            source="wave", settings_snapshot={},
+        ) == 1
+        # Нужно создать отдельную открытую строку без перезаписи первой.
+        assert _rfb.mark_outcome(
+            db, uid, tids[1], "skip", listened_seconds=1,
+            settings_snapshot={"mood": "calm"},
+        ) is True
+        row2 = db.query(models.RecommendationFeedback).filter_by(
+            user_id=uid, track_id=tids[1]).one()
+        assert row2.settings_snapshot == {"mood": "calm"}
+    finally:
+        db.close()
+
+
 def test_compare_settings_reports_cohorts_and_pair_deltas():
     """Измеритель для A/B: когорты, парные дельты и порог минимальных показов."""
     from types import SimpleNamespace

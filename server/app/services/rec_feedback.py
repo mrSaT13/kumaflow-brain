@@ -316,7 +316,12 @@ def mark_outcome(
         if rebuild_reason is not None:
             row.rebuild_reason = rebuild_reason
         if settings_snapshot is not None:
-            row.settings_snapshot = settings_snapshot
+            # Не даём event-time pills затирать снимок пилюль, с которыми трек
+            # был ПОСОВЕТОВАН. Пустой serve-time snapshot можно заполнить из
+            # события (старые/простые клиенты), но непустой всегда выигрывает.
+            current_snapshot = row.settings_snapshot
+            if not isinstance(current_snapshot, dict) or not current_snapshot:
+                row.settings_snapshot = settings_snapshot
 
     try:
         q = (
