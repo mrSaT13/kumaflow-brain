@@ -26,6 +26,13 @@ const OUTCOME_RU: Record<string, string> = {
   no_signal: "нет сигнала",
 };
 
+const NOISE_LABELS: Record<string, string> = {
+  no_decided: "нет исходов",
+  low_decided: "мало исходов",
+  high_no_signal: "много без ответа",
+  fallback_topup: "много fallback",
+};
+
 const SETTING_LABELS: Record<string, string> = {
   mood: "Настроение",
   activity: "Занятие",
@@ -297,9 +304,12 @@ export default function StatsPage() {
                             <th>Значение</th>
                             <th>Показов</th>
                             <th title="показов с хоть каким-то исходом">Исходов</th>
+                            <th>Без исхода</th>
                             <th>Скип &lt; 30 с</th>
                             <th>Дослушали</th>
                             <th>Лайки</th>
+                            <th title="доля fallback_topup от исходов">Fallback</th>
+                            <th>Шум</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -308,9 +318,16 @@ export default function StatsPage() {
                               <td>{g.key}</td>
                               <td className="tabular-nums">{g.served}</td>
                               <td className="tabular-nums">{g.decided ?? 0}</td>
+                              <td className="tabular-nums">{g.no_signal ?? (g.served - (g.decided ?? 0))}</td>
                               <td className="tabular-nums">{g.early_skip_rate ?? 0}%</td>
                               <td className="tabular-nums">{g.completion_rate ?? 0}%</td>
                               <td className="tabular-nums">{g.like_rate ?? 0}%</td>
+                              <td className="tabular-nums">{g.fallback_share ?? 0}%</td>
+                              <td className="text-muted">
+                                {(g.noise_warnings ?? []).length
+                                  ? (g.noise_warnings ?? []).map((code) => NOISE_LABELS[code] ?? code).join(', ')
+                                  : '—'}
+                              </td>
                             </tr>
                           ))}
                         </tbody>
@@ -322,8 +339,10 @@ export default function StatsPage() {
               <div className="text-[11px] text-muted mt-2">
                 «Показов» — все выдачи. «Исходов» — показов с хоть каким-то ответом
                 (дослушали / лайк / скип / брошено и т.п.). Проценты считаются от
-                «Исходов», не от «Показов». Сравнивать лучше когорты с похожим
-                числом исходов; при малых числах проценты скачут.
+                «Исходов», не от «Показов». «Без исхода» — показов без ответа.
+                Fallback — доля `fallback_topup`. Сравнивать лучше когорты с
+                похожим числом исходов; «Шум» подсвечивает малые выборки,
+                no_signal и fallback.
               </div>
             </Card>
           </Section>

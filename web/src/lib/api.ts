@@ -186,6 +186,10 @@ type WaveFeedbackRates = {
   early_skip_rate?: number;
   completion_rate?: number;
   like_rate?: number;
+  no_signal?: number;
+  fallback_share?: number;
+  reliable?: boolean;
+  noise_warnings?: string[];
 };
 
 /** Сводка метрик волны (server/app/services/rec_feedback.py). */
