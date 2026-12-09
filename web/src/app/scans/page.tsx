@@ -101,7 +101,7 @@ export default function ScansPage() {
     }
   }
 
-  async function start(kind: "library" | "reconcile" | "analysis" | "lyrics" | "clusters" | "smart" | "sonar") {
+  async function start(kind: "library" | "reconcile" | "analysis" | "lyrics" | "clusters" | "smart" | "sonar" | "clap" | "clap-audio") {
     try {
       let res: { run_id: string };
       if (kind === "library") res = await api.startLibraryScan();
@@ -110,6 +110,8 @@ export default function ScansPage() {
       else if (kind === "lyrics") res = await api.startLyrics();
       else if (kind === "smart") res = await api.startSmart();
       else if (kind === "sonar") res = await api.sonarEnroll(500, false);
+      else if (kind === "clap") res = await api.startClap();
+      else if (kind === "clap-audio") res = await api.startClapAudio();
       else res = await api.startClusters();
       setSelectedRun(res.run_id);
       refreshRuns();
@@ -172,6 +174,12 @@ export default function ScansPage() {
             </Button>
             <Button variant="ghost" onClick={() => start("analysis")}>
               <Sparkles className="w-4 h-4" /> Sonic
+            </Button>
+            <Button variant="ghost" onClick={() => start("clap")} title="CLAP-текст: эмбеддинги для поиска по смыслу">
+              <Sparkles className="w-4 h-4" /> CLAP текст
+            </Button>
+            <Button variant="ghost" onClick={() => start("clap-audio")} title="CLAP-аудио: backfill звуковых эмбеддингов для треков, которые уже прошли Sonic">
+              <Sparkles className="w-4 h-4" /> CLAP аудио
             </Button>
             <Button variant="ghost" onClick={resumeAnalysis} title="Продолжить анализ с места остановки">
               <Play className="w-4 h-4" /> Продолжить

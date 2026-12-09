@@ -4,7 +4,7 @@ import useSWR from "swr";
 import { useEffect, useState } from "react";
 import { Badge, Button, Card, Input } from "@/components/ui";
 import { api } from "@/lib/api";
-import type { HeavyFeatureGroup, HeavyFeatures, HeavyVerify } from "@/lib/api";
+import type { ClapSelftest, HeavyFeatureGroup, HeavyFeatures, HeavyVerify } from "@/lib/api";
 import { fmtErr, useToast } from "@/components/toasts";
 
 function Toggle({
@@ -96,6 +96,8 @@ export default function HeavyFeaturesCard() {
   const [busy, setBusy] = useState<string | null>(null);
   const [verify, setVerify] = useState<HeavyVerify | null>(null);
   const [verifyBusy, setVerifyBusy] = useState(false);
+  const [clapTest, setClapTest] = useState<ClapSelftest | null>(null);
+  const [clapTestBusy, setClapTestBusy] = useState(false);
   const [editing, setEditing] = useState(false);
   const [weight, setWeight] = useState("0.25");
   const [knn, setKnn] = useState("150");
@@ -162,6 +164,19 @@ export default function HeavyFeaturesCard() {
     }
   }
 
+  async function runClapTest() {
+    setClapTestBusy(true);
+    try {
+      const r = await api.clapSelftest();
+      setClapTest(r);
+      toast(r.ok ? "CLAP: текстовый эмбеддинг получен" : "CLAP: тест не прошёл", r.ok ? "ok" : "err");
+    } catch (e: unknown) {
+      toast(fmtErr(e), "err");
+    } finally {
+      setClapTestBusy(false);
+    }
+  }
+
   if (error) {
     return (
       <Card>
@@ -193,6 +208,9 @@ export default function HeavyFeaturesCard() {
         <div className="flex flex-wrap items-center gap-3 mb-3">
           <Button variant="ghost" onClick={runVerify} disabled={verifyBusy}>
             {verifyBusy ? "Проверяю…" : "Проверить готовность"}
+          </Button>
+          <Button variant="ghost" onClick={runClapTest} disabled={clapTestBusy}>
+            {clapTestBusy ? "Тестирую…" : "Тест CLAP"}
           </Button>
           <span className="text-[11px] text-muted">
             Лёгкая проверка: покрытие, CLAP, feedback, Redis. Полная
@@ -228,6 +246,20 @@ export default function HeavyFeaturesCard() {
             ) : (
               <div className="text-[11px] text-emerald-600 mt-2">Всё готово.</div>
             )}
+          </div>
+        ) : null}
+        {clapTest ? (
+          <div className={`text-[11px] rounded-lg border p-2 mb-3 ${
+            clapTest.ok
+              ? "border-emerald-300 text-emerald-700 dark:text-emerald-300"
+              : "border-amber-300 text-amber-700 dark:text-amber-300"
+          }`}>
+            CLAP: флаг {clapTest.available ? "on" : "off"}, ONNX{" "}
+            {clapTest.session ? "загрузилась" : "не загрузилась"}, токенизатор{" "}
+            {clapTest.tokenizer ? "ok" : "нет"}, audio-модель{" "}
+            {clapTest.audio_session ? "ok" : "нет"}, текст{" "}
+            {clapTest.ok ? `ok (${clapTest.dim})` : "FAIL"}
+            {clapTest.error ? <div className="mt-1 break-all">{clapTest.error}</div> : null}
           </div>
         ) : null}
 

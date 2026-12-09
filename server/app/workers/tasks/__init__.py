@@ -2303,6 +2303,9 @@ def clap_embed(*args, **kwargs):
                     break
                 text = f"{t.artist_name or ''} {t.title or ''} {t.genre or ''}".strip()
                 vec = get_text_embedding(text)
+                if idx < 3:
+                    logger.info("clap probe {}: text={!r} vec={}", idx,
+                                text[:80], bool(vec))
                 if vec:
                     import numpy as np  # локально: файл без глобального np
 

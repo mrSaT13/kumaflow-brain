@@ -78,8 +78,20 @@ def _start_run(phase: str, fn, db: Session, *, total: int = 0, job_kwargs: dict 
         started_at=datetime.utcnow(),
     )
     db.add(run)
-    db.flush()
-    job_id = enqueue(fn, str(run.id), job_timeout=job_timeout, **(job_kwargs or {}))
+    # Коммитим ДО enqueue: воркер может стартовать мгновенно и попытаться
+    # записать scan_logs, а без коммита строки ScanRun ещё нет -> FK violation
+    # и «в задачах пусто». Run должен быть виден воркеру до постановки в очередь.
+    db.commit()
+    try:
+        job_id = enqueue(fn, str(run.id), job_timeout=job_timeout, **(job_kwargs or {}))
+    except Exception as e:  # noqa: BLE001
+        run.status = "failure"
+        run.error = str(e)[:300]
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+        raise
     try:
         run.metadata_extra = dict(run.metadata_extra or {}) | {"job_id": job_id}
     except Exception:

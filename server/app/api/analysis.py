@@ -102,6 +102,35 @@ def clap_status(db: Session = Depends(get_db)):
             "text_file": text_file, "audio_file": audio_file}
 
 
+@router.post("/clap-selftest", dependencies=[Depends(require_admin)])
+def clap_selftest():
+    """Быстрый тест CLAP: модель/токенизатор/один текстовый эмбеддинг.
+
+    Нужен, когда `clap_embed` пишет `ok:0`: показывает, на каком шаге
+    (флаг, ONNX-сессия, токенизатор) всё останавливается.
+    """
+    from app.services import clap as _clap
+
+    out: dict = {"available": False, "audio_available": False,
+                 "session": False, "tokenizer": False, "audio_session": False,
+                 "ok": False, "dim": 0}
+    try:
+        out["available"] = bool(_clap.is_available())
+        out["audio_available"] = bool(_clap.is_audio_available())
+        out["session"] = _clap._get_text_session() is not None
+        out["tokenizer"] = _clap._get_tokenizer() is not None
+        try:
+            out["audio_session"] = _clap._get_audio_session() is not None
+        except Exception:
+            out["audio_session"] = False
+        v = _clap.get_text_embedding("kumaflow clap self test rock music")
+        out["ok"] = v is not None
+        out["dim"] = len(v) if v else 0
+    except Exception as e:  # noqa: BLE001
+        out["error"] = str(e)[:300]
+    return out
+
+
 @router.post("/clusters/build", dependencies=[Depends(require_admin)])
 def clusters_build(db: Session = Depends(get_db)):
     server = resolve_active_server(db)
