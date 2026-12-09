@@ -436,6 +436,118 @@ def _setting_value(row, key: str) -> str | None:
     return str(value)[:64]
 
 
+# Сравнение пилюль: минимум исходов в когорте, чтобы не делать выводы по 3 трекам.
+MIN_COMPARE_DECIDED = 10
+COMPARE_RELIABLE_DECIDED = 30
+COMPARE_KEYS = ("characteristic", "mood", "language", "activity")
+COMPARE_PAIRS: dict[str, tuple[tuple[str, str], ...]] = {
+    "characteristic": (("favorite", "unfamiliar"), ("favorite", "popular"),
+                       ("unfamiliar", "popular")),
+    "mood": (("calm", "energetic"), ("calm", "happy"), ("calm", "sad")),
+    "language": (("ru", "foreign"), ("ru", "instrumental"),
+                 ("foreign", "instrumental")),
+}
+
+
+def _compare_settings(rows: list) -> dict[str, Any]:
+    """Измеритель для A/B: когорты по пилюлям и парные дельты.
+
+    Читает только уже загруженные строки summary() — лишних запросов к БД нет.
+    delta считается как b − a: отрицательный early_skip_delta значит, что
+    пилюля b скипается реже (лучше).
+    """
+    by_value: dict[str, list[dict[str, Any]]] = {}
+    decided_index: dict[tuple[str, str], list] = {}
+
+    for key in COMPARE_KEYS:
+        buckets: dict[str, list] = {}
+        for r in rows:
+            value = _setting_value(r, key)
+            if value:
+                buckets.setdefault(value, []).append(r)
+        stats: list[dict[str, Any]] = []
+        for value, group in buckets.items():
+            decided = [r for r in group if r.outcome]
+            if len(decided) < MIN_COMPARE_DECIDED:
+                continue
+            early = sum(1 for r in decided if r.outcome == "early_skip")
+            completed = sum(1 for r in decided if r.outcome == "completed")
+            liked = sum(1 for r in decided if r.outcome == "liked")
+            listened: list[float] = []
+            fallback = 0
+            novelty_sum = 0.0
+            novelty_n = 0
+            for r in decided:
+                sec = r.listened_seconds
+                if sec is None:
+                    sec = r.position_sec
+                try:
+                    if sec is not None:
+                        listened.append(float(sec))
+                except (TypeError, ValueError):
+                    pass
+                breakdown = r.score_breakdown
+                if not isinstance(breakdown, dict):
+                    continue
+                try:
+                    if float(breakdown.get("fallback") or 0) > 0:
+                        fallback += 1
+                    nv = breakdown.get("novelty")
+                    if nv is not None:
+                        novelty_sum += float(nv)
+                        novelty_n += 1
+                except (TypeError, ValueError):
+                    pass
+            stats.append({
+                "value": value,
+                "served": len(group),
+                "decided": len(decided),
+                "early_skip_rate": _pct(early, len(decided)),
+                "completion_rate": _pct(completed, len(decided)),
+                "like_rate": _pct(liked, len(decided)),
+                "avg_listened_sec": (round(sum(listened) / len(listened), 1)
+                                     if listened else None),
+                "fallback_share": _pct(fallback, len(decided)),
+                "novelty_avg": (round(novelty_sum / novelty_n, 3)
+                                if novelty_n else None),
+                "reliable": len(decided) >= COMPARE_RELIABLE_DECIDED,
+            })
+            decided_index[(key, value)] = decided
+        stats.sort(key=lambda x: -x["served"])
+        if stats:
+            by_value[key] = stats
+
+    pairs: list[dict[str, Any]] = []
+    for key, candidates in COMPARE_PAIRS.items():
+        for a, b in candidates:
+            rows_a = decided_index.get((key, a))
+            rows_b = decided_index.get((key, b))
+            if not rows_a or not rows_b:
+                continue
+            sa = next(x for x in by_value[key] if x["value"] == a)
+            sb = next(x for x in by_value[key] if x["value"] == b)
+            pairs.append({
+                "setting": key, "a": a, "b": b,
+                "decided_a": len(rows_a), "decided_b": len(rows_b),
+                "early_skip_delta": round(
+                    sb["early_skip_rate"] - sa["early_skip_rate"], 1),
+                "completion_delta": round(
+                    sb["completion_rate"] - sa["completion_rate"], 1),
+                "like_delta": round(sb["like_rate"] - sa["like_rate"], 1),
+                "listened_delta_sec": round(
+                    (sb["avg_listened_sec"] or 0) - (sa["avg_listened_sec"] or 0), 1),
+                "reliable": bool(sa["reliable"] and sb["reliable"]),
+            })
+
+    return {
+        "min_decided": MIN_COMPARE_DECIDED,
+        "reliable_decided": COMPARE_RELIABLE_DECIDED,
+        "note": "delta = b − a; early_skip_delta < 0 — пилюля b лучше",
+        "by_value": by_value,
+        "pairs": pairs,
+    }
+
+
 def _window_rates(rows: list) -> dict[str, Any]:
     """Ставки исходов по выборке строк (для тренда: текущее окно vs прошлое)."""
     total = len(rows)
@@ -658,6 +770,8 @@ def summary(db, user_id: str | None = None, days: int = 7, source: str | None = 
         "by_component": by_component,
         "by_fallback": sorted(by_fallback.values(), key=lambda x: -x["served"]),
         "by_score": by_score,
+        # Сравнение пилюль для A/B-решений — из тех же rows, без новых запросов.
+        "comparison": _compare_settings(rows),
         # Тренд vs прошлое окно той же длины (п.п.; минус у скипов = лучше).
         "trend": _build_trend(rows, prev_rows),
     }

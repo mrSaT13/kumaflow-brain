@@ -216,6 +216,35 @@ export type WaveFeedback = {
   }[];
   by_fallback?: (WaveFeedbackRates & { key: string })[];
   by_score: { bucket: string; served: number; early_skip_rate: number; completion_rate: number; like_rate: number }[];
+  comparison?: {
+    min_decided: number;
+    reliable_decided: number;
+    note: string;
+    by_value?: Record<string, {
+      value: string;
+      served: number;
+      decided: number;
+      early_skip_rate: number;
+      completion_rate: number;
+      like_rate: number;
+      avg_listened_sec: number | null;
+      fallback_share: number;
+      novelty_avg: number | null;
+      reliable: boolean;
+    }[]>;
+    pairs?: {
+      setting: string;
+      a: string;
+      b: string;
+      decided_a: number;
+      decided_b: number;
+      early_skip_delta: number;
+      completion_delta: number;
+      like_delta: number;
+      listened_delta_sec: number;
+      reliable: boolean;
+    }[];
+  };
 };
 
 /** Точка продолжения прослушивания с другого устройства. */
