@@ -83,6 +83,7 @@ export default function ScansPage() {
   });
   const [selectedRun, setSelectedRun] = useState<string | null>(null);
   const [cancelling, setCancelling] = useState<string | null>(null);
+  const [retrying, setRetrying] = useState<string | null>(null);
   const [tab, setTab] = useState<"active" | "history" | "logs">("active");
   // Бэк на мутациях уже отдаёт 403 не-админам — кнопки прячем, списки/логи видны всем.
   const { isAdmin } = useIsAdmin();
@@ -109,7 +110,7 @@ export default function ScansPage() {
       else if (kind === "analysis") res = await api.startAnalysis();
       else if (kind === "lyrics") res = await api.startLyrics();
       else if (kind === "smart") res = await api.startSmart();
-      else if (kind === "sonar") res = await api.sonarEnroll(500, false);
+      else if (kind === "sonar") res = await api.sonarEnroll(0, false);
       else if (kind === "clap") res = await api.startClap();
       else if (kind === "clap-audio") res = await api.startClapAudio();
       else res = await api.startClusters();
@@ -122,16 +123,33 @@ export default function ScansPage() {
     }
   }
 
-  async function resumeAnalysis() {
-    // Продолжить с места остановки (повторные запуски пропускают уже готовые — resume через TrackFeatures IS NULL)
+  async function resumeTask() {
+    // «Продолжить» = поднять ту задачу, которая реально встала. Фазу выбирает
+    // сервер (последний прерванный CLAP/Сонар/Sonic/тексты), а не всегда Sonic.
     try {
-      const res = await api.startAnalysis();
+      const res = await api.resumeScan();
       setSelectedRun(res.run_id);
       refreshRuns();
       refreshCurrent();
-      toast("Анализ продолжен с места остановки.", "ok");
+      const phase = PHASE_LABELS[res.phase] ?? res.phase;
+      toast(res.alive ? `${phase}: задача ещё выполняется.` : `${phase}: продолжаю с места остановки.`, "ok");
     } catch (e) {
       toast(fmtErr(e), "err");
+    }
+  }
+
+  async function retryRun(id: string) {
+    setRetrying(id);
+    try {
+      const res = await api.retryRun(id);
+      setSelectedRun(res.run_id);
+      refreshRuns();
+      refreshCurrent();
+      toast(`${PHASE_LABELS[res.phase] ?? res.phase}: перезапущено.`, "ok");
+    } catch (e) {
+      toast(fmtErr(e), "err");
+    } finally {
+      setRetrying(null);
     }
   }
 
@@ -181,7 +199,7 @@ export default function ScansPage() {
             <Button variant="ghost" onClick={() => start("clap-audio")} title="CLAP-аудио: backfill звуковых эмбеддингов для треков, которые уже прошли Sonic">
               <Sparkles className="w-4 h-4" /> CLAP аудио
             </Button>
-            <Button variant="ghost" onClick={resumeAnalysis} title="Продолжить анализ с места остановки">
+            <Button variant="ghost" onClick={resumeTask} title="Продолжить последнюю прерванную задачу (CLAP/Сонар/Sonic/тексты)">
               <Play className="w-4 h-4" /> Продолжить
             </Button>
             <Button variant="ghost" onClick={() => start("lyrics")}>
@@ -193,7 +211,7 @@ export default function ScansPage() {
             <Button variant="ghost" onClick={() => start("smart")}>
               <Sparkles className="w-4 h-4" /> Умные плейлисты
             </Button>
-            <Button variant="ghost" onClick={() => start("sonar")} title="Снять аудио-отпечатки (+500 треков без печатей)">
+            <Button variant="ghost" onClick={() => start("sonar")} title="Снять аудио-отпечатки: вся библиотека пачками, с автопродолжением">
               <AudioWaveform className="w-4 h-4" /> Сонар
             </Button>
             <Button variant="ghost" onClick={purge} title="Удалить завершённые задачи и логи">
@@ -297,6 +315,17 @@ export default function ScansPage() {
                           >
                             <XCircle className="w-3 h-3" />
                             {cancelling === r.id ? "отмена…" : "отменить"}
+                          </button>
+                        )}
+                        {r.status === "failure" && isAdmin && (
+                          <button
+                            className="kuma-pill hover:text-text ml-2"
+                            onClick={() => retryRun(r.id)}
+                            disabled={retrying === r.id}
+                            title="Запустить эту же задачу с теми же параметрами и продолжить с места остановки"
+                          >
+                            <Play className="w-3 h-3" />
+                            {retrying === r.id ? "запуск…" : "продолжить"}
                           </button>
                         )}
                       </td>

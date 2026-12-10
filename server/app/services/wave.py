@@ -774,7 +774,8 @@ def session_drift(db, recent_events: list[dict] | None,
 
     recent_events — в хронологическом порядке (как шлёт клиент).
     - 3/5/7 скипов подряд в хвосте -> mild/moderate/strong (энергия/темп вниз).
-    - 3+ скипа жанра -> временный бан жанра НА ЭТОТ ЗАПРОС (в БД не пишем).
+    - 3+ скипа жанра -> временный бан жанра НА ЭТОТ ЗАПРОС (в БД не пишем);
+      2 скипа подряд — «живая реакция», жанр давится сразу.
     - скипнутые треки -> исключить из кандидатов НА ЭТОТ ЗАПРОС.
     Постоянные счётчики (3 скипа ever -> автодизлайк) не трогаем.
     """
@@ -2959,7 +2960,8 @@ def select_diverse(ranked: list[dict], n: int, *, artist_cap: int = 2,
                    genre_cap: int | None = None, mood_cap: int | None = None,
                    vec_map: dict[str, dict[str, float]] | None = None,
                    spread_min: float = 0.0,
-                   mmr_lambda: float = 0.0) -> list[dict]:
+                   mmr_lambda: float = 0.0,
+                   used_artists: Counter | None = None) -> list[dict]:
     """Отбор пачки с разнообразием вместо «просто топ по скору».
 
     Скоринг умеет штрафовать повтор артиста/жанра, но штраф — это мягко:
@@ -2982,6 +2984,8 @@ def select_diverse(ranked: list[dict], n: int, *, artist_cap: int = 2,
         это мягкий торг: чуть слабый, но непохожий трек выигрывает у чуть
         сильного дубля. Капы и floor при этом остаются жёсткими рамками —
         MMR выбирает ВНУТРИ них, а не вместо них.
+      * used_artists — счётчики артистов из уже выданного хвоста очереди:
+        кап действует сквозь refill'ы, а не только внутри одной пачки.
 
     ГЛАВНОЕ правило: разнообразие НЕ УХУДШАЕТ пачку. Трек под капом
     пропускается, только если есть альтернатива сопоставимого качества
@@ -3022,7 +3026,10 @@ def select_diverse(ranked: list[dict], n: int, *, artist_cap: int = 2,
 
     chosen: list[dict] = []
     seen: set[int] = set()
-    used_a: Counter = Counter()
+    # used_artists — артисты из уже выданной очереди (сквозь refill'ы).
+    # Без него кап сбрасывался на каждую пачку, и волна крутила одних и тех
+    # же 5-6 артистов, даже когда пользователь просил «незнакомое».
+    used_a: Counter = Counter(used_artists or {})
     used_g: Counter = Counter()
     used_m: Counter = Counter()
     chosen_vecs: list[dict[str, float]] = []
@@ -3817,6 +3824,57 @@ def reason_code_for(reason: Any) -> str:
     return "explore"
 
 
+def recent_artist_counts(db, queue: list[str] | None = None,
+                         current_track_id: str | None = None,
+                         recent_events: list[dict] | None = None,
+                         window: int = 20) -> Counter:
+    """Артисты из хвоста очереди и последних событий — для капа между пачками.
+
+    Кап внутри select_diverse живет только одну выдачу; без этого счётчика
+    волна при refill'ах по 5-10 треков возвращала одних и тех же 5-6 артистов.
+    Берём только хвост: вся история на 200 треков вычеркнула бы пол-библиотеки.
+    Артиста берём из события (если клиент шлёт artist_name), иначе резолвим
+    track_id по БД — как session_drift. Скипы не считаем: они штрафуются дрейфом.
+    """
+    from app.db.models import Track
+
+    counts: Counter = Counter()
+    window = max(1, min(int(window or 20), 100))
+    try:
+        ids = list(_resolve_ids(db, list(queue or [])[-window:]))
+        if current_track_id:
+            ids += list(_resolve_ids(db, [current_track_id]))
+        if ids:
+            for (an,) in db.query(Track.artist_name).filter(Track.id.in_(ids)).all():
+                if an and str(an).strip():
+                    counts[str(an)] += 1
+    except Exception:
+        pass
+    try:
+        from app.services.track_resolve import get_track as _get_track
+
+        pos_acts = {"play", "complete", "replay", "like", "seek_back"}
+        tail = list(recent_events or [])[-window:]
+        for e in tail:
+            if not isinstance(e, dict):
+                continue
+            if str(e.get("action") or "") not in pos_acts:
+                continue
+            an = str(e.get("artist_name") or "").strip()
+            if not an:
+                raw = str(e.get("track_id") or "").strip()
+                # Резолвим по одному: batch-резолв теряет «неизвестные» id,
+                # и zip(raw, resolved) сдвигает соответствия.
+                t = _get_track(db, raw) if raw else None
+                if t is not None and t.artist_name:
+                    an = str(t.artist_name).strip()
+            if an:
+                counts[an] += 1
+    except Exception:
+        pass  # queue-сигнал уже посчитан — терять его из-за битых событий не надо
+    return counts
+
+
 def wave_continue(db, user_id: str, queue: list[str] | None = None,
                   current_track_id: str | None = None, count: int = 20,
                   settings: dict | None = None,
@@ -3916,6 +3974,9 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     if current_track_id:
         played.update(_resolve_ids(db, [current_track_id]))
 
+    # Кап артиста сквозь refill'ы: хвост очереди + свежие события клиентов.
+    recent_artists = recent_artist_counts(db, queue, current_track_id, recent_events)
+
     seeds = select_seeds(db, user_id,
                          characteristic=settings.get('characteristic'),
                          limit=_seed_limit)
@@ -3924,6 +3985,14 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     # доигрывалась, и волна возвращалась к сидам вкуса («быстро и мощно»
     # вместо «как у Bodies»). Якорь идёт первым сидом.
     _radio_anchor = _radio_seed_anchor(db, user_id)
+    # Якорь «В стиле: …» живёт 12 часов и может перебить смену пилюли:
+    # пользователь выбрал «незнакомое», а пул всё равно строится вокруг
+    # старого трека/артиста. Явная смена characteristic/base_seed снимает
+    # якорь на этот запрос (и на последующие — пока не будет нового радио).
+    if _radio_anchor and settings_changed and any(
+        k in changed_settings for k in ('characteristic', 'base_seed')
+    ):
+        _radio_anchor = None
     if _radio_anchor and _radio_anchor not in played:
         seeds = ([_radio_anchor] +
                  [s for s in seeds if s != _radio_anchor])[:_seed_limit]
@@ -4789,6 +4858,10 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     top = select_diverse(ranked, eff_count, artist_cap=_a_cap,
                          genre_cap=_g_cap, mood_cap=_m_cap,
                          vec_map=_vecs_own, spread_min=_spread,
+                         used_artists=(recent_artists
+                                       if _tun_int(_sel_tun, 'character',
+                                                   'wave_cross_batch_cap', 1)
+                                       else None),
                          mmr_lambda=_tun_float(_sel_tun, 'playlists',
                                                'mmr_lambda', 0.1))
     _wtm.mark("select")

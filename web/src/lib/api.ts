@@ -599,14 +599,18 @@ export const api = {
   startClusters: () => http<{ queued: boolean; run_id: string }>(`/api/scan/clusters`, { method: "POST" }),
   startCollab: () => http<{ queued: boolean; run_id: string }>(`/api/scan/collab`, { method: "POST" }),
   startSmart: () => http<{ queued: boolean; run_id: string }>(`/api/scan/smart`, { method: "POST" }),
-  startClap: () => http<{ queued: boolean; run_id: string }>(`/api/scan/clap`, { method: "POST" }),
-  startClapAudio: () => http<{ queued: boolean; run_id: string }>(`/api/scan/clap-audio`, { method: "POST" }),
+  startClap: (limit = 0) => http<{ queued: boolean; run_id: string; limit: number }>(`/api/scan/clap${limit ? `?limit=${limit}` : ""}`, { method: "POST" }),
+  startClapAudio: (limit = 0) => http<{ queued: boolean; run_id: string; limit: number }>(`/api/scan/clap-audio${limit ? `?limit=${limit}` : ""}`, { method: "POST" }),
+  resumeScan: () =>
+    http<{ queued: boolean; alive?: boolean; run_id: string; phase: string; resumed_from?: string }>(`/api/scan/resume`, { method: "POST" }),
+  retryRun: (id: string) =>
+    http<{ queued: boolean; run_id: string; phase: string; retried_from: string }>(`/api/scan/runs/${id}/retry`, { method: "POST" }),
   clapSelftest: () =>
     http<ClapSelftest>(`/api/analysis/clap-selftest`, { method: "POST", body: "{}" }),
   sonarStatus: () =>
     http<{ ok: boolean; enabled: boolean; coverage: { tracks_total: number; fingerprinted: number; hashes_total: number; coverage_pct: number } }>(`/api/sonar/`),
-  sonarEnroll: (limit = 500, force = false) =>
-    http<{ queued: boolean; run_id: string }>(`/api/sonar/enroll?limit=${limit}${force ? "&force=true" : ""}`, { method: "POST" }),
+  sonarEnroll: (limit = 0, force = false) =>
+    http<{ queued: boolean; run_id: string; limit?: number }>(`/api/sonar/enroll?limit=${limit}${force ? "&force=true" : ""}`, { method: "POST" }),
   sonarDuplicates: (min_shared = 25) =>
     http<{ ok: boolean; groups: { track_a: string; track_b: string; shared: number }[] }>(`/api/sonar/duplicates?min_shared=${min_shared}`),
   sonarEnrich: () =>

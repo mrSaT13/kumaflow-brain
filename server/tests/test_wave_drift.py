@@ -90,9 +90,12 @@ def test_temp_genre_ban_and_skip_ids():
         d = _wave.session_drift(db, [_ev("dr1"), _ev("dr2"), _ev("dr3")])
         assert d["temp_banned_genres"] == ["rock"]
         assert len(d["skip_ids"]) == 3
-        # 2 скипа жанра — бана нет
+        # 2 скипа подряд — «живая реакция»: жанр уже давим на этот запрос.
         d2 = _wave.session_drift(db, [_ev("dr1"), _ev("dr2")])
-        assert d2["temp_banned_genres"] == []
+        assert d2["temp_banned_genres"] == ["rock"]
+        # Один скип — бана нет: порог 3 (или 2 подряд для живой реакции).
+        d3 = _wave.session_drift(db, [_ev("dr1")])
+        assert d3["temp_banned_genres"] == []
     finally:
         db.close()
 

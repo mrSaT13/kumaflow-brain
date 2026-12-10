@@ -128,6 +128,10 @@ const GROUPS: { id: string; title: string; desc: string; fields: F[] }[] = [
       { key: "mood_profile_weight", label: "Вес mood-профиля", hint: "твой звук за 30 дней; пилюля побеждает", kind: "float" },
       { key: "era_weight", label: "Вес эпохи", hint: "бонус за любимое десятилетие", kind: "float" },
       { key: "depth", label: "Хиты ↔ дип-каты", hint: "+1 хиты, −1 редкое, 0 нейтрально", kind: "float" },
+      { key: "wave_artist_cap", label: "Кап артиста в пачке", kind: "int" },
+      { key: "wave_cross_batch_cap", label: "Кап артиста между пачками", hint: "1 — артист из хвоста очереди не вернётся при следующей дозаправке", kind: "int" },
+      { key: "wave_genre_cap", label: "Кап жанра в пачке", hint: "0 = половина пачки", kind: "int" },
+      { key: "wave_mood_cap", label: "Кап настроения в пачке", hint: "0 = выключен", kind: "int" },
     ],
   },
   {

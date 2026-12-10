@@ -227,6 +227,24 @@ def _tick_once() -> None:
                 db.rollback()
             except Exception:
                 pass
+        # Бэкфиллы пачками (CLAP/Сонар): умершую пачку ставим заново, чтобы
+        # 86k треков обрабатывались без «нажми кнопку ещё раз».
+        try:
+            _watchdog_backfills(db, now)
+        except Exception as e:
+            logger.warning("backfill watchdog failed: {}", e)
+            try:
+                db.rollback()
+            except Exception:
+                pass
+        try:
+            _watchdog_orphans(db, now)
+        except Exception as e:
+            logger.warning("orphan watchdog failed: {}", e)
+            try:
+                db.rollback()
+            except Exception:
+                pass
         _write_heartbeat(None)
 
 
@@ -364,6 +382,74 @@ def _watchdog_analysis(db, now) -> None:
 
     _enqueue(_t.sonic_analysis, new_id, job_timeout=_jt)
     logger.info("analysis watchdog: перезапустил остаток {} (прошлый {})", remaining, str(latest.id)[:8])
+
+
+def _phase_kwargs(base: dict, saved: dict) -> dict:
+    """Базовые kwargs + сохранённые у рана (только известные ключи)."""
+    kw = dict(base or {})
+    for k in list(kw.keys()):
+        if k in (saved or {}):
+            kw[k] = saved[k]
+    return kw
+
+
+def _watchdog_backfills(db, now) -> None:
+    """Умершую пачку CLAP/CLAP-audio/Сонара перезапускаем сами.
+
+    RQ убивает job по job_timeout жёстко (без except) — пачка обрывается,
+    run остаётся running, и scan_runs.chain_run уже не встанет. Здесь
+    ставим следующую пачку с теми же limit/force, что были у рана.
+    """
+    from app.db.models import ScanRun
+    from app.services import scan_runs as _sr
+    from app.workers import tasks as _t
+
+    specs = {
+        "clap": (_t.clap_embed, 3600, {"limit": _t.CLAP_TEXT_CHUNK}),
+        "clap_audio": (_t.clap_embed_audio, 7200, {"limit": _t.CLAP_AUDIO_CHUNK}),
+        "sonar": (_t.sonar_enroll, 7200, {"limit": _t.SONAR_CHUNK, "force": False}),
+    }
+    rows = (
+        db.query(ScanRun)
+        .filter(ScanRun.phase.in_(list(specs.keys())), ScanRun.status == "running")
+        .order_by(ScanRun.started_at.desc())
+        .all()
+    )
+    for r in rows:
+        reason = _sr.stale_reason(db, r, now=now)
+        if not reason:
+            continue
+        fn, timeout, base = specs[r.phase]
+        kw = _phase_kwargs(base, _sr.kwargs_of(r))
+        # force на перезапуске бессмыслен: force-пачка всегда берёт первые N
+        # треков заново, и сторож крутил бы один и тот же кусок библиотеки.
+        if r.phase == "sonar":
+            kw["force"] = False
+        _sr.mark_stale(db, r, reason)
+        db.commit()
+        new_id = _sr.chain_run(str(r.id), r.phase, fn, job_timeout=timeout,
+                               kwargs=kw, note="Сторож:")
+        if new_id:
+            logger.info("watchdog {}: перезапустил пачку (run {})", r.phase, new_id[:8])
+        else:
+            logger.warning("watchdog {}: пачку перезапустить не удалось (run {})",
+                           r.phase, str(r.id)[:8])
+
+
+def _watchdog_orphans(db, now) -> None:
+    """Остальные фазы: мёртвый running/queued просто закрываем.
+
+    У них нет цепочки пачек (library/reconcile/clusters/lyrics...), поэтому
+    автоперезапуск мог бы запустить полный проход заново. Достаточно снять
+    вечный running: кнопка запуска перестанет упираться в 409.
+    """
+    from app.services import scan_runs as _sr
+
+    n = _sr.recover_stale(db, exclude=("analysis", "clap", "clap_audio", "sonar"),
+                          now=now)
+    if n:
+        db.commit()
+        logger.info("watchdog: закрыл {} зависших run", n)
 
 
 def main() -> int:
