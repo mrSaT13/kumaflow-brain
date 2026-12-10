@@ -1060,6 +1060,21 @@ def whoami(request: Request, db: Session = Depends(get_db)):
     total = _tokens.count_tokens(db)
     locked = bool(env_token) or total > 0
     bootstrap_required = _bootstrap.is_open_mode(db)
+    if bootstrap_required:
+        # Если код истёк/потерялся (например, удалили последний токен),
+        # whoami создаст новый и напечатает его в лог. Иначе UI просил бы код,
+        # которого нигде нет.
+        try:
+            import logging as _logging
+
+            _code = _bootstrap.ensure_code(db)
+            if _code:
+                _logging.getLogger("kumaflow").warning(
+                    "BOOTSTRAP CODE: %s — введите его в веб (действует %s мин)",
+                    _code, _bootstrap.TTL_MINUTES,
+                )
+        except Exception:
+            pass
     got = ""
     try:
         auth = request.headers.get("authorization") or ""
