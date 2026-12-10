@@ -16,7 +16,7 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 [![Python 3.11](https://img.shields.io/badge/python-3.11-blue?logo=python)](server/)
 [![Next.js 14](https://img.shields.io/badge/Next.js-14-black?logo=next.js)](web/)
-[![Version](https://img.shields.io/badge/version-0.3.94-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.3.95-blue)](CHANGELOG.md)
 
 [🚀 Quick start](#-quick-start-in-5-minutes) · [✨ Features](#-features) · [🧪 Heavy features](#-heavy-features) · [📸 Screenshots](#-screenshots) · [🏗 Architecture](#-architecture) · [📖 API](#-api) · [🛠 Development](#-local-development)
 
@@ -154,9 +154,13 @@ git clone https://github.com/mrSaT13/kumaflow-brain.git kumaflow && cd kumaflow
 nano docker-compose.yml   # replace all CHANGE_ME_*: Postgres password, BRAIN_API_TOKEN (openssl rand -hex 32), Navidrome URL
 docker compose pull && docker compose up -d
 curl -s http://localhost:8000/api/health   # {"status":"ok"}
+# If BRAIN_API_TOKEN is empty, the first-login code is printed in the log:
+docker compose logs backend | grep BOOTSTRAP
 ```
 
 Open: web — `http://<server>:3000` · API — `http://<server>:8000/api/health` · docs — `http://<server>:8000/api/docs`.
+
+On first run without a token, the web asks for the one-time code from the log and creates an admin token for the browser. Existing installs with a token never see this step.
 
 Upgrading to a new version uses the same two commands: `docker compose pull && docker compose up -d`.
 

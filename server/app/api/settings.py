@@ -796,11 +796,42 @@ def put_security(payload: dict, db: Session = Depends(get_db)):
     return {"ok": True, "lan_admin_enabled": bool(val.get("lan_admin_enabled", False))}
 
 
+@router.post("/bootstrap")
+def bootstrap(payload: dict, request: Request, db: Session = Depends(get_db)):
+    """Обмен одноразового кода первого запуска на admin-токен.
+
+    Пока в системе нет ни одного токена, обычные bootstrap-эндпоинты требуют
+    код из лога backend. Веб вводит его один раз здесь и дальше ходит обычным
+    Bearer-токеном, как раньше.
+    """
+    from app.services import api_tokens as _tokens
+    from app.services import bootstrap as _bootstrap
+    from app.services import rate_limit as _rate
+
+    if not _bootstrap.is_open_mode(db):
+        raise HTTPException(400, "Bootstrap уже завершён: в системе есть токен или задан BRAIN_API_TOKEN")
+    allowed, wait = _rate.hit(f"bootstrap:{_rate.client_ip(request)}", 10, 300)
+    if not allowed:
+        raise HTTPException(429, f"Слишком много попыток. Повторите через {wait} c")
+    code = str((payload or {}).get("code") or "")
+    if not _bootstrap.verify_code(db, code):
+        raise HTTPException(
+            403,
+            "Неверный или просроченный код. Возьмите свежий в логе backend "
+            "(docker compose logs backend | grep BOOTSTRAP); если код истёк — "
+            "перезапустите backend.",
+        )
+    created = _tokens.create_token(db, None, "web bootstrap", ["admin"])
+    _bootstrap.clear_code(db)
+    return {"ok": True, **created}
+
+
 @router.get("/tokens/meta")
 def tokens_meta(db: Session = Depends(get_db)):
     """Мета для UI: скоупы, пресеты, задан ли env-токен, сколько токенов."""
     from app.core.config import get_settings as _gs
     from app.services import api_tokens as _tokens
+    from app.services import bootstrap as _bootstrap
 
     return {
         "scopes": dict(_tokens.SCOPES),
@@ -808,6 +839,7 @@ def tokens_meta(db: Session = Depends(get_db)):
                     for k, v in _tokens.PRESETS.items()},
         "env_token_configured": bool((_gs().brain_api_token or "").strip()),
         "count": _tokens.count_tokens(db),
+        "bootstrap_required": _bootstrap.is_open_mode(db),
     }
 
 
@@ -878,34 +910,23 @@ def _subsonic_auth_params(user: str, password: str) -> dict:
 # Ограничитель попыток входа: POST /api/settings/login открыт по необходимости
 # (иначе некуда войти), но он обменивает пароль Navidrome на API-токен, а у
 # админа Navidrome этот токен — admin. Без ограничения перебор паролей через
-# мозг равносилен получению админа. Счётчик в памяти процесса: достаточно, чтобы
-# закрыть тупой перебор; при нескольких воркерах лишние попытки всё равно
-# упираются в Navidrome.
-_LOGIN_ATTEMPTS: dict[str, list[float]] = {}
+# мозг равносилен получению админа. Счётчик теперь общий (Redis): при двух
+# воркерах попытки не удваиваются, рестарт его не сбрасывает.
 _LOGIN_MAX_ATTEMPTS = 10
 _LOGIN_WINDOW_SEC = 300.0
 
 
-def _enforce_login_rate_limit(request: Request) -> None:
-    import time as _time
-
+def _enforce_login_rate_limit(request: Request, username: str = "") -> None:
     from fastapi import HTTPException
 
-    try:
-        peer = request.client.host if request.client else "unknown"
-    except Exception:
-        peer = "unknown"
-    now = _time.time()
-    hits = [t for t in _LOGIN_ATTEMPTS.get(peer, []) if now - t < _LOGIN_WINDOW_SEC]
-    if len(hits) >= _LOGIN_MAX_ATTEMPTS:
-        wait = int(_LOGIN_WINDOW_SEC - (now - hits[0])) + 1
+    from app.services import rate_limit as _rate
+
+    # Ключ включает логин: чужие неудачные попытки не блокируют вход всем.
+    login = str(username or "").strip().lower()[:64] or "-"
+    key = f"login:{_rate.client_ip(request)}:{login}"
+    allowed, wait = _rate.hit(key, int(_LOGIN_MAX_ATTEMPTS), int(_LOGIN_WINDOW_SEC))
+    if not allowed:
         raise HTTPException(429, f"Слишком много попыток входа. Повторите через {wait} c")
-    hits.append(now)
-    _LOGIN_ATTEMPTS[peer] = hits
-    # Периодически чистим протухшие записи, чтобы словарь не рос бесконечно.
-    if len(_LOGIN_ATTEMPTS) > 256:
-        for k in [k for k, v in _LOGIN_ATTEMPTS.items() if not any(now - t < _LOGIN_WINDOW_SEC for t in v)]:
-            _LOGIN_ATTEMPTS.pop(k, None)
 
 
 async def _navidrome_check(url: str, username: str, password: str) -> dict:
@@ -959,7 +980,6 @@ async def login(payload: dict, request: Request, db: Session = Depends(get_db)):
     Эндпоинт открыт (иначе не было бы входа), поэтому ограничен по частоте:
     без этого перебор паролей Navidrome через мозг = получение admin-токена.
     """
-    _enforce_login_rate_limit(request)
     import uuid as _uuid
 
     from app.db.models import MediaUser
@@ -970,6 +990,7 @@ async def login(payload: dict, request: Request, db: Session = Depends(get_db)):
     password = str((payload or {}).get("password") or "")
     device = str((payload or {}).get("device") or "web").strip()[:64] or "web"
     remember = bool((payload or {}).get("remember", False))
+    _enforce_login_rate_limit(request, username)
     if not username or not password:
         return {"ok": False, "error": "Укажите логин и пароль"}
     try:
@@ -1033,10 +1054,12 @@ def whoami(request: Request, db: Session = Depends(get_db)):
     """
     from app.core.config import get_settings as _gs
     from app.services import api_tokens as _tokens
+    from app.services import bootstrap as _bootstrap
 
     env_token = (_gs().brain_api_token or "").strip()
     total = _tokens.count_tokens(db)
     locked = bool(env_token) or total > 0
+    bootstrap_required = _bootstrap.is_open_mode(db)
     got = ""
     try:
         auth = request.headers.get("authorization") or ""
@@ -1049,13 +1072,15 @@ def whoami(request: Request, db: Session = Depends(get_db)):
     if got and env_token and _hmac.compare_digest(got, env_token):
         return {"ok": True, "logged_in": True, "is_admin": True,
                 "owner_user_id": None, "prefix": "env",
-                "locked": True, "tokens_exist": total > 0, "env_configured": True}
+                "locked": True, "tokens_exist": total > 0, "env_configured": True,
+                "bootstrap_required": False}
     info = _tokens.verify(db, got) if got else None
     if info is None:
         return {"ok": True, "logged_in": False, "is_admin": False,
                 "owner_user_id": None, "prefix": "",
                 "locked": locked, "tokens_exist": total > 0,
-                "env_configured": bool(env_token)}
+                "env_configured": bool(env_token),
+                "bootstrap_required": bootstrap_required}
     prefix = ""
     try:
         from app.db.models import ApiToken
@@ -1067,7 +1092,8 @@ def whoami(request: Request, db: Session = Depends(get_db)):
     return {"ok": True, "logged_in": True, "is_admin": bool(info.get("is_admin")),
             "owner_user_id": info.get("owner_user_id"), "prefix": prefix,
             "locked": locked, "tokens_exist": total > 0,
-            "env_configured": bool(env_token)}
+            "env_configured": bool(env_token),
+            "bootstrap_required": bootstrap_required}
 
 
 # ---------------------------------------------------------------------------

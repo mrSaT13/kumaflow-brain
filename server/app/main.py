@@ -63,6 +63,27 @@ async def lifespan(app: FastAPI):
             "Для доступа извне задай токен: openssl rand -hex 32."
         )
     init_db()
+    # Первый запуск: одноразовый код в лог. Пока есть токен/env-токен или
+    # включено «доверять LAN», код не создаётся и поведение прежнее.
+    try:
+        import logging as _logging
+
+        from app.db.database import session_scope as _scope
+        from app.services import bootstrap as _bootstrap
+
+        with _scope() as _db:
+            _code = _bootstrap.ensure_code(_db)
+        if _code:
+            _logging.getLogger("kumaflow").warning(
+                "BOOTSTRAP CODE: %s — введите его в веб (действует %s мин). "
+                "Если код истёк — перезапустите backend.",
+                _code, _bootstrap.TTL_MINUTES,
+            )
+    except Exception:
+        import logging as _logging
+
+        _logging.getLogger("kumaflow").warning(
+            "bootstrap: не удалось подготовить одноразовый код", exc_info=True)
     # Web-saved DB pool overrides survive restarts and are shared by workers.
     try:
         from app.db.database import sync_pool_settings_from_db
@@ -130,10 +151,10 @@ def create_app() -> FastAPI:
         openapi_url="/api/openapi.json",
     )
 
-    # CORS_ORIGINS из env — для явных адресов (см. docker-compose.yml).
-    # Плюс автоматически разрешаем origins из частных подсетей (RFC 1918),
-    # чтобы веб, открытый по LAN-IP сервера (http://192.168.x.x:3000),
-    # мог ходить в backend напрямую без правок конфига.
+    # CORS_ORIGINS из env — явный whitelist для браузеров. Автоматический
+    # regex на все RFC1918 оставлен только для dev или явного
+    # CORS_ALLOW_LAN_REGEX=1: в prod он позволял любому локальному сайту
+    # ходить в API. Нативные клиенты (PC/мобильный/пульт) CORS не используют.
     _LAN_ORIGIN_REGEX = (
         r"https?://(localhost|127\.0\.0\.1"
         r"|192\.168\.\d{1,3}\.\d{1,3}"
@@ -141,11 +162,16 @@ def create_app() -> FastAPI:
         r"|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}"
         r"|host\.docker\.internal)(:\d+)?"
     )
+    _origins = [o for o in (settings.cors_origins or []) if "CHANGE_ME" not in o]
+    _lan_regex = _LAN_ORIGIN_REGEX if (
+        settings.cors_allow_lan_regex or settings.env != "prod"
+    ) else None
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=settings.cors_origins,
-        allow_origin_regex=_LAN_ORIGIN_REGEX,
-        allow_credentials=True,
+        allow_origins=_origins,
+        allow_origin_regex=_lan_regex,
+        # Bearer-токен ходит в заголовке, cookie-аутентификации нет.
+        allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
     )

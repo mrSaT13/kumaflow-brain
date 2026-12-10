@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "KumaFlow Brain"
-    app_version: str = "0.3.94"
+    app_version: str = "0.3.95"
     env: Literal["dev", "prod"] = "dev"
     log_level: str = "INFO"
     # Часовой пояс «домашнего» времени: границы суток для daily-плейлистов,
@@ -31,6 +31,9 @@ class Settings(BaseSettings):
     api_host: str = "0.0.0.0"
     api_port: int = 8000
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:3000"])
+    # Разрешать CORS-запросы с любого RFC1918-адреса. В prod по умолчанию
+    # выключено: должен быть явный whitelist в CORS_ORIGINS.
+    cors_allow_lan_regex: bool = False
 
     postgres_host: str = "localhost"
     postgres_port: int = 5432
