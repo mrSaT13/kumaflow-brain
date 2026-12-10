@@ -188,6 +188,13 @@ def _tick_once() -> None:
                         _ql.ask_ai(db, limit=10)
                     except Exception:
                         pass
+                elif kind == "query_clap":
+                    # Фон: CLAP+LLM комитет разбирает промахи пакетом и кладёт
+                    # доказательства в ai_suggestions. Онлайн-резолвер не зовём.
+                    from app.workers import tasks as _t
+
+                    enqueue_light(_t.query_clap_job, limit=12, train=True,
+                                  job_timeout=1800)
                 elif kind == "year_summary":
                     # За неделю до Нового года — черновик, в первые дни января —
                     # финал за завершившийся год. Остальные дни — no-op.
