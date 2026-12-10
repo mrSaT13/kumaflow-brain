@@ -146,6 +146,14 @@ def _tick_once() -> None:
                         _gc()
                     except Exception:
                         pass
+                elif kind == "generated_gc":
+                    try:
+                        from app.services.playlist_retention import (AI_GENERATED_KEEP,
+                                                                     prune_old_ai_generated)
+
+                        prune_old_ai_generated(db, keep=AI_GENERATED_KEEP)
+                    except Exception:
+                        pass
                 elif kind == "auto_tune":
                     from app.workers import tasks as _t
 

@@ -96,6 +96,7 @@ def _to_dict(p: Playlist, db: Session, owners: dict[str, str] | None = None) -> 
         "in_navidrome": bool(p.external_id),
         "is_public": p.is_public,
         "is_auto_generated": p.is_auto_generated,
+        "generated_playlist_type": p.generated_playlist_type,
         "generated_for_date": (
             p.generated_for_date.isoformat() if p.generated_for_date else None
         ),
@@ -596,6 +597,7 @@ def ai_generate(payload: dict, request: Request, db: Session = Depends(get_db)):
         # (updatePlaylist.comment), где его видят сторонние клиенты.
         comment=(_comment[:1000] or None),
         is_auto_generated=False,
+        generated_playlist_type="ai",
         generated_for_date=None,
     )
     db.add(p)
@@ -615,8 +617,22 @@ def ai_generate(payload: dict, request: Request, db: Session = Depends(get_db)):
     db.commit()
     # ИИ-микс тоже уезжает в Navidrome за общим тумблером (как daily/my-wave/weekly)
     push = _auto_push(db, str(p.id))
+    try:
+        from app.services.playlist_retention import (AI_GENERATED_KEEP,
+                                                     prune_old_ai_generated)
+
+        retention = prune_old_ai_generated(
+            db, server_id=server.id, owner_id=p.owner_user_id,
+            keep=AI_GENERATED_KEEP,
+        )
+    except Exception as e:  # noqa: BLE001
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        retention = {"error": str(e)[:200]}
     return {"playlist_id": str(p.id), "name": p.name, "comment": p.comment, "tracks": len(ids), "from_fallback": res.get("from_fallback"), "ids": ids,
-            "pushed": bool(push.get("ok")), "push": push}
+            "pushed": bool(push.get("ok")), "push": push, "retention": retention}
 
 
 @router.post("/{playlist_id}/export")
