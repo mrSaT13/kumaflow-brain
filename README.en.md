@@ -16,7 +16,7 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 [![Python 3.11](https://img.shields.io/badge/python-3.11-blue?logo=python)](server/)
 [![Next.js 14](https://img.shields.io/badge/Next.js-14-black?logo=next.js)](web/)
-[![Version](https://img.shields.io/badge/version-0.3.96-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.3.97-blue)](CHANGELOG.md)
 
 [🚀 Quick start](#-quick-start-in-5-minutes) · [✨ Features](#-features) · [🧪 Heavy features](#-heavy-features) · [📸 Screenshots](#-screenshots) · [🏗 Architecture](#-architecture) · [📖 API](#-api) · [🛠 Development](#-local-development)
 
