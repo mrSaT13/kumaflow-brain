@@ -21,6 +21,8 @@ from sqlalchemy import inspect, text
 COLUMNS: list[tuple[str, str, str]] = [
     # Пояснение к плейлисту (ИИ/шаблонное), выгружается в Navidrome.
     ("playlists", "comment", "TEXT"),
+    # Generated playlist provenance for safe retention (e.g. type='ai').
+    ("playlists", "generated_playlist_type", "VARCHAR(32)"),
     # Наблюдаемость крона: что с последним запуском.
     ("cron_jobs", "last_status", "VARCHAR(16)"),
     ("cron_jobs", "last_error", "TEXT"),

@@ -240,6 +240,7 @@ class Playlist(Base):
     comment: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     is_public: Mapped[bool] = mapped_column(Boolean, default=False)
     is_auto_generated: Mapped[bool] = mapped_column(Boolean, default=False)
+    generated_playlist_type: Mapped[Optional[str]] = mapped_column(String(32), nullable=True, index=True)
     generated_for_date: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
