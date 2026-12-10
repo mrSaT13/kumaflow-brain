@@ -4,6 +4,7 @@ import { MobileShell } from "@/components/MobileShell";
 import { ToastProvider } from "@/components/toasts";
 import LoginGate from "@/components/LoginGate";
 import PwaRegister from "@/components/PwaRegister";
+import { I18nProvider } from "@/lib/i18n";
 
 export const metadata: Metadata = {
   title: "KumaFlow Brain",
@@ -36,10 +37,12 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           }}
         />
         <ToastProvider>
-          <LoginGate>
-            <PwaRegister />
-            <MobileShell>{children}</MobileShell>
-          </LoginGate>
+          <I18nProvider>
+            <LoginGate>
+              <PwaRegister />
+              <MobileShell>{children}</MobileShell>
+            </LoginGate>
+          </I18nProvider>
         </ToastProvider>
       </body>
     </html>

@@ -29,6 +29,8 @@ from app.api import (
     sonar,
     library_sync,
     resolve,
+    i18n as i18n_api,
+    year as year_api,
 )
 from app.core.config import get_settings
 from app.core.logging import configure_logging
@@ -259,6 +261,10 @@ def create_app() -> FastAPI:
     app.include_router(devices.router, prefix="/api/me/devices", tags=["devices"])
     app.include_router(devices.tokens_router, prefix="/api/me/tokens", tags=["devices"])
     app.include_router(resolve.router, prefix="/api/resolve", tags=["resolve"])
+    app.include_router(i18n_api.public_router, prefix="/api/i18n", tags=["i18n"])
+    app.include_router(i18n_api.router, prefix="/api/i18n", tags=["i18n"])
+    app.include_router(year_api.router, prefix="/api/me/year", tags=["year"])
+    app.include_router(year_api.admin_router, prefix="/api/year", tags=["year"])
 
     return app
 

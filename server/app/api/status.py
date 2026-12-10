@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy.orm import Session
 
 from app.core.auth import require_admin
@@ -42,16 +42,16 @@ def version() -> dict:
 
 
 @router.get("/updates")
-def updates() -> dict:
-    """О программе: своя версия + чейнджлог из CHANGELOG.md."""
+def updates(request: Request) -> dict:
+    """«Сервер»: своя версия + чейнджлог (GitHub raw, фолбек — локальный файл)."""
     from app.services import updates as _up
 
     return {"ok": True, "current": _up.current_version(),
-            "changelog": _up.local_changelog()}
+            **_up.changelog()}
 
 
 @router.post("/updates/check")
-def updates_check() -> dict:
+def updates_check(request: Request) -> dict:
     """Ручная проверка обновлений с GitHub (кнопка в О программе).
 
     Та же проверка, что ежедневный крон: есть новее — уведомит
@@ -64,7 +64,10 @@ def updates_check() -> dict:
         res = _up.check_and_notify(db)
     out = {"ok": True, **res}
     if res.get("latest") is None:
-        out["note"] = "GitHub недоступен — попробуй позже"
+        from app.services.i18n import msg as _msg
+
+        out["note"] = _msg(request, "GitHub недоступен — попробуй позже",
+                           "GitHub unavailable — try again later")
     return out
 
 

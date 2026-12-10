@@ -19,6 +19,14 @@ GITHUB_RAW_CONFIG = (
     "https://raw.githubusercontent.com/mrSaT13/kumaflow-brain"
     "/main/server/app/core/config.py"
 )
+# Чейнджлог тоже берём с GitHub: в контейнере нет корня репо, поэтому
+# локальный CHANGELOG.md на сервере — только фолбек, не основной источник.
+GITHUB_RAW_CHANGELOG = (
+    "https://raw.githubusercontent.com/mrSaT13/kumaflow-brain"
+    "/main/CHANGELOG.md"
+)
+CHANGELOG_CACHE_SEC = 600
+_changelog_cache: dict = {"ts": 0.0, "text": "", "source": ""}
 NOTIFIED_KEY = "updates:last_notified"
 FETCH_TIMEOUT_SEC = 15
 
@@ -132,3 +140,36 @@ def local_changelog() -> str:
         return p.read_text(encoding="utf-8") if p.exists() else ""
     except Exception:
         return ""
+
+
+def fetch_changelog(timeout: int = FETCH_TIMEOUT_SEC) -> str:
+    """Текст CHANGELOG.md с GitHub main. Нет сети -> пусто (не валим)."""
+    try:
+        import urllib.request
+
+        req = urllib.request.Request(
+            GITHUB_RAW_CHANGELOG, headers={"User-Agent": "kumaflow-brain"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read(500_000).decode("utf-8", "replace").strip()
+    except Exception:
+        return ""
+
+
+def changelog() -> dict[str, str]:
+    """«Что нового»: GitHub raw с кэшем 10 мин; сеть лежит -> локальный файл.
+
+    Возвращает {"changelog": str, "changelog_source": "github"|"local"|""}.
+    """
+    import time as _time
+
+    cached = _changelog_cache
+    if cached["text"] and (_time.monotonic() - cached["ts"]) < CHANGELOG_CACHE_SEC:
+        return {"changelog": cached["text"], "changelog_source": cached["source"]}
+
+    text = fetch_changelog()
+    if text:
+        cached.update({"ts": _time.monotonic(), "text": text, "source": "github"})
+        return {"changelog": text, "changelog_source": "github"}
+
+    local = local_changelog()
+    return {"changelog": local, "changelog_source": "local" if local else ""}

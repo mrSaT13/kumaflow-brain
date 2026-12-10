@@ -472,7 +472,7 @@ async function http<T>(path: string, init?: RequestInit & { timeoutMs?: number }
 export const api = {
   health: () => http<{ status: string }>("/api/health"),
   version: () => http<{ name: string; version: string; env?: string; tz?: string; utc_offset_sec?: number; now?: string }>("/api/version"),
-  updates: () => http<{ ok: boolean; current: string; changelog: string }>("/api/updates"),
+  updates: () => http<{ ok: boolean; current: string; changelog: string; changelog_source?: string }>("/api/updates"),
   checkUpdates: () => http<{ ok: boolean; current: string; latest: string | null; update_available: boolean; notified?: boolean; note?: string }>(`/api/updates/check`, { method: "POST" }),
 
   overview: () =>
@@ -1214,6 +1214,30 @@ export const api = {
   resolveDecide: (body: { id?: string; query: string; name?: string; accept: boolean }) =>
     http<{ ok: boolean; status?: string; alias?: string; target?: string }>(
       `/api/resolve/decide`, { method: "POST", body: JSON.stringify(body) }),
+
+  // --- Итоги года ---
+  yearSummary: (year?: number) =>
+    http<YearSummary>(`/api/me/year${year ? `?year=${year}` : ""}`),
+  yearGenerate: (body: { year?: number; lang?: string; draft?: boolean; force?: boolean } = {}) =>
+    http<YearSummary>(`/api/me/year/generate`, {
+      method: "POST", body: JSON.stringify(body),
+    }),
+};
+
+export type YearNumbers = {
+  year: number; plays: number; unique_tracks: number; minutes: number;
+  active_days: number; peak_hour: number | null; hours: number[];
+  top_tracks: { track_id: string; title: string; artist_name?: string | null; plays: number }[];
+  top_artists: { name: string; plays: number }[];
+  top_genres: { name: string; plays: number }[];
+  discoveries: number; top_months: { month: number; plays: number }[];
+  new_likes: number; skips: number; replays: number; completes: number;
+};
+
+export type YearSummary = {
+  ok: boolean; user_id: string; year: number; numbers: YearNumbers;
+  story: string; story_lang: string; model: string; status: string;
+  draft: boolean; generated_at?: string | null;
 };
 
 export type AiSuggestion = {

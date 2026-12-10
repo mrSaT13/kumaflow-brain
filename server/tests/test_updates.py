@@ -34,6 +34,30 @@ def test_check_no_network(monkeypatch):
     assert res["update_available"] is False
 
 
+def test_changelog_prefers_github_and_falls_back(monkeypatch):
+    up._changelog_cache.update({"ts": 0.0, "text": "", "source": ""})
+    monkeypatch.setattr(up, "fetch_changelog", lambda timeout=15: "# 0.3.96\n- новое")
+    first = up.changelog()
+    assert first["changelog_source"] == "github"
+    assert "0.3.96" in first["changelog"]
+
+    # кэш: второй вызов не дёргает сеть
+    def _boom(timeout=15):
+        raise AssertionError("network must not be called twice")
+
+    monkeypatch.setattr(up, "fetch_changelog", _boom)
+    assert up.changelog() == first
+
+    # сеть лежит — локальный CHANGELOG.md
+    up._changelog_cache.update({"ts": 0.0, "text": "", "source": ""})
+    monkeypatch.setattr(up, "fetch_changelog", lambda timeout=15: "")
+    monkeypatch.setattr(up, "local_changelog", lambda: "# 0.3.95\n- старое")
+    fb = up.changelog()
+    assert fb["changelog_source"] == "local"
+    assert "0.3.95" in fb["changelog"]
+    up._changelog_cache.update({"ts": 0.0, "text": "", "source": ""})
+
+
 def test_notify_once_per_version(monkeypatch):
     from app.db.database import SessionLocal, init_db
     from app.db.models import AppSetting, Notification

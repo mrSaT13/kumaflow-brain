@@ -13,6 +13,16 @@ import ApiTokens from "@/components/ApiTokens";
 import YandexImport from "@/components/YandexImport";
 import { useToast, fmtErr } from "@/components/toasts";
 import { api } from "@/lib/api";
+import { useT } from "@/lib/i18n";
+
+// Ключи — русский текст: перевод живёт в web/src/locales, отсутствующий
+// перевод означает «оставить как есть».
+const TAB_LABEL: Record<string, string> = {
+  connections: "Подключения", yandex: "Яндекс", ai: "AI", bridge: "Мост",
+  sync: "Library Sync", tokens: "Токены", auto: "Автоматизация",
+  wave: "Волна", heavy: "Эксперименты", diag: "Диагностика",
+  about: "Сервер",
+};
 
 function Field({ label, value, onChange, placeholder, type = "text" }: { label: string; value: string; onChange: (v: string) => void; placeholder?: string; type?: string }) {
   return (
@@ -106,6 +116,7 @@ function TimezoneCard() {
 }
 
 export default function SettingsPage() {
+  const t = useT();
   const { data, mutate } = useSWR("/api/settings", () => api.settings());
   const { data: media, mutate: mutateMedia } = useSWR("/api/settings/media-server", () => api.getMediaServer());
   const { data: bridge, mutate: mutateBridge } = useSWR("/api/settings/bridge", () => api.getBridge());
@@ -457,18 +468,18 @@ export default function SettingsPage() {
 
   return (
     <>
-      <PageHeader title="Настройки" subtitle="Подключения, токены и провайдеры" />
+      <PageHeader title={t("Настройки")} subtitle={t("Подключения, токены и провайдеры")} />
       {whoami && !whoami.is_admin && (
         <Card>
-          <div className="text-sm text-muted">Настройки доступны только админу. Твои персональные штуки — в своём профиле: устройства, токены, вкусы.</div>
+          <div className="text-sm text-muted">{t("Настройки доступны только админу. Твои персональные штуки — в своём профиле: устройства, токены, вкусы.")}</div>
         </Card>
       )}
       {(!whoami || whoami.is_admin) && (
       <>
       <div className="flex gap-1 mb-4 border-b border-border overflow-x-auto">
-        {(["connections", "yandex", "ai", "bridge", "sync", "tokens", "auto", "wave", "heavy", "diag", "about"] as const).map((t) => (
-          <button key={t} onClick={() => setTab(t)} className={`px-4 py-2 text-sm border-b-2 -mb-px whitespace-nowrap ${tab === t ? "border-accent text-text" : "border-transparent text-muted hover:text-text"}`}>
-            {t === "connections" ? "Подключения" : t === "yandex" ? "Яндекс" : t === "ai" ? "AI" : t === "bridge" ? "Мост" : t === "sync" ? "Library Sync" : t === "tokens" ? "Токены" : t === "auto" ? "Автоматизация" : t === "wave" ? "Волна" : t === "heavy" ? "Эксперименты" : t === "about" ? "О программе" : "Диагностика"}
+        {(["connections", "yandex", "ai", "bridge", "sync", "tokens", "auto", "wave", "heavy", "diag", "about"] as const).map((tabId) => (
+          <button key={tabId} onClick={() => setTab(tabId)} className={`px-4 py-2 text-sm border-b-2 -mb-px whitespace-nowrap ${tab === tabId ? "border-accent text-text" : "border-transparent text-muted hover:text-text"}`}>
+            {t(TAB_LABEL[tabId] ?? "Диагностика")}
           </button>
         ))}
       </div>
@@ -1051,7 +1062,7 @@ export default function SettingsPage() {
         </Card>
       </Section>
       }
-      {tab === "about" && <Section title="О программе">
+      {tab === "about" && <Section title={t("Сервер")}>
         <About />
       </Section>
       }

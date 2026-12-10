@@ -969,6 +969,35 @@ class QueryMiss(Base):
     )
 
 
+class YearSummary(Base):
+    """Итоги года по пользователю: цифры + (если есть LLM) красивая история.
+
+    Считается фоном (крон 24 декабря и финал 2 января) и по кнопке в вебе.
+    `numbers` — сырые агрегаты, их же отдаём клиентам по API: плееры могут
+    показать свои итоги сами, без текста модели. `story` — готовый текст на
+    языке `story_lang`; если LLM недоступна — пусто, веб показывает цифры.
+    """
+
+    __tablename__ = "year_summaries"
+
+    id: Mapped[str] = mapped_column(UUIDCol(), primary_key=True, default=_uuid)
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("media_users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    year: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    numbers: Mapped[dict] = mapped_column(JSONCol(), default=dict, nullable=False)
+    story: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    story_lang: Mapped[str] = mapped_column(String(8), default="ru", nullable=False)
+    model: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="ready", nullable=False)
+    draft: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    generated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "year", name="uq_year_summary"),
+    )
+
+
 class AudioFingerprint(Base):
     """Локальный Shazam: спектральные пиковые хэши трека (Dejavu-принцип).
 
