@@ -94,6 +94,18 @@ Environment variables act as fallbacks: `RECALL_ENABLED`, `RANKER_ENABLED`, `WAR
 
 </details>
 
+## 🔄 Continue on another device
+
+One account — one listening session. With the brain connected on two clients, you can start a wave on a PC and continue from the same second on a phone (or the other way around).
+
+- **Device slot.** Every client generates a stable `device` (UUID) and sends it in `POST /api/wave/publish`. Slots never overwrite each other: a phone and a PC can publish their queues at the same time.
+- **What is published:** the queue from the current track (up to 100), `current_track_id`, `position_sec`, `duration_sec`, `paused`, `is_wave`, `playlist_name`, the `wave_settings` pills and the `radio_seed`. The desktop publishes on play/pause/seek/track change (5 s throttle); mobile publishes immediately on events plus a heartbeat every 15 s.
+- **How to resume:** `GET /api/wave/resume?user_id=<id>&device=<slot>` returns the track, position, queue tail (up to 50), `stale`/`age_sec` and `devices[]`. Without `device` the freshest slot is used.
+- **Device selector:** `GET /api/me/devices` lists every live slot with its name and `now_playing`; rename it in the web UI (`PUT /api/me/devices/{slot}`). `GET /api/wave/live?user_id=` returns the same snapshot for the `/wave` page.
+- **Freshness:** a slot lives for 10 minutes. An expired slot is marked `stale=true` and is never resumed blindly; the position is clamped to the track duration.
+- **Clients:** the desktop shows "Continue from …" on the wave card hover (30 s polling); mobile shows a hero card and auto-resumes on launch; the web `/wave` page only watches and switches slots.
+- Without the brain there is no sync — each client plays its own local queue.
+
 ## 📸 Screenshots
 
 | Playlists: cold start + AI mix + CLAP discoveries | Cold start: genres | Taste profile: genre cloud + top artists |
