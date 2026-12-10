@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -13,10 +13,14 @@ from app.core.logging import get_logger
 from app.core.auth import require_admin, require_brain_auth
 from app.db import get_db, models
 from app.db.models import ScanRun, ScanLog
+from app.services import scan_runs
 from app.services.demo import ensure_demo_server, seed_demo_library
 from app.services.media_server import ensure_media_server_row, get_media_server_config
 from app.services.queue import enqueue
 from app.workers.tasks import (
+    CLAP_AUDIO_CHUNK,
+    CLAP_TEXT_CHUNK,
+    SONAR_CHUNK,
     library_scan,
     navidrome_reconcile,
     sonic_analysis,
@@ -53,14 +57,27 @@ def _run_to_dict(r: ScanRun) -> dict:
 
 
 def _start_run(phase: str, fn, db: Session, *, total: int = 0, job_kwargs: dict | None = None, job_timeout: int = 1800) -> ScanRun:
-    # защита от дублей: если уже есть running для этой фазы — не создаём новый
+    # защита от дублей: живой running для этой фазы — 409. Мёртвые (RQ убил
+    # job по таймауту, а run остался running) закрываем и запускаем заново,
+    # иначе кнопка «запустить» навсегда упирается в 409 и выглядит мёртвой.
     existing = (
         db.query(ScanRun)
         .filter(ScanRun.phase == phase, ScanRun.status.in_(["queued", "running"]))
-        .first()
+        .all()
     )
+    alive: list[ScanRun] = []
+    for old in existing:
+        reason = scan_runs.stale_reason(db, old)
+        if reason is None:
+            alive.append(old)
+        else:
+            scan_runs.mark_stale(db, old, reason)
     if existing:
-        raise HTTPException(409, f"Задача {phase} уже выполняется ({existing.id})")
+        db.commit()
+    if alive:
+        b = alive[0]
+        started = b.started_at.strftime("%d.%m %H:%M") if b.started_at else "?"
+        raise HTTPException(409, f"Задача {phase} уже выполняется (run {str(b.id)[:8]}, старт {started})")
     cfg = get_media_server_config(db)
     # если настроен реальный сервер (url не пустой и не localhost) — используем его
     if cfg.get("url") and cfg["url"] not in ("http://localhost", "https://localhost"):
@@ -93,9 +110,14 @@ def _start_run(phase: str, fn, db: Session, *, total: int = 0, job_kwargs: dict 
             db.rollback()
         raise
     try:
-        run.metadata_extra = dict(run.metadata_extra or {}) | {"job_id": job_id}
+        run.metadata_extra = dict(run.metadata_extra or {}) | {
+            "job_id": job_id,
+            # kwargs нужны «Продолжить»/Retry и сторожу: повторить ту же
+            # задачу с тем же limit/force, а не угадывать.
+            "job_kwargs": dict(job_kwargs or {}),
+        }
     except Exception:
-        run.metadata_extra = {"job_id": job_id}
+        run.metadata_extra = {"job_id": job_id, "job_kwargs": dict(job_kwargs or {})}
     db.add(
         ScanLog(
             id=str(uuid.uuid4()),
@@ -106,6 +128,65 @@ def _start_run(phase: str, fn, db: Session, *, total: int = 0, job_kwargs: dict 
     )
     db.commit()
     return run
+
+
+# Фазы, которые имеет смысл «продолжать» кнопкой (бэкфиллы), а не начинать
+# заново: сканирование библиотеки и сверка ID — это полный проход, не resume.
+RESUMABLE_PHASES = ("clap", "clap_audio", "sonar", "analysis", "lyrics")
+
+
+def _analysis_timeout() -> int:
+    try:
+        from app.core.config import get_settings as _gs
+
+        return int(_gs().analysis_job_timeout_sec or 600)
+    except Exception:
+        return 600
+
+
+def _phase_spec(phase: str):
+    """(fn, job_timeout, базовые kwargs) для повторного запуска фазы."""
+    if phase == "clap":
+        return clap_embed, 3600, {"limit": CLAP_TEXT_CHUNK}
+    if phase == "clap_audio":
+        return clap_embed_audio, 7200, {"limit": CLAP_AUDIO_CHUNK}
+    if phase == "sonar":
+        from app.workers.tasks import sonar_enroll as _sonar_task
+
+        return _sonar_task, 7200, {"limit": SONAR_CHUNK, "force": False}
+    if phase == "analysis":
+        return sonic_analysis, _analysis_timeout(), {"force": False, "limit": 0}
+    if phase == "lyrics":
+        return lyrics_fetch, 3600, {}
+    if phase == "library":
+        return library_scan, 7200, {}
+    if phase == "navidrome_reconcile":
+        return navidrome_reconcile, 14400, {}
+    if phase == "clusters":
+        return cluster_build, 3600, {}
+    if phase == "collab":
+        return collab_build, 900, {}
+    if phase == "smart":
+        return smart_playlists, 3600, {}
+    return None, None, None
+
+
+def _merge_kwargs(base: dict, saved: dict) -> dict:
+    """Базовые kwargs фазы + сохранённые у рана (только известные ключи)."""
+    kw = dict(base or {})
+    for k in list(kw.keys()):
+        if k in (saved or {}):
+            kw[k] = saved[k]
+    return kw
+
+
+def _retry_run(run: ScanRun, db: Session) -> ScanRun:
+    """Запустить ту же фазу с теми же kwargs, что у завершившегося рана."""
+    fn, timeout, base = _phase_spec(run.phase)
+    if fn is None:
+        raise HTTPException(400, f"фазу {run.phase} нельзя перезапустить из UI")
+    kw = _merge_kwargs(base, scan_runs.kwargs_of(run))
+    return _start_run(run.phase, fn, db, job_timeout=timeout, job_kwargs=kw)
 
 
 @router.post("/library", dependencies=[Depends(require_admin)])
@@ -141,14 +222,9 @@ def start_reconcile(db: Session = Depends(get_db)):
 def start_analysis(force: bool = False, limit: int = 0, db: Session = Depends(get_db)):
     """Реальный sonic-анализ. force=1 — пересчитать всё, limit=N — взять N треков."""
     total = db.query(models.Track).count()
-    try:
-        from app.core.config import get_settings as _gs
-
-        _jt = int(_gs().analysis_job_timeout_sec or 600)
-    except Exception:
-        _jt = 600
     run = _start_run("analysis", sonic_analysis, db, total=total,
-                     job_kwargs={"force": force, "limit": limit}, job_timeout=_jt)
+                     job_kwargs={"force": force, "limit": limit},
+                     job_timeout=_analysis_timeout())
     return {"queued": True, "run_id": str(run.id)}
 
 
@@ -182,16 +258,83 @@ def start_smart(db: Session = Depends(get_db)):
 
 
 @router.post("/clap", dependencies=[Depends(require_admin)])
-def start_clap(db: Session = Depends(get_db)):
-    run = _start_run("clap", clap_embed, db, job_timeout=3600)
-    return {"queued": True, "run_id": str(run.id)}
+def start_clap(limit: int = 0, db: Session = Depends(get_db)):
+    """CLAP-текст пачками: limit=0 -> CLAP_TEXT_CHUNK, остальное — автопродолжение."""
+    chunk = int(limit or 0) or CLAP_TEXT_CHUNK
+    total = db.query(models.Track).count()
+    run = _start_run("clap", clap_embed, db, total=total, job_timeout=3600,
+                     job_kwargs={"limit": chunk})
+    return {"queued": True, "run_id": str(run.id), "limit": chunk}
 
 
 @router.post("/clap-audio", dependencies=[Depends(require_admin)])
-def start_clap_audio(db: Session = Depends(get_db)):
-    """Backfill аудио-эмбеддингов CPU (opt-in CLAP_AUDIO_ENABLED). Без флага — тихо skip."""
-    run = _start_run("clap_audio", clap_embed_audio, db, job_timeout=7200)
-    return {"queued": True, "run_id": str(run.id)}
+def start_clap_audio(limit: int = 0, db: Session = Depends(get_db)):
+    """Аудио-CLAP пачками (opt-in CLAP_AUDIO_ENABLED). Без флага — тихо skip."""
+    chunk = int(limit or 0) or CLAP_AUDIO_CHUNK
+    total = db.query(models.Track).count()
+    run = _start_run("clap_audio", clap_embed_audio, db, total=total,
+                     job_timeout=7200, job_kwargs={"limit": chunk})
+    return {"queued": True, "run_id": str(run.id), "limit": chunk}
+
+
+@router.post("/resume", dependencies=[Depends(require_admin)])
+def resume_run(db: Session = Depends(get_db)):
+    """«Продолжить»: поднять с места остановки ту задачу, что реально встала.
+
+    Раньше кнопка всегда запускала Sonic-анализ, даже если пользователь
+    смотрел на застрявший CLAP/Сонар. Теперь:
+      1) если что-то живое — возвращаем его (дубль не плодим);
+      2) мёртвые run'ы закрываем;
+      3) продолжаем последнюю прерванную задачу из RESUMABLE (48 ч);
+      4) если продолжать нечего — обычный Sonic.
+    """
+    active = (
+        db.query(ScanRun)
+        .filter(ScanRun.status.in_(["queued", "running"]))
+        .order_by(ScanRun.started_at.desc())
+        .all()
+    )
+    for r in active:
+        if scan_runs.stale_reason(db, r) is None:
+            return {"queued": False, "alive": True, "run_id": str(r.id), "phase": r.phase}
+    n = scan_runs.recover_stale(db)
+    if n:
+        db.commit()
+    cutoff = datetime.utcnow() - timedelta(hours=48)
+    row = (
+        db.query(ScanRun)
+        .filter(
+            ScanRun.status == "failure",
+            ScanRun.phase.in_(RESUMABLE_PHASES),
+            ScanRun.started_at >= cutoff,
+        )
+        .order_by(ScanRun.started_at.desc())
+        .first()
+    )
+    if row is not None:
+        run = _retry_run(row, db)
+        return {"queued": True, "resumed_from": str(row.id),
+                "run_id": str(run.id), "phase": run.phase}
+    total = db.query(models.Track).count()
+    run = _start_run("analysis", sonic_analysis, db, total=total,
+                     job_kwargs={"force": False, "limit": 0},
+                     job_timeout=_analysis_timeout())
+    return {"queued": True, "run_id": str(run.id), "phase": "analysis"}
+
+
+@router.post("/runs/{run_id}/retry", dependencies=[Depends(require_admin)])
+def retry_run(run_id: str, db: Session = Depends(get_db)):
+    """Перезапустить конкретную задачу с её же kwargs (limit/force)."""
+    try:
+        uuid.UUID(run_id)
+    except ValueError:
+        raise HTTPException(400, "invalid run_id")
+    r = db.get(ScanRun, run_id)
+    if not r:
+        raise HTTPException(404, "not found")
+    run = _retry_run(r, db)
+    return {"queued": True, "run_id": str(run.id), "phase": run.phase,
+            "retried_from": str(r.id)}
 
 
 @router.get("/runs")

@@ -2273,10 +2273,29 @@ def yandex_enrich(*args, **kwargs):
         return {"status": "failure", "error": str(e)}
 
 
+CLAP_TEXT_CHUNK = 10000
+CLAP_AUDIO_CHUNK = 200
+SONAR_CHUNK = 500
+
+
+def _chunk_limit(kwargs: dict, default: int) -> int:
+    """Размер пачки из kwargs (0/None/мусор -> default)."""
+    try:
+        v = int(kwargs.get("limit") or 0)
+    except (TypeError, ValueError):
+        v = 0
+    return v if v > 0 else default
+
+
 def clap_embed(*args, **kwargs):
     """Backfill CLAP эмбеддингов: текст -> TrackEmbedding (для search-by-text).
 
     Если модели нет — тихо skip (keyword fallback остаётся). Пишет 512-дим vec в TrackEmbedding.
+
+    Один RQ-job = одна пачка (``limit``, по умолчанию CLAP_TEXT_CHUNK): RQ
+    убивает джоб по job_timeout жёстко, без except, поэтому «вся библиотека
+    в одном job» на 86k треках умирала и навсегда оставляла running-run.
+    В конце пачки следующая ставится сама (scan_runs.chain_run).
     """
     run_id = args[0] if args else None
     try:
@@ -2288,18 +2307,29 @@ def clap_embed(*args, **kwargs):
             _append_log(run_id, "warn", msg)
             _finish_run(run_id, "success")
             return {"status": "success", "skipped": True, "reason": msg}
+        limit = _chunk_limit(kwargs, CLAP_TEXT_CHUNK)
         with session_scope() as db:
             run = db.get(ScanRun, run_id) if run_id else None
             total = db.query(Track).count()
+            have = db.query(TrackEmbedding.track_id).filter(TrackEmbedding.model == "clap_text").subquery()
+            missing_q = db.query(Track).filter(~Track.id.in_(db.query(have.c.track_id)))
+            missing_before = missing_q.count()
+            # Прогресс — покрытие ВСЕЙ библиотеки, а не позиция в текущей пачке:
+            # иначе счётчик не доходил до total_items никогда.
+            done_base = max(0, total - missing_before)
+            ordered = missing_q.order_by(Track.id)
+            chunk = ordered.limit(limit).all() if limit > 0 else ordered.all()
             if run:
                 run.total_items = total
-                run.processed_items = 0
-            have = db.query(TrackEmbedding.track_id).filter(TrackEmbedding.model == "clap_text").subquery()
-            todos = db.query(Track).filter(~Track.id.in_(db.query(have.c.track_id))).all()
-            _append_log(run_id, "info", f"CLAP embed: {len(todos)}/{total} без эмбеддингов (512-dim)")
+                run.processed_items = done_base
+            _append_log(run_id, "info",
+                        f"CLAP embed: без эмбеддингов {missing_before}/{total}, "
+                        f"пачка {len(chunk)} (готово {done_base}, 512-dim)")
             ok = 0
-            for idx, t in enumerate(todos):
+            stopped = False
+            for idx, t in enumerate(chunk):
                 if _is_cancelled(run_id):
+                    stopped = True
                     break
                 text = f"{t.artist_name or ''} {t.title or ''} {t.genre or ''}".strip()
                 vec = get_text_embedding(text)
@@ -2313,14 +2343,22 @@ def clap_embed(*args, **kwargs):
                     db.add(TrackEmbedding(track_id=t.id, model="clap_text", dim=len(vec), vector=blob))
                     ok += 1
                 if run:
-                    run.processed_items = idx + 1
+                    run.processed_items = done_base + idx + 1
                 if (idx + 1) % 100 == 0:
-                    _append_log(run_id, "info", f"CLAP {idx+1}/{len(todos)} ok:{ok}")
+                    _append_log(run_id, "info", f"CLAP {done_base + idx + 1}/{total} ok:{ok}")
                     db.commit()
             db.commit()
-        _append_log(run_id, "info", f"CLAP готово ok:{ok}")
+            have2 = db.query(TrackEmbedding.track_id).filter(TrackEmbedding.model == "clap_text").subquery()
+            remaining = db.query(Track).filter(~Track.id.in_(db.query(have2.c.track_id))).count()
+        _append_log(run_id, "info",
+                    f"CLAP пачка готова ok:{ok}, осталось без эмбеддингов: {remaining}/{total}")
         _finish_run(run_id, "success")
-        return {"status": "success", "ok": ok}
+        if not stopped and remaining > 0 and remaining < missing_before:
+            from app.services import scan_runs as _sruns
+
+            _sruns.chain_run(run_id, "clap", clap_embed, job_timeout=3600,
+                             kwargs={"limit": limit}, remaining=remaining)
+        return {"status": "success", "ok": ok, "remaining": remaining}
     except Exception as e:  # noqa: BLE001
         logger.exception("clap_embed failed: {}", e)
         if run_id:
@@ -2332,8 +2370,10 @@ def clap_embed(*args, **kwargs):
 def clap_embed_audio(*args, **kwargs):
     """Backfill аудио-эмбеддингов (opt-in CLAP_AUDIO_ENABLED).
 
-    Динозавр-friendly: чанками, отмена пользователем, тихо skip без модели.
-    Без флага/модели — success+skipped, скоринг остается на старых 9 фичах.
+    Динозавр-friendly: пачками по ``limit`` (CLAP_AUDIO_CHUNK), отмена
+    пользователем, тихо skip без модели. Без флага/модели — success+skipped,
+    скоринг остаётся на старых 9 фичах. Пачка очень медленная (CPU + скачивание),
+    поэтому job_timeout 7200, а следующая ставится сама в конце.
     """
     run_id = args[0] if args else None
     try:
@@ -2346,16 +2386,23 @@ def clap_embed_audio(*args, **kwargs):
             _append_log(run_id, "warn", msg)
             _finish_run(run_id, "success")
             return {"status": "success", "skipped": True, "reason": msg}
+        limit = _chunk_limit(kwargs, CLAP_AUDIO_CHUNK)
         with session_scope() as db:
             run = db.get(ScanRun, run_id) if run_id else None
+            total = db.query(Track).count()
             have = db.query(TrackEmbedding.track_id).filter(
                 TrackEmbedding.model == "clap_audio").subquery()
-            todos = db.query(Track).filter(~Track.id.in_(db.query(have.c.track_id))).all()
-            total = len(todos)
+            missing_q = db.query(Track).filter(~Track.id.in_(db.query(have.c.track_id)))
+            missing_before = missing_q.count()
+            done_base = max(0, total - missing_before)
+            ordered = missing_q.order_by(Track.id)
+            chunk = ordered.limit(limit).all() if limit > 0 else ordered.all()
             if run:
                 run.total_items = total
-                run.processed_items = 0
-            _append_log(run_id, "info", f"Audio-emb: {total} без эмбеддингов (CPU, 1 поток)")
+                run.processed_items = done_base
+            _append_log(run_id, "info",
+                        f"Audio-emb: без эмбеддингов {missing_before}/{total}, "
+                        f"пачка {len(chunk)} (готово {done_base}, CPU, 1 поток)")
             try:
                 cfg = get_media_server_config(db)
             except Exception:
@@ -2367,8 +2414,10 @@ def clap_embed_audio(*args, **kwargs):
             except Exception:
                 music_dir = ""
         ok = 0
-        for idx, t in enumerate(todos):
+        stopped = False
+        for idx, t in enumerate(chunk):
             if _is_cancelled(run_id):
+                stopped = True
                 break
             try:
                 _local = aa.resolve_local_file(t.path, music_dir)
@@ -2410,15 +2459,28 @@ def clap_embed_audio(*args, **kwargs):
                 with session_scope() as db:
                     run = db.get(ScanRun, run_id) if run_id else None
                     if run:
-                        run.processed_items = idx + 1
-                _append_log(run_id, "info", f"Audio-emb {idx+1}/{total} ok:{ok}")
+                        run.processed_items = done_base + idx + 1
+                _append_log(run_id, "info",
+                            f"Audio-emb {done_base + idx + 1}/{total} ok:{ok}")
         with session_scope() as db:
             run = db.get(ScanRun, run_id) if run_id else None
             if run:
-                run.processed_items = total
-        _append_log(run_id, "info", f"Audio-emb готово ok:{ok}/{total}")
+                run.processed_items = done_base + len(chunk)
+            have2 = db.query(TrackEmbedding.track_id).filter(
+                TrackEmbedding.model == "clap_audio").subquery()
+            remaining = db.query(Track).filter(~Track.id.in_(db.query(have2.c.track_id))).count()
+        _append_log(run_id, "info",
+                    f"Audio-emb пачка готова ok:{ok}/{len(chunk)}, "
+                    f"осталось без эмбеддингов: {remaining}/{total}")
         _finish_run(run_id, "success")
-        return {"status": "success", "ok": ok, "total": total}
+        if not stopped and remaining > 0 and remaining < missing_before:
+            from app.services import scan_runs as _sruns
+
+            _sruns.chain_run(run_id, "clap_audio", clap_embed_audio,
+                             job_timeout=7200, kwargs={"limit": limit},
+                             remaining=remaining)
+        return {"status": "success", "ok": ok, "total": len(chunk),
+                "remaining": remaining}
     except Exception as e:  # noqa: BLE001
         logger.exception("clap_embed_audio failed: {}", e)
         if run_id:
@@ -2453,21 +2515,33 @@ def sonar_enroll(*args, **kwargs) -> dict:
                 run.total_items = total
                 run.processed_items = 0
             q = db.query(Track)
+            # Точное покрытие: отпечатки — distinct track_id, поэтому
+            # total - len(have) и есть «сколько уже готово».
+            _have_ids: set[str] = set()
             if not force:
                 _have_ids = _sonar.fingerprinted_ids(db)
                 if _have_ids:
                     q = q.filter(~Track.id.in_(list(_have_ids)[:50000]))
-            todos = q.limit(limit).all() if limit else q.all()
+            done_base = max(0, total - len(_have_ids)) if not force else 0
+            chunk_limit = limit if limit > 0 else SONAR_CHUNK
+            missing_before = max(0, total - done_base)
+            todos = q.limit(chunk_limit).all()
             try:
                 music_dir = (cfg.get("music_dir") or "").strip()
             except Exception:
                 music_dir = ""
+            if run:
+                run.total_items = total
+                run.processed_items = done_base
             _append_log(run_id, "info",
-                        f"Sonar enroll: {len(todos)}/{total} без печатей"
+                        f"Sonar enroll: без печатей {max(0, missing_before)}, "
+                        f"пачка {len(todos)} (готово {done_base}/{total})"
                         f"{' (force)' if force else ''}")
             ok, fail, skipped = 0, 0, 0
+            stopped = False
             for idx, t in enumerate(todos):
                 if _is_cancelled(run_id):
+                    stopped = True
                     break
                 tid, ext_id = str(t.id), (t.external_id or "")
                 tpath = getattr(t, "path", None)
@@ -2510,17 +2584,26 @@ def sonar_enroll(*args, **kwargs) -> dict:
                     with session_scope() as _db:
                         r = _db.get(ScanRun, run_id) if run_id else None
                         if r:
-                            r.processed_items = idx + 1
+                            r.processed_items = done_base + idx + 1
                     _append_log(run_id, "info",
-                                f"Sonar {idx+1}/{len(todos)} ok:{ok} fail:{fail}")
-            if run_id:
-                with session_scope() as _db:
-                    r = _db.get(ScanRun, run_id) if run_id else None
-                    if r:
-                        r.processed_items = len(todos)
-        _append_log(run_id, "info", f"Sonar enroll готово ok:{ok} fail:{fail} skip:{skipped}")
+                                f"Sonar {done_base + idx + 1}/{total} ok:{ok} fail:{fail}")
+            with session_scope() as _db:
+                r = _db.get(ScanRun, run_id) if run_id else None
+                if r:
+                    r.processed_items = done_base + len(todos)
+                remaining = max(0, total - len(_sonar.fingerprinted_ids(_db)))
+        _append_log(run_id, "info",
+                    f"Sonar пачка готова ok:{ok} fail:{fail} skip:{skipped}, "
+                    f"осталось без печатей: {remaining}/{total}")
         _finish_run(run_id, "success")
-        return {"status": "success", "ok": ok, "failed": fail, "skipped": skipped}
+        if not stopped and remaining > 0 and remaining < missing_before and ok > 0:
+            from app.services import scan_runs as _sruns
+
+            _sruns.chain_run(run_id, "sonar", sonar_enroll, job_timeout=7200,
+                             kwargs={"limit": chunk_limit, "force": False},
+                             remaining=remaining)
+        return {"status": "success", "ok": ok, "failed": fail,
+                "skipped": skipped, "remaining": remaining}
     except Exception as e:  # noqa: BLE001
         logger.exception("sonar_enroll failed: {}", e)
         if run_id:

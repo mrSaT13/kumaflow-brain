@@ -101,6 +101,29 @@ def test_garbage_is_dropped_and_clamped():
         _wipe()
 
 
+def test_wave_diversity_caps_are_saveable():
+    """Ручки капов из UI должны реально сохраняться (иначе _clean_patch их молча
+    выкидывает, и поле в настройках «не запоминается»)."""
+    _wipe()
+    db = _db()
+    try:
+        eff = _rt.set_flags({"character": {
+            "wave_artist_cap": 1, "wave_genre_cap": 3,
+            "wave_mood_cap": 2, "wave_cross_batch_cap": 0,
+        }}, db, UID)
+        ch = eff["character"]
+        assert ch["wave_artist_cap"] == 1
+        assert ch["wave_genre_cap"] == 3
+        assert ch["wave_mood_cap"] == 2
+        assert ch["wave_cross_batch_cap"] == 0
+        # за границей диапазона — кламп, а не мусор в БД
+        eff = _rt.set_flags({"character": {"wave_artist_cap": 999}}, db, UID)
+        assert eff["character"]["wave_artist_cap"] == 20
+    finally:
+        db.close()
+        _wipe()
+
+
 def test_drift_honors_per_user_counts():
     _wipe()
     evs = [{"track_id": "nope-1", "action": "skip", "position_sec": 5},

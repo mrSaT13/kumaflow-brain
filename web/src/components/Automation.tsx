@@ -384,8 +384,8 @@ function SonarCard({ isAdmin, busy, setBusy }: {
   async function enroll() {
     setBusy(true);
     try {
-      const r = await api.sonarEnroll(500, false);
-      toast(`Сонар: отпечатки ставятся в фон (run ${r.run_id.slice(0, 8)}). Следите в «Задачи и логи».`, "ok");
+      const r = await api.sonarEnroll(0, false);
+      toast(`Сонар: отпечатки ставятся в фон пачками, с автопродолжением (run ${r.run_id.slice(0, 8)}). Следите в «Задачи и логи».`, "ok");
       mutate();
     } catch (e: unknown) {
       toast(fmtErr(e), "err");

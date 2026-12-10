@@ -50,6 +50,8 @@ export const PHASE_LABELS: Record<string, string> = {
   smart: "Умные плейлисты",
   taste_refresh: "Обновление вкусов",
   sonar: "Сонар-отпечатки",
+  clap: "CLAP текст (эмбеддинги)",
+  clap_audio: "CLAP аудио (эмбеддинги)",
 };
 
 export const STATUS_LABELS: Record<string, string> = {

@@ -40,28 +40,57 @@ def sonar_status(db: Session = Depends(get_db)):
 
 
 @router.post("/enroll", dependencies=[Depends(require_admin)])
-def sonar_enroll(limit: int = 500, force: bool = False,
+def sonar_enroll(limit: int = 0, force: bool = False,
                  db: Session = Depends(get_db)):
-    """Снять отпечатки: чанками по limit (resume — готовые пропускаем)."""
-    from app.db.models import ScanRun, ScanLog
+    """Снять отпечатки пачкой (resume — готовые пропускаем).
+
+    limit=0 -> SONAR_CHUNK. В конце пачки задача сама ставит следующую
+    (scan_runs.chain_run), поэтому «Сонар» больше не упирается в 500
+    треков за клик. Мёртвый running-ран не блокирует новый запуск.
+    """
+    from app.db.models import ScanRun, ScanLog, Track
+    from app.services import scan_runs as _sruns
     from app.services.media_server import resolve_active_server
     from app.services.queue import enqueue
+    from app.workers.tasks import SONAR_CHUNK
     from app.workers.tasks import sonar_enroll as _task
     import uuid as _uuid
 
     _ensure_enabled(db)
+    chunk = max(0, int(limit or 0)) or SONAR_CHUNK
+    existing = (
+        db.query(ScanRun)
+        .filter(ScanRun.phase == "sonar", ScanRun.status.in_(["queued", "running"]))
+        .all()
+    )
+    alive = []
+    for old in existing:
+        reason = _sruns.stale_reason(db, old)
+        if reason is None:
+            alive.append(old)
+        else:
+            _sruns.mark_stale(db, old, reason)
+    if existing:
+        db.commit()
+    if alive:
+        raise HTTPException(409, f"Сонар уже выполняется (run {str(alive[0].id)[:8]})")
     server = resolve_active_server(db)
     db.commit()
+    total = db.query(Track).count()
     run = ScanRun(id=str(_uuid.uuid4()), server_id=server.id, phase="sonar",
-                  status="running", total_items=0, processed_items=0)
+                  status="running", total_items=total, processed_items=0)
     db.add(run)
     db.flush()
     job_id = enqueue(_task, str(run.id), job_timeout=7200,
-                     limit=max(0, int(limit or 0)), force=bool(force))
+                     limit=chunk, force=bool(force))
+    run.metadata_extra = {
+        "job_id": job_id,
+        "job_kwargs": {"limit": chunk, "force": bool(force)},
+    }
     db.add(ScanLog(id=str(_uuid.uuid4()), run_id=run.id, level="info",
-                   message=f"Sonar enroll queued (job {job_id}, limit {limit})"))
+                   message=f"Sonar enroll queued (job {job_id}, пачка {chunk})"))
     db.commit()
-    return {"queued": True, "job_id": job_id, "run_id": str(run.id)}
+    return {"queued": True, "job_id": job_id, "run_id": str(run.id), "limit": chunk}
 
 
 @router.post("/recognize")

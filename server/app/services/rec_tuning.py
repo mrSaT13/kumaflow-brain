@@ -186,6 +186,13 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         # MMR-финал отбора пачки: 0 = выключен (только капы), выше —
         # сильнее торг «скор vs непохожесть на выбранные». Дефолт мягкий.
         "mmr_lambda": 0.1,
+        # Капы разнообразия пачки: артист/жанр/настроение. 0 у жанра/настроения
+        # = авто (половина пачки / выключен). wave_cross_batch_cap=1 значит
+        # «артист из хвоста очереди не возвращается в следующей дозаправке».
+        "wave_artist_cap": 2,
+        "wave_genre_cap": 0,
+        "wave_mood_cap": 0,
+        "wave_cross_batch_cap": 1,
     },
     "auto": {
         "repeats": False,
@@ -226,9 +233,11 @@ for _k, _lo, _hi in (
         ("radio_server", 0, 100), ("radio_cluster_pool", 0, 2000),
         ("radio_second_hop_artists", 0, 10), ("radio_second_hop", 0, 10),
         ("radio_bridge_similar", 0, 10),
-        ("radio_vector", 0, 500), ("mmr_lambda", 0.0, 1.0)):
+        ("radio_vector", 0, 500), ("mmr_lambda", 0.0, 1.0),
+        ("wave_artist_cap", 1, 20), ("wave_genre_cap", 0, 50),
+        ("wave_mood_cap", 0, 50), ("wave_cross_batch_cap", 0, 1)):
     _g2 = ("repeats" if _k in ("fatigue_days", "artist_cap")
-           else "character" if _k == "likes_threshold"
+           else "character" if _k in ("likes_threshold",) or _k.startswith("wave_")
            else "skips" if _k in ("behavior_window", "play_long_sec",
                                   "skip_early_sec", "skip_late_sec",
                                   "like_anchor_hours")
