@@ -23,6 +23,7 @@ export default function LoginGate({ children }: { children: React.ReactNode }) {
   const [password, setPassword] = useState("");
   const [remember, setRemember] = useState(true);
   const [token, setToken] = useState("");
+  const [bootstrapCode, setBootstrapCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const toast = useToast();
@@ -76,11 +77,85 @@ export default function LoginGate({ children }: { children: React.ReactNode }) {
     mutate();
   }
 
+  async function doBootstrap() {
+    const code = bootstrapCode.trim();
+    if (!code) {
+      setErr("Введите код из лога backend");
+      return;
+    }
+    setBusy(true);
+    setErr(null);
+    try {
+      const r = await api.bootstrap(code);
+      if (!r.ok || !r.token) {
+        setErr(r.error ?? "Неверный или просроченный код");
+        return;
+      }
+      setBrowserToken(r.token);
+      setBootstrapCode("");
+      toast("Admin-токен создан и сохранён в этот браузер", "ok");
+      mutate();
+    } catch (e: unknown) {
+      setErr(fmtErr(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   if (isLoading) {
     return <KumaSplash status="Загрузка…" />;
   }
   // бэкенд недоступен — не лочим весь UI, страницы сами покажут ошибки
   if (error || !data) return <>{children}</>;
+  // Первый запуск: токенов ещё нет, но API уже не «доверенная LAN».
+  // Одноразовый код печатается в лог backend при старте.
+  if (data.bootstrap_required && !data.logged_in) {
+    return (
+      <div className="min-h-screen flex items-center justify-center p-4">
+        <Card className="w-full max-w-sm">
+          <div className="flex items-center gap-2 mb-1">
+            <KeyRound className="w-5 h-5" />
+            <span className="font-semibold text-lg">Первый запуск</span>
+          </div>
+          <div className="text-xs text-muted mb-4">
+            Введите одноразовый код из лога backend:
+            <code className="block mt-1 text-[10px] break-all">docker compose logs backend | grep BOOTSTRAP</code>
+            После этого будет создан admin-токен для этого браузера.
+          </div>
+          <label className="block mb-3">
+            <div className="text-xs text-muted mb-1">Одноразовый код</div>
+            <Input
+              value={bootstrapCode}
+              onChange={(e) => setBootstrapCode(e.target.value)}
+              placeholder="AB12-CD34"
+              autoComplete="one-time-code"
+              onKeyDown={(e) => { if (e.key === "Enter") void doBootstrap(); }}
+            />
+          </label>
+          {err && <div className="text-xs text-red-500 mb-3">{err}</div>}
+          <Button onClick={doBootstrap} disabled={busy || !bootstrapCode.trim()} className="w-full">
+            <KeyRound className="w-4 h-4" /> {busy ? "Проверяю…" : "Создать admin-токен"}
+          </Button>
+          <div className="text-[11px] text-muted mt-2">
+            Код действует 30 минут. Если истёк — перезапустите backend и возьмите новый из лога.
+          </div>
+          <div className="border-t border-border mt-4 pt-3">
+            <div className="text-xs text-muted mb-1">Уже есть токен?</div>
+            <div className="flex gap-2">
+              <Input
+                value={token}
+                onChange={(e) => setToken(e.target.value)}
+                placeholder="вставьте токен"
+                type="password"
+                onKeyDown={(e) => { if (e.key === "Enter") void applyToken(); }}
+              />
+              <Button onClick={applyToken} disabled={!token.trim()}>Войти</Button>
+            </div>
+          </div>
+        </Card>
+      </div>
+    );
+  }
   // открыто по LAN — gate не нужен
   if (!data.locked || data.logged_in) return <>{children}</>;
 

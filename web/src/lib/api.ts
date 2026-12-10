@@ -1176,7 +1176,13 @@ export const api = {
       ok: boolean; logged_in: boolean; is_admin: boolean;
       owner_user_id?: string | null; prefix?: string;
       locked: boolean; tokens_exist: boolean; env_configured: boolean;
+      bootstrap_required?: boolean;
     }>(`/api/settings/whoami`),
+  bootstrap: (code: string) =>
+    http<{ ok: boolean; token?: string; error?: string }>(
+      `/api/settings/bootstrap`,
+      { method: "POST", body: JSON.stringify({ code }) },
+    ),
 
   // --- «Спасатель запроса»: как мозг чинит голосовые запросы ---
   resolveAliases: () =>

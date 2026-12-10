@@ -170,6 +170,8 @@ _BOOTSTRAP_EXACT: dict[str, set[str]] = {
     "/api/settings/media-server/test": {"POST"},
     "/api/settings/tokens/meta": {"GET"},
     "/api/settings/tokens": {"GET", "POST"},
+    # Обмен одноразового кода первого запуска на admin-токен.
+    "/api/settings/bootstrap": {"POST"},
     # Переключатель «доверять сети» должен быть доступен и до первого токена,
     # иначе из закрытого режима не выйти. Дополнительного риска нет: выпустить
     # admin-токен (POST /api/settings/tokens) и так можно без авторизации.
@@ -202,6 +204,16 @@ _BOOTSTRAP_EXACT: dict[str, set[str]] = {
 _BOOTSTRAP_PREFIXES: list[tuple[str, set[str]]] = [
     ("/api/settings/tokens/", {"PATCH", "DELETE"}),
 ]
+
+# Эти пути не требуют одноразового кода: whoami/meta нужны, чтобы UI понял
+# «нужен bootstrap», login — обычный вход по паролю Navidrome, bootstrap —
+# сам обмен кода на токен.
+_BOOTSTRAP_NO_CODE: set[str] = {
+    "/api/settings/whoami",
+    "/api/settings/tokens/meta",
+    "/api/settings/login",
+    "/api/settings/bootstrap",
+}
 
 
 def _is_bootstrap_path(method: str, path: str) -> bool:
@@ -316,6 +328,19 @@ def require_admin(
             "Выпустите себе admin-токен (Настройки → Токены) — после этого доступ откроется. "
             "Если доверяете сети целиком, включите «Доверять локальной сети» в Настройках → Диагностика.",
         )
+    if path not in _BOOTSTRAP_NO_CODE:
+        from app.services import bootstrap as _bootstrap
+        from app.services import rate_limit as _rate
+
+        allowed, wait = _rate.hit(f"bootstrap:{_rate.client_ip(request)}", 20, 300)
+        if not allowed:
+            raise HTTPException(429, f"Слишком много попыток. Повторите через {wait} c")
+        if not _bootstrap.verify_request_code(request):
+            raise HTTPException(
+                403,
+                "Нужен одноразовый код первого запуска. Он напечатан в логе backend "
+                "(docker compose logs backend | grep BOOTSTRAP).",
+            )
     return None
 
 
