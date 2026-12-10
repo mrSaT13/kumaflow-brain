@@ -59,8 +59,9 @@ async def lifespan(app: FastAPI):
         import logging as _logging
 
         _logging.getLogger("kumaflow").warning(
-            "BRAIN_API_TOKEN пуст: API без авторизации (доверенная LAN). "
-            "Для доступа извне задай токен: openssl rand -hex 32."
+            "BRAIN_API_TOKEN пуст: данные API открыты в LAN, а админ-доступ "
+            "закрыт одноразовым кодом из лога. Для доступа извне задай токен: "
+            "openssl rand -hex 32."
         )
     init_db()
     # Первый запуск: одноразовый код в лог. Пока есть токен/env-токен или
