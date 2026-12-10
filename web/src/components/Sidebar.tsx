@@ -23,6 +23,8 @@ import {
 } from "lucide-react";
 import { setBrowserToken } from "@/lib/api";
 import { api } from "@/lib/api";
+import { useT } from "@/lib/i18n";
+import LocaleSelect from "@/components/LocaleSelect";
 
 type NavItem = { href: string; label: string; icon: typeof LayoutDashboard };
 
@@ -41,6 +43,7 @@ const sections: { title: string; items: NavItem[] }[] = [
   ]},
   { title: "Замеры", items: [
     { href: "/stats", label: "Статистика волны", icon: BarChart3 },
+    { href: "/year", label: "Итоги года", icon: Sparkles },
   ]},
   { title: "Управление", items: [
     { href: "/users", label: "Пользователи", icon: Users },
@@ -50,6 +53,7 @@ const sections: { title: string; items: NavItem[] }[] = [
 const items: NavItem[] = sections.flatMap(s => s.items);
 
 export function Sidebar({ open, onClose }: { open?: boolean; onClose?: () => void } = {}) {
+  const t = useT();
   // usePathname() может вернуть null на первом клиентском рендере —
   // приводим к строке, чтобы серверный и клиентский HTML совпадали,
   // а подсветка активного пункта включается только после монтирования.
@@ -100,8 +104,8 @@ export function Sidebar({ open, onClose }: { open?: boolean; onClose?: () => voi
           <button
             onClick={toggleCollapsed}
             className="ml-auto kuma-pill !px-2 py-1"
-            title="Свернуть сайдбар"
-            aria-label="Свернуть сайдбар"
+            title={t("Свернуть сайдбар")}
+            aria-label={t("Свернуть сайдбар")}
           >
             <ChevronsLeft className="w-3.5 h-3.5" />
           </button>
@@ -111,17 +115,17 @@ export function Sidebar({ open, onClose }: { open?: boolean; onClose?: () => voi
         <button
           onClick={toggleCollapsed}
           className="mx-auto mb-2 kuma-pill !px-2 py-1"
-          title="Развернуть сайдбар"
-          aria-label="Развернуть сайдбар"
+          title={t("Развернуть сайдбар")}
+          aria-label={t("Развернуть сайдбар")}
         >
           <ChevronsRight className="w-3.5 h-3.5" />
         </button>
       )}
       <nav suppressHydrationWarning className={clsx("flex-1 space-y-3 overflow-y-auto overflow-x-hidden", collapsed ? "px-2" : "px-3")}>
         {sections.map((sec) => (
-          <div key={sec.title}>
+          <div key={t(sec.title)}>
             {!collapsed ? (
-              <div className="px-3 py-1 text-[10px] uppercase tracking-wider text-muted">{sec.title}</div>
+              <div className="px-3 py-1 text-[10px] uppercase tracking-wider text-muted">{t(sec.title)}</div>
             ) : (
               <div className="mx-3 my-1 h-px bg-border" aria-hidden />
             )}
@@ -133,7 +137,7 @@ export function Sidebar({ open, onClose }: { open?: boolean; onClose?: () => voi
                   <Link
                     key={it.href}
                     href={it.href as any}
-                    title={collapsed ? it.label : undefined}
+                    title={collapsed ? t(it.label) : undefined}
                     className={clsx(
                       "flex items-center gap-3 px-3 py-2 rounded-lg text-sm transition-colors",
                       collapsed && "justify-center px-0",
@@ -141,7 +145,7 @@ export function Sidebar({ open, onClose }: { open?: boolean; onClose?: () => voi
                     )}
                   >
                     <Icon className="w-4 h-4 shrink-0" />
-                    {!collapsed && <span className="truncate">{it.label}</span>}
+                    {!collapsed && <span className="truncate">{t(it.label)}</span>}
                   </Link>
                 );
               })}
@@ -149,11 +153,12 @@ export function Sidebar({ open, onClose }: { open?: boolean; onClose?: () => voi
           </div>
         ))}
       </nav>
-      {!collapsed && <div className="px-6 py-4 text-[11px] text-muted">made with ♥ для аудиофилов</div>}
+      {!collapsed && <div className="px-6 py-2 text-[11px] text-muted">{t("made with ♥ для аудиофилов")}</div>}
+      {!collapsed && <div className="px-4 pb-2"><LocaleSelect compact /></div>}
       <div className={clsx("pb-4", collapsed ? "px-2" : "px-3")}>
         <button
           onClick={() => { setBrowserToken(""); window.location.reload(); }}
-          title={collapsed ? "Выйти (убрать токен браузера)" : undefined}
+          title={collapsed ? t("Выйти (убрать токен браузера)") : undefined}
           className={clsx(
             "flex items-center gap-3 px-3 py-2 rounded-lg text-sm transition-colors w-full",
             collapsed && "justify-center px-0",
@@ -161,7 +166,7 @@ export function Sidebar({ open, onClose }: { open?: boolean; onClose?: () => voi
           )}
         >
           <LogOut className="w-4 h-4 shrink-0" />
-          {!collapsed && <span className="truncate">Выйти</span>}
+          {!collapsed && <span className="truncate">{t("Выйти")}</span>}
         </button>
       </div>
     </aside>
@@ -180,8 +185,8 @@ export function Sidebar({ open, onClose }: { open?: boolean; onClose?: () => voi
             </div>
             <nav className="flex-1 px-3 py-4 space-y-4 overflow-y-auto">
               {sections.map((sec) => (
-                <div key={sec.title}>
-                  <div className="px-3 py-1 text-[10px] uppercase tracking-wider text-muted">{sec.title}</div>
+                <div key={t(sec.title)}>
+                  <div className="px-3 py-1 text-[10px] uppercase tracking-wider text-muted">{t(sec.title)}</div>
                   <div className="space-y-1">
                     {sec.items.map((it) => {
                       const active = mounted ? pathname === it.href || (it.href !== "/" && pathname.startsWith(it.href)) : false;
@@ -197,7 +202,7 @@ export function Sidebar({ open, onClose }: { open?: boolean; onClose?: () => voi
                           )}
                         >
                           <Icon className="w-5 h-5" />
-                          {it.label}
+                          {t(it.label)}
                         </Link>
                       );
                     })}
@@ -206,12 +211,13 @@ export function Sidebar({ open, onClose }: { open?: boolean; onClose?: () => voi
               ))}
             </nav>
             <div className="px-3 pb-4">
+              <div className="px-0 pb-2"><LocaleSelect compact /></div>
               <button
                 onClick={() => { setBrowserToken(""); window.location.reload(); onClose?.(); }}
                 className="flex items-center gap-3 px-3 py-3 rounded-lg text-[15px] transition-colors w-full text-muted hover:text-text hover:bg-surface/60"
               >
                 <LogOut className="w-5 h-5" />
-                Выйти
+                {t("Выйти")}
               </button>
             </div>
           </aside>

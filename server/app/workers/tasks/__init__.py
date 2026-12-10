@@ -3580,3 +3580,11 @@ def library_sync_event(payload: dict | None = None) -> dict:
         logger.warning("library_sync: notify failed: {}", e)
     return {"status": "success", "job_id": job_id,
             "matched": len(matched), "notified": notified}
+
+
+def year_summary_job(year: int, draft: bool = False) -> dict:
+    """Крон итогов года: сунуть расчёт в воркер, а не в тик планировщика."""
+    from app.services import year_wrap
+
+    with session_scope() as db:
+        return year_wrap.run_cron(db, int(year), draft=bool(draft))

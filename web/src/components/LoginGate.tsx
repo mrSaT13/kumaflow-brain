@@ -7,9 +7,11 @@ import { Button, Card, Input } from "@/components/ui";
 import { useToast, fmtErr } from "@/components/toasts";
 import { api, setBrowserToken } from "@/lib/api";
 import KumaSplash from "@/components/KumaSplash";
+import { useT } from "@/lib/i18n";
 
 /** Gate: если API закрыт токенами, а у браузера токена нет — окно логина. */
 export default function LoginGate({ children }: { children: React.ReactNode }) {
+  const t = useT();
   // shouldRetryOnError: false — критично. Без него SWR на любой ошибке
   // (включая 403) повторяет запрос по экспоненциальной задержке, и при
   // закрытом API страница выглядит «постоянно перезагружающейся».
@@ -48,14 +50,14 @@ export default function LoginGate({ children }: { children: React.ReactNode }) {
     try {
       const r = await api.login({ username: username.trim(), password, device: "web", remember });
       if (!r.ok || !r.token) {
-        setErr(r.error ?? "Не получилось войти");
+        setErr(r.error ?? t("Не получилось войти"));
         return;
       }
       setBrowserToken(r.token);
       if (remember && r.vault_stored !== true) {
-        toast(`Привет, ${r.user?.username ?? username}! Токен сохранён в этот браузер. Вкусы ночью сами не обновятся: ${typeof r.vault_stored === "string" ? r.vault_stored : "сейф недоступен"}`, "info");
+        toast(`${t("Привет")}, ${r.user?.username ?? username}! ${t("Токен сохранён в этот браузер. Вкусы ночью сами не обновятся:")} ${typeof r.vault_stored === "string" ? r.vault_stored : t("сейф недоступен")}`, "info");
       } else {
-        toast(`Привет, ${r.user?.username ?? username}! Токен сохранён в этот браузер${remember ? " + вкусы будут обновляться ночью сами" : ""}.`, "ok");
+        toast(`${t("Привет")}, ${r.user?.username ?? username}! ${t("Токен сохранён в этот браузер")}${remember ? ` + ${t("вкусы будут обновляться ночью сами")}` : ""}.`, "ok");
       }
       mutate();
     } catch (e: unknown) {
@@ -67,20 +69,20 @@ export default function LoginGate({ children }: { children: React.ReactNode }) {
 
   async function applyToken() {
     if (!token.trim()) {
-      setErr("Вставьте токен");
+      setErr(t("Вставьте токен"));
       return;
     }
     setBrowserToken(token.trim());
     setToken("");
     setErr(null);
-    toast("Токен сохранён, проверяю…", "info");
+    toast(t("Токен сохранён, проверяю…"), "info");
     mutate();
   }
 
   async function doBootstrap() {
     const code = bootstrapCode.trim();
     if (!code) {
-      setErr("Введите код из лога backend");
+      setErr(t("Введите код из лога backend"));
       return;
     }
     setBusy(true);
@@ -88,12 +90,12 @@ export default function LoginGate({ children }: { children: React.ReactNode }) {
     try {
       const r = await api.bootstrap(code);
       if (!r.ok || !r.token) {
-        setErr(r.error ?? "Неверный или просроченный код");
+        setErr(r.error ?? t("Неверный или просроченный код"));
         return;
       }
       setBrowserToken(r.token);
       setBootstrapCode("");
-      toast("Admin-токен создан и сохранён в этот браузер", "ok");
+      toast(t("Admin-токен создан и сохранён в этот браузер"), "ok");
       mutate();
     } catch (e: unknown) {
       setErr(fmtErr(e));
@@ -103,7 +105,7 @@ export default function LoginGate({ children }: { children: React.ReactNode }) {
   }
 
   if (isLoading) {
-    return <KumaSplash status="Загрузка…" />;
+    return <KumaSplash status={t("Загрузка…")} />;
   }
   // бэкенд недоступен — не лочим весь UI, страницы сами покажут ошибки
   if (error || !data) return <>{children}</>;
@@ -115,15 +117,15 @@ export default function LoginGate({ children }: { children: React.ReactNode }) {
         <Card className="w-full max-w-sm">
           <div className="flex items-center gap-2 mb-1">
             <KeyRound className="w-5 h-5" />
-            <span className="font-semibold text-lg">Первый запуск</span>
+            <span className="font-semibold text-lg">{t("Первый запуск")}</span>
           </div>
           <div className="text-xs text-muted mb-4">
-            Введите одноразовый код из лога backend:
+            {t("Введите одноразовый код из лога backend:")}
             <code className="block mt-1 text-[10px] break-all">docker compose logs backend | grep BOOTSTRAP</code>
-            После этого будет создан admin-токен для этого браузера.
+            {t("После этого будет создан admin-токен для этого браузера.")}
           </div>
           <label className="block mb-3">
-            <div className="text-xs text-muted mb-1">Одноразовый код</div>
+            <div className="text-xs text-muted mb-1">{t("Одноразовый код")}</div>
             <Input
               value={bootstrapCode}
               onChange={(e) => setBootstrapCode(e.target.value)}
@@ -134,22 +136,22 @@ export default function LoginGate({ children }: { children: React.ReactNode }) {
           </label>
           {err && <div className="text-xs text-red-500 mb-3">{err}</div>}
           <Button onClick={doBootstrap} disabled={busy || !bootstrapCode.trim()} className="w-full">
-            <KeyRound className="w-4 h-4" /> {busy ? "Проверяю…" : "Создать admin-токен"}
+            <KeyRound className="w-4 h-4" /> {busy ? t("Проверяю…") : t("Создать admin-токен")}
           </Button>
           <div className="text-[11px] text-muted mt-2">
-            Код действует 30 минут. Если истёк — перезапустите backend и возьмите новый из лога.
+            {t("Код действует 30 минут. Если истёк — перезапустите backend и возьмите новый из лога.")}
           </div>
           <div className="border-t border-border mt-4 pt-3">
-            <div className="text-xs text-muted mb-1">Уже есть токен?</div>
+            <div className="text-xs text-muted mb-1">{t("Уже есть токен?")}</div>
             <div className="flex gap-2">
               <Input
                 value={token}
                 onChange={(e) => setToken(e.target.value)}
-                placeholder="вставьте токен"
+                placeholder={t("вставьте токен")}
                 type="password"
                 onKeyDown={(e) => { if (e.key === "Enter") void applyToken(); }}
               />
-              <Button onClick={applyToken} disabled={!token.trim()}>Войти</Button>
+              <Button onClick={applyToken} disabled={!token.trim()}>{t("Войти")}</Button>
             </div>
           </div>
         </Card>
@@ -167,7 +169,7 @@ export default function LoginGate({ children }: { children: React.ReactNode }) {
           <span className="font-semibold text-lg">KumaFlow Brain</span>
         </div>
         <div className="text-xs text-muted mb-4">
-          API закрыт токенами. Войдите логином Navidrome — браузер получит свой токен сам.
+          {t("API закрыт токенами. Войдите логином Navidrome — браузер получит свой токен сам.")}
         </div>
         <div className="flex gap-1 mb-4 border-b border-border">
           {(["navidrome", "token"] as const).map((m) => (
@@ -176,18 +178,18 @@ export default function LoginGate({ children }: { children: React.ReactNode }) {
               onClick={() => { setMode(m); setErr(null); }}
               className={`px-3 py-2 text-sm border-b-2 -mb-px ${mode === m ? "border-accent text-text" : "border-transparent text-muted hover:text-text"}`}
             >
-              {m === "navidrome" ? "Логин Navidrome" : "У меня есть токен"}
+              {m === "navidrome" ? t("Логин Navidrome") : t("У меня есть токен")}
             </button>
           ))}
         </div>
         {mode === "navidrome" ? (
           <div className="space-y-3">
             <label className="block">
-              <div className="text-xs text-muted mb-1">Логин в Navidrome</div>
+              <div className="text-xs text-muted mb-1">{t("Логин в Navidrome")}</div>
               <Input value={username} onChange={(e) => setUsername(e.target.value)} placeholder="admin" autoComplete="username" />
             </label>
             <label className="block">
-              <div className="text-xs text-muted mb-1">Пароль</div>
+              <div className="text-xs text-muted mb-1">{t("Пароль")}</div>
               <Input
                 value={password} onChange={(e) => setPassword(e.target.value)} placeholder="••••••••"
                 type="password" autoComplete="current-password"
@@ -203,35 +205,35 @@ export default function LoginGate({ children }: { children: React.ReactNode }) {
                 className="w-4 h-4 accent-black dark:accent-white shrink-0 mt-0.5"
               />
               <span>
-                <span className="font-medium">Запомнить пароль для автовкусов</span>
+                <span className="font-medium">{t("Запомнить пароль для автовкусов")}</span>
                 <span className="text-muted block">
-                  Ночью вкусы подтянутся сами (шифром в сейф). Без галочки пароль используется один раз и не хранится.
+                  {t("Ночью вкусы подтянутся сами (шифром в сейф). Без галочки пароль используется один раз и не хранится.")}
                 </span>
               </span>
             </label>
             <Button onClick={doLogin} disabled={busy || !username.trim() || !password} className="w-full">
-              <LogIn className="w-4 h-4" /> {busy ? "Проверяю…" : "Войти"}
+              <LogIn className="w-4 h-4" /> {busy ? t("Проверяю…") : t("Войти")}
             </Button>
             <div className="text-[11px] text-muted">
-              Админы Navidrome получают полный доступ, остальные — свой.
+              {t("Админы Navidrome получают полный доступ, остальные — свой.")}
             </div>
           </div>
         ) : (
           <div className="space-y-3">
             <label className="block">
-              <div className="text-xs text-muted mb-1">API-токен</div>
+              <div className="text-xs text-muted mb-1">{t("API-токен")}</div>
               <Input
-                value={token} onChange={(e) => setToken(e.target.value)} placeholder="вставьте токен"
+                value={token} onChange={(e) => setToken(e.target.value)} placeholder={t("вставьте токен")}
                 type="password"
                 onKeyDown={(e) => { if (e.key === "Enter") void applyToken(); }}
               />
             </label>
             {err && <div className="text-xs text-red-500">{err}</div>}
             <Button onClick={applyToken} className="w-full">
-              <UserRound className="w-4 h-4" /> Использовать токен
+              <UserRound className="w-4 h-4" /> {t("Использовать токен")}
             </Button>
             <div className="text-[11px] text-muted">
-              Токен создаётся в Настройки → Токены (нужен вход админа) или в плеере после логина.
+              {t("Токен создаётся в Настройки → Токены (нужен вход админа) или в плеере после логина.")}
             </div>
           </div>
         )}

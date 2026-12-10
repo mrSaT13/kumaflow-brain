@@ -188,6 +188,25 @@ def _tick_once() -> None:
                         _ql.ask_ai(db, limit=10)
                     except Exception:
                         pass
+                elif kind == "year_summary":
+                    # За неделю до Нового года — черновик, в первые дни января —
+                    # финал за завершившийся год. Остальные дни — no-op.
+                    from app.core.time import utcnow as _utcnow
+                    from app.workers import tasks as _t
+
+                    _n = _utcnow()
+                    _draft = _n.month == 12 and _n.day >= 24
+                    _final = _n.month == 1 and _n.day <= 5
+                    if _draft or _final:
+                        enqueue_light(
+                            _t.year_summary_job,
+                            year=_n.year if _draft else _n.year - 1,
+                            draft=_draft,
+                            job_timeout=1800,
+                        )
+                    else:
+                        logger.info("cron year_summary: не сезон ({}/{}) — пропуск",
+                                    _n.month, _n.day)
                 else:
                     continue
                 # Статусы видны в UI: без них «крон не работает» и «крон упал» выглядели одинаково.
