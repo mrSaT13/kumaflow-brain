@@ -1215,6 +1215,30 @@ export const api = {
     http<{ ok: boolean; status?: string; alias?: string; target?: string }>(
       `/api/resolve/decide`, { method: "POST", body: JSON.stringify(body) }),
 
+  // --- CLAP + микромодель вариантов алиасов (только фон) ---
+  resolveModel: () => http<AliasModelState>("/api/resolve/model"),
+  resolveModelProbe: (q: string, topK = 5) =>
+    http<{ ok: boolean; query: string; variants: AliasVariant[];
+           clap_top: { name: string; score: number }[]; clap_ready?: boolean }>(
+      `/api/resolve/model/probe`, { method: "POST", body: JSON.stringify({ q, top_k: topK }) }),
+  resolveModelTrain: (force = true) =>
+    http<{ ok: boolean; skipped?: boolean; error?: string; metrics?: Record<string, number>;
+           weights?: Record<string, number> }>(
+      `/api/resolve/model/train`, { method: "POST", body: JSON.stringify({ force }) }),
+  resolveModelRule: (body: { src: string; dst: string; count?: number; remove?: boolean }) =>
+    http<{ ok: boolean; removed?: boolean; action?: string }>(
+      `/api/resolve/model/rule`, { method: "POST", body: JSON.stringify(body) }),
+  resolveModelWeight: (source: string, weight: number) =>
+    http<{ ok: boolean; weights: Record<string, number> }>(
+      `/api/resolve/model/weight`, { method: "POST", body: JSON.stringify({ source, weight }) }),
+  resolveModelEnabled: (enabled: boolean) =>
+    http<{ ok: boolean; enabled: boolean }>(
+      `/api/resolve/model/enabled`, { method: "POST", body: JSON.stringify({ enabled }) }),
+  resolveClapRun: (limit = 12, train = true) =>
+    http<{ ok: boolean; misses: number; suggestions: number; agree: number;
+           clap_ready: boolean; model?: Record<string, unknown> }>(
+      `/api/resolve/clap/run`, { method: "POST", body: JSON.stringify({ limit, train }) }),
+
   // --- Итоги года ---
   yearSummary: (year?: number) =>
     http<YearSummary>(`/api/me/year${year ? `?year=${year}` : ""}`),
@@ -1222,6 +1246,17 @@ export const api = {
     http<YearSummary>(`/api/me/year/generate`, {
       method: "POST", body: JSON.stringify(body),
     }),
+};
+
+export type AliasVariant = { text: string; source: string; score: number };
+
+export type AliasModelState = {
+  ok: boolean; enabled: boolean; trained_at: string | null;
+  trained_pairs: number; confirmed_pairs: number; new_pairs: number;
+  weights: Record<string, number>; metrics: Record<string, number>;
+  wins: Record<string, number>;
+  rules: { sub: number; ins: number; del: number };
+  edits: { at: string; action: string; [k: string]: unknown }[];
 };
 
 export type YearNumbers = {
@@ -1260,6 +1295,8 @@ export type ResolveCandidate = {
   kind?: string; source?: string;
   /** Чистое название (без «— Исполнитель») — им и ищем в каталоге. */
   title?: string; sub?: string;
+  /** Доказательства CLAP+LLM комитета (только фон, см. /api/resolve/clap/run). */
+  committee?: string; clap_score?: number; variant?: string; variant_source?: string;
 };
 
 export type ApiToken = {

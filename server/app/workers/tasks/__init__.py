@@ -3582,6 +3582,14 @@ def library_sync_event(payload: dict | None = None) -> dict:
             "matched": len(matched), "notified": notified}
 
 
+def query_clap_job(limit: int = 12, train: bool = True) -> dict:
+    """Крон: CLAP+LLM разбор промахов в фоне, без влияния на онлайн-поиск."""
+    from app.services import query_clap
+
+    with session_scope() as db:
+        return query_clap.run(db, limit=int(limit or 12), do_train=bool(train))
+
+
 def year_summary_job(year: int, draft: bool = False) -> dict:
     """Крон итогов года: сунуть расчёт в воркер, а не в тик планировщика."""
     from app.services import year_wrap

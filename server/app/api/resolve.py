@@ -26,7 +26,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy.orm import Session
 
-from app.core.auth import require_brain_auth
+from app.core.auth import require_admin, require_brain_auth
 from app.core.time import utcnow
 from app.db import get_db
 from app.services.text_tools import norm_key
@@ -277,3 +277,71 @@ def resolve_misses(request: Request, db: Session = Depends(get_db),
 
     uid = _owner(request, user_id)
     return {"ok": True, "misses": open_misses(db, limit=limit)}
+
+
+# --- CLAP + микромодель вариантов (только фон, онлайн-поиск не трогаем) ---
+
+@router.get("/model")
+def model_state(request: Request, db: Session = Depends(get_db)):
+    """Состояние char-n-gram модели: метрики, веса роутера, ждущие пары."""
+    from app.services import alias_model
+
+    return alias_model.state(db)
+
+
+@router.post("/model/probe")
+def model_probe(payload: dict, request: Request, db: Session = Depends(get_db)):
+    """Проба: какие варианты написания и CLAP-имена даст модель. В БД не пишем."""
+    from app.services import query_clap
+
+    q = str((payload or {}).get("q") or "").strip()
+    return query_clap.probe(db, q, top_k=int((payload or {}).get("top_k") or 5))
+
+
+@router.post("/model/train", dependencies=[Depends(require_admin)])
+def model_train(payload: dict | None = None, db: Session = Depends(get_db)):
+    """Обучить модель на подтверждённых алиасах (или пропустить, если рано)."""
+    from app.services import alias_model
+
+    return alias_model.train(db, force=bool((payload or {}).get("force", True)))
+
+
+@router.post("/model/rule", dependencies=[Depends(require_admin)])
+def model_rule(payload: dict, db: Session = Depends(get_db)):
+    """Ручная правка перехода: {src, dst, count} или remove: {src, dst}."""
+    from app.services import alias_model
+
+    body = payload or {}
+    if body.get("remove"):
+        return alias_model.remove_rule(db, str(body.get("src") or ""),
+                                       str(body.get("dst") or ""))
+    return alias_model.add_rule(db, str(body.get("src") or ""),
+                                str(body.get("dst") or ""),
+                                count=int(body.get("count") or 3))
+
+
+@router.post("/model/weight", dependencies=[Depends(require_admin)])
+def model_weight(payload: dict, db: Session = Depends(get_db)):
+    """Ручная правка веса источника в роутере."""
+    from app.services import alias_model
+
+    body = payload or {}
+    return alias_model.set_weight(db, str(body.get("source") or ""),
+                                  float(body.get("weight") or 0))
+
+
+@router.post("/model/enabled", dependencies=[Depends(require_admin)])
+def model_enabled(payload: dict, db: Session = Depends(get_db)):
+    """Включить АВТОЗАПИСЬ алиасов комитетом. По умолчанию выключено (shadow)."""
+    from app.services import alias_model
+
+    return alias_model.set_enabled(db, bool((payload or {}).get("enabled")))
+
+
+@router.post("/clap/run", dependencies=[Depends(require_admin)])
+def clap_run(payload: dict | None = None, db: Session = Depends(get_db)):
+    """Один пакет разбора промахов CLAP+LLM вручную (тот же, что крон)."""
+    from app.services import query_clap
+
+    return query_clap.run(db, limit=int((payload or {}).get("limit") or 12),
+                          do_train=bool((payload or {}).get("train", True)))

@@ -6,6 +6,8 @@ import { Badge, Button, Card, EmptyState, Input, PageHeader, Section, Stat } fro
 import { fmtErr, useToast } from "@/components/toasts";
 import { api } from "@/lib/api";
 import { fmtDate } from "@/lib/format";
+import AliasModelCard from "@/components/AliasModelCard";
+import { useT } from "@/lib/i18n";
 
 const SOURCE_LABELS: Record<string, string> = {
   auto: "догадался сам",
@@ -30,6 +32,7 @@ function kindLabel(kind?: string): string {
 }
 
 export default function ResolvePage() {
+  const t = useT();
   const toast = useToast();
   const { data: aliasData, mutate: reloadAliases } = useSWR(
     "/api/resolve/aliases",
@@ -196,6 +199,8 @@ export default function ResolvePage() {
         <Stat label="Не понято пока" value={misses.length} hint="ждут, когда мозг разберётся" />
       </div>
 
+      <AliasModelCard />
+
       <Section title="Предложения ИИ">
         {aiSuggestions.length === 0 ? (
           <EmptyState message="Пока пусто. Мозг спрашивает модель про слова, которые не смог разобрать сам — предложения появятся здесь." />
@@ -217,6 +222,15 @@ export default function ResolvePage() {
                         <span className="text-xs text-muted ml-2">
                           уверенность {Math.round((s.score ?? 0) * 100)}%
                         </span>
+                        {s.committee && (
+                          <Badge tone={s.committee === "agree" ? "ok" : "warn"}>
+                            {s.committee === "agree" ? t("согласие CLAP+LLM") : t("сомнение")}
+                          </Badge>
+                        )}
+                        {s.clap_score != null && (
+                          <span className="text-xs text-muted ml-2">CLAP {s.clap_score.toFixed(2)}</span>
+                        )}
+                        {s.variant && <span className="text-xs text-muted ml-2">{t("вариант:")} {s.variant}</span>}
                         {s.why && <div className="text-xs text-muted">{s.why}</div>}
                       </div>
                       <div className="flex gap-3 shrink-0">
