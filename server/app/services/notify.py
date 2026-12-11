@@ -26,6 +26,14 @@ def notify(db, kind: str, title: str, body: str | None = None,
                          meta=dict(meta) if meta else None)
         db.add(n)
         db.flush()
+        # Дублируем в FCM (если настроен). Сеть — в фоновом потоке.
+        try:
+            from app.services import push_fcm
+            push_fcm.notify_push(
+                db, user_id=user_id, kind=kind, title=title,
+                body=body, link=link, meta=meta)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("push dispatch failed: {}", exc)
         return str(n.id)
     except Exception as e:  # noqa: BLE001
         logger.warning("notify failed: {}", e)

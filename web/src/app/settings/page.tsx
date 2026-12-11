@@ -11,6 +11,7 @@ import HeavyFeaturesCard from "@/components/HeavyFeaturesCard";
 import RecTuning from "@/components/RecTuning";
 import ApiTokens from "@/components/ApiTokens";
 import YandexImport from "@/components/YandexImport";
+import PushSettings from "@/components/PushSettings";
 import { useToast, fmtErr } from "@/components/toasts";
 import { api } from "@/lib/api";
 import { useT } from "@/lib/i18n";
@@ -21,6 +22,7 @@ const TAB_LABEL: Record<string, string> = {
   connections: "Подключения", yandex: "Яндекс", ai: "AI", bridge: "Мост",
   sync: "Library Sync", tokens: "Токены", auto: "Автоматизация",
   wave: "Волна", heavy: "Эксперименты", diag: "Диагностика",
+  push: "Push",
   about: "Сервер",
 };
 
@@ -463,7 +465,7 @@ export default function SettingsPage() {
     }
   }
 
-  const [tab, setTab] = useState<"connections" | "ai" | "bridge" | "sync" | "tokens" | "auto" | "wave" | "heavy" | "diag" | "yandex" | "about">("connections");
+  const [tab, setTab] = useState<"connections" | "ai" | "bridge" | "sync" | "tokens" | "auto" | "wave" | "heavy" | "diag" | "yandex" | "push" | "about">("connections");
   const rt = (data?.runtime ?? {}) as Record<string, unknown>;
 
   return (
@@ -477,7 +479,7 @@ export default function SettingsPage() {
       {(!whoami || whoami.is_admin) && (
       <>
       <div className="flex gap-1 mb-4 border-b border-border overflow-x-auto">
-        {(["connections", "yandex", "ai", "bridge", "sync", "tokens", "auto", "wave", "heavy", "diag", "about"] as const).map((tabId) => (
+        {(["connections", "yandex", "ai", "bridge", "sync", "tokens", "auto", "wave", "heavy", "diag", "push", "about"] as const).map((tabId) => (
           <button key={tabId} onClick={() => setTab(tabId)} className={`px-4 py-2 text-sm border-b-2 -mb-px whitespace-nowrap ${tab === tabId ? "border-accent text-text" : "border-transparent text-muted hover:text-text"}`}>
             {t(TAB_LABEL[tabId] ?? "Диагностика")}
           </button>
@@ -1060,6 +1062,10 @@ export default function SettingsPage() {
             не отдаётся (видно только «задан / не задан»).
           </div>
         </Card>
+      </Section>
+      }
+      {tab === "push" && <Section title={t("Push-уведомления")}>
+        <PushSettings />
       </Section>
       }
       {tab === "about" && <Section title={t("Сервер")}>

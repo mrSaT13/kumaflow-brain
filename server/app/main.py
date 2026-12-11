@@ -31,6 +31,7 @@ from app.api import (
     resolve,
     i18n as i18n_api,
     year as year_api,
+    push as push_api,
 )
 from app.core.config import get_settings
 from app.core.logging import configure_logging
@@ -265,6 +266,8 @@ def create_app() -> FastAPI:
     app.include_router(i18n_api.router, prefix="/api/i18n", tags=["i18n"])
     app.include_router(year_api.router, prefix="/api/me/year", tags=["year"])
     app.include_router(year_api.admin_router, prefix="/api/year", tags=["year"])
+    app.include_router(push_api.router, prefix="/api/push", tags=["push"])
+    app.include_router(push_api.admin_router, prefix="/api/push", tags=["push"])
 
     return app
 

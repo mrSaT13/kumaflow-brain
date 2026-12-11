@@ -1086,6 +1086,42 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
+  // ---------- FCM push (нативные уведомления при закрытом приложении) ----------
+  pushStatus: () =>
+    http<{
+      ok: boolean;
+      enabled: boolean;
+      configured: boolean;
+      project_id: string;
+      client_email: string;
+      kinds: Record<string, boolean>;
+      kind_labels: Record<string, string>;
+      devices: Record<string, number>;
+      updated_at?: string | null;
+      secret_error?: string;
+    }>(`/api/push/status`),
+  pushSaveConfig: (body: {
+    enabled?: boolean;
+    project_id?: string;
+    service_account?: string;
+    kinds?: Record<string, boolean>;
+  }) =>
+    http<{ ok: boolean; error?: string }>(`/api/push/config`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  pushTest: (body?: { user_id?: string; token?: string; title?: string; body?: string }) =>
+    http<{
+      ok: boolean;
+      sent?: number;
+      failed?: number;
+      error?: string;
+      results?: { ok: boolean; error: string }[];
+    }>(`/api/push/test`, {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }),
+
   getBridge: () => http<{ url: string; enabled: boolean; lastfm_user?: string }>(`/api/settings/bridge`),
   saveBridge: (body: { url: string; enabled: boolean; lastfm_user?: string }) =>
     http<{ ok: boolean; saved?: { url: string; enabled: boolean }; error?: string }>(
