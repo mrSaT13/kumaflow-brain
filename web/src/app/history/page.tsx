@@ -3,7 +3,7 @@
 import useSWR from "swr";
 import { Badge, Card, EmptyState, PageHeader, Section } from "@/components/ui";
 import { api } from "@/lib/api";
-import { fmtDate, PHASE_LABELS, STATUS_LABELS, STATUS_TONE } from "@/lib/format";
+import { fmtDate, fmtProgress, PHASE_LABELS, STATUS_LABELS, STATUS_TONE } from "@/lib/format";
 
 export default function HistoryPage() {
   const { data } = useSWR("/api/scan/runs", () => api.listRuns(), { refreshInterval: 5000 });
@@ -35,7 +35,7 @@ export default function HistoryPage() {
                       <Badge tone={STATUS_TONE[r.status]}>{STATUS_LABELS[r.status]}</Badge>
                     </td>
                     <td className="tabular-nums text-muted">
-                      {r.processed_items} / {r.total_items}
+                      {fmtProgress(r.processed_items, r.total_items)}
                     </td>
                     <td className="text-xs text-muted">{fmtDate(r.started_at)}</td>
                     <td className="text-xs text-muted">{fmtDate(r.finished_at)}</td>
