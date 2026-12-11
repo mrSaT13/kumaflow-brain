@@ -33,7 +33,8 @@ def _me(request: Request, user_id: str | None = None) -> str:
 @router.get("")
 @router.get("/")
 def my_year(request: Request, year: int | None = None,
-            user_id: str | None = None, db: Session = Depends(get_db)) -> dict:
+            user_id: str | None = None, lang: str | None = None,
+            db: Session = Depends(get_db)) -> dict:
     """Итоги года: сохранённые, а если их ещё нет — цифры на лету."""
     from app.db.models import YearSummary
 
@@ -43,8 +44,23 @@ def my_year(request: Request, year: int | None = None,
     row = (db.query(YearSummary)
            .filter(YearSummary.user_id == uid, YearSummary.year == y).first())
     if row is not None:
-        return year_wrap.serialize(row)
-    return {**year_wrap.year_numbers(db, uid, y), "story": "", "story_lang": "ru",
+        # Старые сохранённые итоги не знают про обложки артистов и текстовый
+        # комментарий — досчитываем цифры на лету, историю не трогаем.
+        if year_wrap.needs_shape_refresh(row.numbers):
+            try:
+                row.numbers = year_wrap.year_numbers(db, uid, y)
+                db.commit()
+            except Exception:
+                db.rollback()
+        data = year_wrap.serialize(row, lang)
+        if lang:
+            data["comment"] = year_wrap.comment_of(row.numbers, row, lang)
+        return data
+    numbers = year_wrap.year_numbers(db, uid, y)
+    return {**numbers,
+            "story": "", "comment": year_wrap.comment_of(numbers, lang=lang),
+            "persona": year_wrap.persona_of(numbers, lang),
+            "comment_source": "numbers", "story_lang": "ru",
             "model": "", "status": "computed", "draft": True,
             "user_id": uid, "generated_at": None}
 

@@ -11,6 +11,7 @@ ArtistBan/Track), схему не меняем. Результат кладёт�
 """
 from __future__ import annotations
 
+import json
 from collections import Counter
 from datetime import datetime
 from typing import Any
@@ -43,8 +44,13 @@ def year_numbers(db, user_id: str, year: int) -> dict[str, Any]:
         "discoveries": 0, "discoveries_sample": [], "top_months": [],
         "new_likes": 0, "new_dislikes": 0, "new_bans": 0,
         "skips": 0, "replays": 0, "completes": 0,
+        "summary_text_ru": "", "summary_text_en": "",
     }
     if not hist:
+        base["summary_text_ru"] = _summary_text(base, year, "ru")
+        base["summary_text_en"] = _summary_text(base, year, "en")
+        base["persona_ru"] = _persona(base, "ru")
+        base["persona_en"] = _persona(base, "en")
         return base
 
     tids = [str(h.track_id) for h in hist if h.track_id]
@@ -86,22 +92,50 @@ def year_numbers(db, user_id: str, year: int) -> dict[str, Any]:
         PlayEvent.user_id == uid, PlayEvent.created_at >= start,
         PlayEvent.created_at < end).all())
 
-    return {
+    # Представительские треки артистов: обложка + самый игранный трек.
+    # Мобильный Wrapped показывает карточки артистов с картинкой, а в top_artists
+    # раньше были только имя и число — из-за этого всегда рисовалась иконка.
+    artist_cover_track: dict[str, str] = {}
+    artist_external: dict[str, str] = {}
+    artist_top_track: dict[str, str] = {}
+    for tid, _n in cnt.most_common():
+        t = meta.get(tid)
+        if not t or not t.artist_name:
+            continue
+        name = str(t.artist_name)
+        if name not in artist_cover_track:
+            artist_cover_track[name] = tid
+            if t.title:
+                artist_top_track[name] = str(t.title)
+        if name not in artist_external and t.artist_external_id:
+            artist_external[name] = str(t.artist_external_id)
+
+    out: dict[str, Any] = {
         "ok": True, "year": int(year), "plays": len(hist),
         "unique_tracks": len(cnt), "minutes": int(minutes),
         "active_days": len(days), "peak_hour": peak, "hours": hours,
         "top_tracks": [
             {"track_id": tid, "title": (meta[tid].title if tid in meta else "—"),
              "artist_name": (meta[tid].artist_name if tid in meta else None),
+             "album_name": (meta[tid].album_name if tid in meta else None),
+             "external_id": (meta[tid].external_id if tid in meta else None),
+             "duration_sec": (meta[tid].duration_sec if tid in meta else None),
              "plays": n}
             for tid, n in cnt.most_common(10)
         ],
-        "top_artists": [{"name": name, "plays": n} for name, n in ac.most_common(8)],
+        "top_artists": [
+            {"name": name, "plays": n,
+             "artist_external_id": artist_external.get(name),
+             "cover_track_id": artist_cover_track.get(name),
+             "top_track": artist_top_track.get(name)}
+            for name, n in ac.most_common(8)
+        ],
         "top_genres": [{"name": name, "plays": n} for name, n in gc.most_common(8)],
         "discoveries": len(firsts),
         "discoveries_sample": [
             {"track_id": tid, "title": (meta[tid].title if tid in meta else "—"),
-             "artist_name": (meta[tid].artist_name if tid in meta else None)}
+             "artist_name": (meta[tid].artist_name if tid in meta else None),
+             "external_id": (meta[tid].external_id if tid in meta else None)}
             for tid in firsts[:12]
         ],
         "top_months": [{"month": m, "plays": n} for m, n in months.most_common(12)],
@@ -109,6 +143,246 @@ def year_numbers(db, user_id: str, year: int) -> dict[str, Any]:
         "skips": events.get("skip", 0), "replays": events.get("replay", 0),
         "completes": events.get("complete", 0),
     }
+    out["summary_text_ru"] = _summary_text(out, year, "ru")
+    out["summary_text_en"] = _summary_text(out, year, "en")
+    out["persona_ru"] = _persona(out, "ru")
+    out["persona_en"] = _persona(out, "en")
+    return out
+
+
+def _summary_text(numbers: dict[str, Any], year: int, lang: str) -> str:
+    """Короткий человеческий итог без LLM.
+
+    Нужен, чтобы экран «Итоги года» не оставался без комментария, когда
+    AI-провайдер не настроен. Текст строится только по точным цифрам.
+    """
+    ru = lang != "en"
+    plays = int(numbers.get("plays") or 0)
+    if plays <= 0:
+        return (f"За {year} год пока нет прослушиваний — как только музыка "
+                f"появится, итоги соберутся автоматически."
+                if ru else
+                f"There are no plays for {year} yet — the recap will build "
+                f"itself as soon as you listen to something.")
+    minutes = int(numbers.get("minutes") or 0)
+    unique = int(numbers.get("unique_tracks") or 0)
+    artists = numbers.get("top_artists") or []
+    genres = numbers.get("top_genres") or []
+    artist = str((artists[0] or {}).get("name") or "") if artists else ""
+    genre = str((genres[0] or {}).get("name") or "") if genres else ""
+    discoveries = int(numbers.get("discoveries") or 0)
+    active_days = int(numbers.get("active_days") or 0)
+    peak = numbers.get("peak_hour")
+    parts: list[str] = []
+    if ru:
+        parts.append(f"За {year} год — {plays} прослушиваний, {unique} "
+                     f"уникальных треков и примерно {minutes} минут музыки.")
+        if artist:
+            parts.append(f"Чаще всего звучал {artist}.")
+        if genre:
+            parts.append(f"Главный жанр года — {genre}.")
+        if discoveries:
+            parts.append(f"Открытий за год: {discoveries}.")
+        if active_days:
+            parts.append(f"Музыка была с тобой {active_days} дней.")
+        if peak is not None:
+            parts.append(f"Пик прослушиваний — около {int(peak)}:00.")
+    else:
+        parts.append(f"In {year} you played {plays} tracks — {unique} unique "
+                     f"tracks and about {minutes} minutes of music.")
+        if artist:
+            parts.append(f"Your most played artist was {artist}.")
+        if genre:
+            parts.append(f"The genre of the year was {genre}.")
+        if discoveries:
+            parts.append(f"You discovered {discoveries} tracks.")
+        if active_days:
+            parts.append(f"Music was with you on {active_days} days.")
+        if peak is not None:
+            parts.append(f"Your listening peak was around {int(peak)}:00.")
+    return " ".join(parts)
+
+
+# ---- Прозвище (музыкальное альтер-эго) для карточек итогов ----------------
+# Детерминированный подбор по главному жанру: экран не остаётся без прозвища,
+# даже когда AI-провайдер не настроен. LLM может переопределить nickname
+# (см. _llm_persona), но эмодзи и цвета остаются стабильными.
+_PERSONA_GENRES: list[tuple[tuple[str, ...], dict[str, Any]]] = [
+    (("techno", "house", "electronic", "edm", "dance", "trance", "dnb",
+      "drum", "dubstep", "electro", "synth", "disco", "hardstyle", "rave"),
+     {"ru": ("Зажигатель танцпола",
+             "Твоя энергия превращает любой плейлист в вечеринку."),
+      "en": ("Dancefloor Igniter",
+             "Your energy turns any playlist into a party."),
+      "emoji": "🕺", "colors": ["#FF6D00", "#FFD600"]}),
+    (("rock", "metal", "punk", "grunge", "hardcore", "alternative"),
+     {"ru": ("Рок-бунтарь", "Гитарный напор и никаких компромиссов."),
+      "en": ("Rock Rebel", "Guitar-driven and uncompromising."),
+      "emoji": "🎸", "colors": ["#D32F2F", "#7B1FA2"]}),
+    (("hip", "rap", "trap", "drill", "grime"),
+     {"ru": ("Хип-хоп рассказчик", "Ритм, панчи и истории на повтор."),
+      "en": ("Hip-Hop Storyteller", "Rhythm, punchlines and stories on repeat."),
+      "emoji": "🎤", "colors": ["#6A1B9A", "#FFB300"]}),
+    (("jazz", "blues", "soul", "funk", "r&b", "rnb"),
+     {"ru": ("Соул-романтик", "Тёплый грув и бархатный вечер."),
+      "en": ("Soul Romantic", "Warm groove and a velvet evening."),
+      "emoji": "🎷", "colors": ["#4E342E", "#FFB74D"]}),
+    (("classical", "orchestra", "opera", "piano", "baroque", "symphony"),
+     {"ru": ("Классический эстет", "Большая форма, глубина и тишина между нотами."),
+      "en": ("Classical Aesthete", "Big form, depth and silence between notes."),
+      "emoji": "🎻", "colors": ["#263238", "#90A4AE"]}),
+    (("indie", "folk", "acoustic", "country", "singer"),
+     {"ru": ("Инди-мечтатель", "Тёплые акустические истории и свой мир."),
+      "en": ("Indie Dreamer", "Warm acoustic stories and a world of your own."),
+      "emoji": "🌿", "colors": ["#1B5E20", "#81C784"]}),
+    (("ambient", "chill", "lofi", "lo-fi", "sleep", "downtempo", "new age"),
+     {"ru": ("Ночной созерцатель", "Тихие текстуры для мыслей и темноты."),
+      "en": ("Night Contemplator", "Quiet textures for thoughts and the dark."),
+      "emoji": "🌙", "colors": ["#1A237E", "#7986CB"]}),
+    (("reggae", "ska", "latin", "salsa", "afro"),
+     {"ru": ("Солнечный волновод", "Ритм, который греет даже зимой."),
+      "en": ("Sunny Wave Rider", "A rhythm that warms you even in winter."),
+      "emoji": "🌴", "colors": ["#F57F17", "#00C853"]}),
+    (("pop", "dance pop", "k-pop", "j-pop"),
+     {"ru": ("Поп-звезда", "Хиты, припевы и настроение на максимум."),
+      "en": ("Pop Star", "Hooks, choruses and maximum mood."),
+      "emoji": "✨", "colors": ["#E91E63", "#FF80AB"]}),
+]
+_PERSONA_DEFAULT: dict[str, Any] = {
+    "ru": ("Музыкальный путешественник",
+           "Жанры меняются, а вкус остаётся твоим."),
+    "en": ("Musical Wanderer", "Genres change, your taste stays yours."),
+    "emoji": "🎵", "colors": ["#1DB954", "#0D47A1"],
+}
+_PERSONA_NIGHT: dict[str, Any] = {
+    "ru": ("Ночной созерцатель", "Тихие текстуры для мыслей и темноты."),
+    "en": ("Night Contemplator", "Quiet textures for thoughts and the dark."),
+    "emoji": "🌙", "colors": ["#1A237E", "#7986CB"],
+}
+
+
+def _persona(numbers: dict[str, Any], lang: str) -> dict[str, Any]:
+    """Детерминированное альтер-эго: прозвище, эмодзи, градиент, описание."""
+    ru = not str(lang or "ru").lower().startswith("en")
+    genres = [str((g or {}).get("name") or "").lower()
+              for g in (numbers.get("top_genres") or []) if isinstance(g, dict)]
+    chosen: dict[str, Any] | None = None
+    for keys, meta in _PERSONA_GENRES:
+        if any(k in g for g in genres for k in keys):
+            chosen = meta
+            break
+    if chosen is None:
+        peak = numbers.get("peak_hour")
+        if isinstance(peak, int) and (peak >= 22 or peak <= 5):
+            chosen = _PERSONA_NIGHT
+        else:
+            chosen = _PERSONA_DEFAULT
+    nickname, description = chosen["ru" if ru else "en"]
+    return {
+        "nickname": nickname,
+        "tagline": "Ваше музыкальное альтер-эго" if ru
+        else "Your musical alter ego",
+        "description": description,
+        "emoji": chosen["emoji"],
+        "colors": list(chosen["colors"]),
+        "source": "numbers",
+    }
+
+
+def persona_of(numbers: dict[str, Any] | None,
+               lang: str | None = None) -> dict[str, Any]:
+    """Локализованное альтер-эго из сохранённых цифр (+ LLM-override)."""
+    nums = numbers or {}
+    code = "en" if str(lang or "ru").lower().startswith("en") else "ru"
+    base = dict(nums.get(f"persona_{code}") or nums.get("persona_ru") or {})
+    if not base:
+        base = _persona(nums, code)
+    override = nums.get("persona_llm") or {}
+    if (override.get("nickname")
+            and str(override.get("lang") or "").lower().startswith(code)):
+        base["nickname"] = str(override["nickname"])[:60]
+        if override.get("description"):
+            base["description"] = str(override["description"])[:160]
+        base["source"] = "llm"
+    return base
+
+
+def _parse_json_obj(text: str) -> dict[str, Any]:
+    """Достаёт JSON-объект из ответа LLM, даже если он в ```-блоке."""
+    raw = str(text or "").strip()
+    if raw.startswith("```"):
+        raw = raw.strip("`").strip()
+        if raw.lower().startswith("json"):
+            raw = raw[4:].lstrip()
+    start, end = raw.find("{"), raw.rfind("}")
+    if start < 0 or end <= start:
+        return {}
+    try:
+        obj = json.loads(raw[start:end + 1])
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def _llm_persona(numbers: dict[str, Any], year: int,
+                 lang: str) -> dict[str, Any] | None:
+    """Прозвище от LLM. None — оставляем детерминированное."""
+    try:
+        from app.services import ai
+
+        if not ai.is_configured():
+            return None
+        code = "en" if str(lang).lower().startswith("en") else "ru"
+        genres = ", ".join(str(g.get("name")) for g in
+                           (numbers.get("top_genres") or [])[:5]) or "—"
+        artists = ", ".join(str(a.get("name")) for a in
+                            (numbers.get("top_artists") or [])[:3]) or "—"
+        plays = numbers.get("plays")
+        if code == "ru":
+            prompt = (
+                "Придумай музыкальное альтер-эго слушателя — короткое яркое "
+                "прозвище (2–4 слова) и одну фразу-описание. Опирайся только "
+                f"на данные: жанры — {genres}; артисты — {artists}; "
+                f"прослушиваний за {year} — {plays}. Ответь строго JSON: "
+                '{"nickname": "...", "description": "..."} без markdown.'
+            )
+        else:
+            prompt = (
+                "Invent a musical alter ego for a listener: a short vivid "
+                "(2–4 words) nickname and a one-line description. Use only "
+                f"these facts: genres — {genres}; artists — {artists}; plays "
+                f"in {year} — {plays}. Reply with strict JSON "
+                '{"nickname": "...", "description": "..."} without markdown.'
+            )
+        answer = str(ai.chat(
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.9, max_tokens=160) or "")
+        data = _parse_json_obj(answer)
+        nickname = str(data.get("nickname") or "").strip()
+        if not nickname:
+            return None
+        return {
+            "nickname": nickname[:60],
+            "description": str(data.get("description") or "").strip()[:160],
+            "lang": code,
+        }
+    except Exception as e:  # noqa: BLE001
+        logger.warning("year persona failed (numbers kept): {}", e)
+        return None
+
+
+def needs_shape_refresh(numbers: dict | None) -> bool:
+    """Нужно ли досчитать новые поля для сохранённых ранее итогов."""
+    if not numbers:
+        return True
+    if "summary_text_ru" not in numbers:
+        return True
+    if "persona_ru" not in numbers:
+        return True
+    arts = numbers.get("top_artists") or []
+    if arts and isinstance(arts[0], dict) and "cover_track_id" not in arts[0]:
+        return True
+    return False
 
 
 def _prompt(n: dict[str, Any], year: int, lang: str) -> str:
@@ -169,17 +443,35 @@ def _story(numbers: dict[str, Any], year: int, lang: str) -> tuple[str, str, str
         return "", "", "numbers"
 
 
-def serialize(row) -> dict[str, Any]:
+def comment_of(numbers: dict[str, Any] | None, row=None,
+               lang: str | None = None) -> str:
+    """Текст итогов: LLM-история, иначе локальный шаблон на нужном языке."""
+    story = str(getattr(row, "story", None) or "") if row is not None else ""
+    if story:
+        return story
+    nums = numbers or {}
+    lang = str(lang or getattr(row, "story_lang", None) or "ru")
+    if lang.startswith("en"):
+        return str(nums.get("summary_text_en") or nums.get("summary_text_ru") or "")
+    return str(nums.get("summary_text_ru") or nums.get("summary_text_en") or "")
+
+
+def serialize(row, lang: str | None = None) -> dict[str, Any]:
+    numbers = row.numbers or {}
     return {
         "ok": True, "user_id": str(row.user_id), "year": int(row.year),
-        "numbers": row.numbers or {}, "story": row.story or "",
+        "numbers": numbers, "story": row.story or "",
+        "comment": comment_of(numbers, row, lang),
+        "persona": persona_of(numbers, lang or row.story_lang or "ru"),
+        "comment_source": "llm" if row.story else "numbers",
         "story_lang": row.story_lang or "ru", "model": row.model or "",
         "status": row.status or "ready", "draft": bool(row.draft),
         "generated_at": row.generated_at.isoformat() if row.generated_at else None,
     }
 
 
-def _notify_once(db, user_id: str, year: int, phase: str, lang: str) -> None:
+def _notify_once(db, user_id: str, year: int, phase: str, lang: str,
+                 persona: dict[str, Any] | None = None) -> None:
     """Одно завлекающее уведомление на (пользователь, год, фаза)."""
     from app.db.models import AppSetting
     from app.services import notify as _notify
@@ -188,12 +480,18 @@ def _notify_once(db, user_id: str, year: int, phase: str, lang: str) -> None:
     try:
         if db.get(AppSetting, key) is not None:
             return
+        nickname = str((persona or {}).get("nickname") or "").strip()
         if lang == "en":
             title = f"Your {year} year in review is ready"
-            body = "A whole year of music in one page — take a look before it slips away."
+            body = (f"Your musical alter ego is “{nickname}”. "
+                    f"Take a look at your year." if nickname else
+                    "A whole year of music in one page — take a look before "
+                    "it slips away.")
         else:
             title = f"Итоги {year} года готовы"
-            body = "Целый год музыки на одной странице — загляни, пока не забыл."
+            body = (f"Твоё музыкальное альтер-эго — «{nickname}». "
+                    f"Загляни в свои итоги." if nickname else
+                    "Целый год музыки на одной странице — загляни, пока не забыл.")
         if _notify.notify(db, "info", title, body, user_id=user_id,
                           link=f"/year?year={year}",
                           meta={"route": "wrapped", "year": int(year)}) is not None:
@@ -219,9 +517,12 @@ def generate(db, user_id: str, year: int, *, lang: str = "ru",
     if row is not None and not force:
         # Финал уже есть — черновик не перезаписываем; черновик можно обновить финалом.
         if draft or not row.draft:
-            return serialize(row)
+            return serialize(row, lang)
 
     numbers = year_numbers(db, uid, year)
+    persona_override = _llm_persona(numbers, year, lang)
+    if persona_override:
+        numbers["persona_llm"] = persona_override
     story, model, status = _story(numbers, year, lang)
     if row is None:
         row = YearSummary(user_id=uid, year=year)
@@ -239,9 +540,10 @@ def generate(db, user_id: str, year: int, *, lang: str = "ru",
         logger.warning("year summary save failed: {}", e)
         db.rollback()
         return {"ok": False, "error": str(e)[:200], "year": year, "user_id": uid}
-    _notify_once(db, uid, year, "draft" if draft else "final", lang)
+    _notify_once(db, uid, year, "draft" if draft else "final", lang,
+                 persona=persona_of(numbers, lang))
     logger.info("year summary {}:{} draft={} status={}", uid, year, draft, status)
-    return serialize(row)
+    return serialize(row, lang)
 
 
 def run_cron(db, year: int, draft: bool, lang: str = "ru") -> dict[str, Any]:

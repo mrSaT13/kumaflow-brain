@@ -8,7 +8,7 @@ import { useConfirm } from "@/components/dialog";
 import { useToast, fmtErr } from "@/components/toasts";
 import { api, type LogLine } from "@/lib/api";
 import { useIsAdmin } from "@/lib/useIsAdmin";
-import { fmtDate, PHASE_LABELS, STATUS_LABELS, STATUS_TONE } from "@/lib/format";
+import { fmtDate, fmtProgress, PHASE_LABELS, STATUS_LABELS, STATUS_TONE } from "@/lib/format";
 
 function ProgressBar({ value, total }: { value: number; total: number }) {
   const pct = total > 0 ? Math.min(100, Math.round((value / total) * 100)) : 0;
@@ -263,7 +263,7 @@ export default function ScansPage() {
                   </div>
                   <ProgressBar value={cur.processed_items} total={cur.total_items} />
                   <div className="text-xs text-muted">
-                    {cur.processed_items} / {cur.total_items}
+                    {fmtProgress(cur.processed_items, cur.total_items)}
                   </div>
                   {cur.error && <div className="text-xs text-rose-600">{cur.error}</div>}
                 </div>
@@ -299,7 +299,7 @@ export default function ScansPage() {
                         <Badge tone={STATUS_TONE[r.status]}>{STATUS_LABELS[r.status]}</Badge>
                       </td>
                       <td className="tabular-nums text-muted">
-                        {r.processed_items} / {r.total_items}
+                        {fmtProgress(r.processed_items, r.total_items)}
                       </td>
                       <td className="text-muted text-xs">{fmtDate(r.started_at)}</td>
                       <td className="text-muted text-xs">{fmtDate(r.finished_at)}</td>

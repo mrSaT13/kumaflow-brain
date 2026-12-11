@@ -186,7 +186,13 @@ def _retry_run(run: ScanRun, db: Session) -> ScanRun:
     if fn is None:
         raise HTTPException(400, f"фазу {run.phase} нельзя перезапустить из UI")
     kw = _merge_kwargs(base, scan_runs.kwargs_of(run))
-    return _start_run(run.phase, fn, db, job_timeout=timeout, job_kwargs=kw)
+    total = 0
+    if run.phase in ("sonar", "clap", "clap_audio"):
+        # Бэкфиллы считают прогресс от размера библиотеки — задаём знаменатель
+        # сразу, чтобы после «Повторить» не висело «N / 0».
+        total = db.query(models.Track).count()
+    return _start_run(run.phase, fn, db, total=total, job_timeout=timeout,
+                      job_kwargs=kw)
 
 
 @router.post("/library", dependencies=[Depends(require_admin)])

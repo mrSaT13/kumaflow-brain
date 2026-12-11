@@ -40,6 +40,14 @@ export function fmtNumber(n?: number | null) {
   return new Intl.NumberFormat("ru-RU").format(n);
 }
 
+/** «Готово / всего». Если total ещё неизвестен — только «готово». */
+export function fmtProgress(value?: number | null, total?: number | null) {
+  const done = value ?? 0;
+  const all = total ?? 0;
+  if (all > 0) return `${fmtNumber(done)} / ${fmtNumber(all)}`;
+  return done > 0 ? fmtNumber(done) : "—";
+}
+
 export const PHASE_LABELS: Record<string, string> = {
   library: "Сканирование библиотеки",
   navidrome_reconcile: "Сверка ID Navidrome",

@@ -2514,6 +2514,10 @@ def sonar_enroll(*args, **kwargs) -> dict:
             if run:
                 run.total_items = total
                 run.processed_items = 0
+                # Фиксируем знаменатель сразу: расчёт отпечатков и выборка
+                # пачки на большой библиотеке заметно не мгновенны, а UI не
+                # должен показывать «70497 / 0».
+                db.commit()
             q = db.query(Track)
             # Точное покрытие: отпечатки — distinct track_id, поэтому
             # total - len(have) и есть «сколько уже готово».
@@ -2591,6 +2595,10 @@ def sonar_enroll(*args, **kwargs) -> dict:
                 r = _db.get(ScanRun, run_id) if run_id else None
                 if r:
                     r.processed_items = done_base + len(todos)
+                    if not r.total_items:
+                        # Страховка: знаменатель не должен остаться нулевым,
+                        # иначе история рисует «70497 / 0».
+                        r.total_items = total
                 remaining = max(0, total - len(_sonar.fingerprinted_ids(_db)))
         _append_log(run_id, "info",
                     f"Sonar пачка готова ok:{ok} fail:{fail} skip:{skipped}, "
@@ -2601,7 +2609,7 @@ def sonar_enroll(*args, **kwargs) -> dict:
 
             _sruns.chain_run(run_id, "sonar", sonar_enroll, job_timeout=7200,
                              kwargs={"limit": chunk_limit, "force": False},
-                             remaining=remaining)
+                             remaining=remaining, total=total)
         return {"status": "success", "ok": ok, "failed": fail,
                 "skipped": skipped, "remaining": remaining}
     except Exception as e:  # noqa: BLE001

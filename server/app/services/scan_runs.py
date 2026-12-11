@@ -187,13 +187,18 @@ def _log(run_id: str, level: str, message: str) -> None:
 
 def chain_run(run_id: str, phase: str, fn: Callable[..., Any], *,
               job_timeout: int, kwargs: dict | None = None,
-              remaining: int = 0, note: str = "") -> str | None:
+              remaining: int = 0, total: int = 0, note: str = "") -> str | None:
     """Поставить следующую пачку той же задачи. Возвращает id нового run.
 
     Один RQ-job = одна пачка: даже если job убьют по таймауту, уже
     обработанное сохранено (commit каждые N треков), а следующая пачка
     стартует сама. Защита от дублей: если по фазе уже есть живой run
     (например, сторож успел перезапустить), вторую пачку не ставим.
+
+    `total` — знаменатель прогресса. Для пачек-бэкфиллов (sonar/clap/
+    clap_audio) он известен заранее (размер библиотеки), поэтому новый run
+    сразу получает осмысленный total, а не 0: иначе в истории прогресс
+    выглядел как «70497 / 0», пока воркер не подхватит пачку.
     """
     if not run_id:
         return None
@@ -206,6 +211,13 @@ def chain_run(run_id: str, phase: str, fn: Callable[..., Any], *,
             cur = db.get(ScanRun, run_id)
             if cur is None or cur.server_id is None:
                 return None
+            if total <= 0 and phase in ("sonar", "clap", "clap_audio"):
+                try:
+                    from app.db.models import Track
+
+                    total = int(db.query(Track).count())
+                except Exception:  # noqa: BLE001 — прогресс не должен ломать цепочку
+                    total = 0
             busy = (
                 db.query(ScanRun)
                 .filter(
@@ -225,7 +237,7 @@ def chain_run(run_id: str, phase: str, fn: Callable[..., Any], *,
                     server_id=cur.server_id,
                     phase=phase,
                     status="running",
-                    total_items=0,
+                    total_items=max(0, int(total)),
                     processed_items=0,
                     started_at=datetime.utcnow(),
                     metadata_extra={

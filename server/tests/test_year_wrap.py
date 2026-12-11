@@ -43,12 +43,32 @@ def test_year_numbers_and_generate(monkeypatch):
         assert n["active_days"] == 3
         assert n["top_artists"][0]["name"] == "Artist"
         assert n["top_artists"][0]["plays"] == 3
+        # Wrapped на мобиле рисует обложку артиста по cover_track_id.
+        assert n["top_artists"][0]["cover_track_id"] in tids
+        assert n["top_tracks"][0]["external_id"].startswith("year-t")
+        assert n["summary_text_ru"]
+        assert n["summary_text_en"]
+        # Прозвище (музыкальное альтер-эго) есть всегда, даже без LLM.
+        assert n["persona_ru"]["nickname"]
+        assert n["persona_en"]["nickname"]
+        assert n["persona_ru"]["emoji"]
+        assert len(n["persona_ru"]["colors"]) == 2
 
         draft = year_wrap.generate(db, uid, 2026, draft=True)
         assert draft["ok"] is True
         assert draft["draft"] is True
         assert draft["story"] == ""
         assert draft["status"] == "numbers"
+        # Без LLM клиент всё равно получает текстовый комментарий.
+        assert draft["comment"]
+        assert draft["comment_source"] == "numbers"
+        assert draft["persona"]["nickname"]
+        assert draft["persona"]["source"] == "numbers"
+        # Прозвище попадает и в текст уведомления («твоё альтер-эго — …»).
+        note = db.query(models.Notification).filter(
+            models.Notification.user_id == uid).first()
+        assert note is not None
+        assert draft["persona"]["nickname"] in (note.body or "")
 
         # повтор черновика не пересчитывает, уведомление одно
         again = year_wrap.generate(db, uid, 2026, draft=True)
@@ -66,3 +86,33 @@ def test_year_numbers_and_generate(monkeypatch):
         assert db.query(models.YearSummary).count() == 1
     finally:
         db.close()
+
+
+def test_year_persona_from_llm(monkeypatch):
+    """LLM переопределяет прозвище, но цифры и эмодзи остаются."""
+    monkeypatch.setattr(ai, "is_configured", lambda: True)
+
+    def fake_chat(messages, **kwargs):
+        prompt = messages[0]["content"]
+        if "альтер-эго" in prompt:
+            return ('```json\n{"nickname": "Ледяной зажигатель", '
+                    '"description": "Пульс ночи."}\n```')
+        return "История года."
+
+    monkeypatch.setattr(ai, "chat", fake_chat)
+    db = SessionLocal()
+    try:
+        uid, _ = _setup(db)
+        res = year_wrap.generate(db, uid, 2026, lang="ru",
+                                 draft=True, force=True)
+        assert res["persona"]["nickname"] == "Ледяной зажигатель"
+        assert res["persona"]["description"] == "Пульс ночи."
+        assert res["persona"]["source"] == "llm"
+        # Эмодзи/цвета — из детерминированной базы по жанру.
+        assert res["persona"]["emoji"]
+        assert len(res["persona"]["colors"]) == 2
+        assert res["comment"] == "История года."
+        assert res["comment_source"] == "llm"
+    finally:
+        db.close()
+

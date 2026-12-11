@@ -7,7 +7,7 @@ import { Badge, Card, PageHeader, Section, Stat, Button, CountUp } from "@/compo
 import NowPlaying from "@/components/NowPlaying";
 import { api } from "@/lib/api";
 import { useIsAdmin } from "@/lib/useIsAdmin";
-import { fmtNumber, PHASE_LABELS, STATUS_LABELS, STATUS_TONE, fmtDate } from "@/lib/format";
+import { fmtNumber, fmtProgress, PHASE_LABELS, STATUS_LABELS, STATUS_TONE, fmtDate } from "@/lib/format";
 
 export default function HomePage() {
   // Счётчики обзора — единственный виджет, который меняется при сканировании.
@@ -58,7 +58,7 @@ export default function HomePage() {
                 {STATUS_LABELS[current.current.status]}
               </Badge>
               <div className="ml-auto text-xs text-muted">
-                {current.current.processed_items} / {current.current.total_items}
+                {fmtProgress(current.current.processed_items, current.current.total_items)}
               </div>
               <Link href="/scans" className="kuma-link text-sm">Открыть логи →</Link>
             </div>

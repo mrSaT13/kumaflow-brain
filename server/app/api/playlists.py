@@ -183,6 +183,23 @@ def unhide_playlist(playlist_id: str, db: Session = Depends(get_db)):
     return {"ok": True, "is_hidden": False}
 
 
+@router.get("/kinds")
+def list_kinds(lang: str | None = None) -> dict:
+    """Каталог типов плейлистов Brain (для PC, мобилки и веба).
+
+    Клиент рисует из него разделы, а генерацию просит через
+    `POST /api/playlists/generate` с `{kind, n, params}`.
+    """
+    from app.services import playlist_kinds
+
+    return {
+        "ok": True,
+        "kinds": playlist_kinds.catalog(),
+        "defaults": {"n": 30, "min_n": 5, "max_n": 100},
+        "lang": (lang or "ru")[:2].lower(),
+    }
+
+
 @router.get("/{playlist_id}")
 def get_playlist(playlist_id: str, db: Session = Depends(get_db)):
     try:
@@ -633,6 +650,139 @@ def ai_generate(payload: dict, request: Request, db: Session = Depends(get_db)):
         retention = {"error": str(e)[:200]}
     return {"playlist_id": str(p.id), "name": p.name, "comment": p.comment, "tracks": len(ids), "from_fallback": res.get("from_fallback"), "ids": ids,
             "pushed": bool(push.get("ok")), "push": push, "retention": retention}
+
+
+class GenerateByKindIn(BaseModel):
+    kind: str
+    n: int | None = None
+    user_id: str | None = None
+    params: dict | None = None
+
+
+def _resolve_user(db: Session, user_id: str | None):
+    """id (uuid или внешний) → MediaUser. None — не нашли."""
+    if not user_id:
+        return None
+    from app.db.models import MediaUser
+
+    u = db.get(MediaUser, str(user_id))
+    if u is not None:
+        return u
+    try:
+        return db.query(MediaUser).filter(
+            MediaUser.external_id == str(user_id)).first()
+    except Exception:
+        return None
+
+
+def _generate_smart(db: Session, kind, smart_name: str, user_id: str | None,
+                    n: int, params: dict) -> dict:
+    """Типы discoveries/forgotten/night/sport — тот же генератор, что в воркере."""
+    from datetime import date, datetime
+
+    from app.services import smart as _smart
+    from app.services.orchestrator import create_energy_wave
+
+    u = _resolve_user(db, user_id)
+    if u is None:
+        raise HTTPException(404, "user not found")
+    server = resolve_active_server(db)
+    db.commit()
+    gen = _smart.GENERATORS.get(smart_name)
+    if gen is None:
+        raise HTTPException(500, f"smart generator '{smart_name}' not found")
+    kwargs: dict = {}
+    if smart_name == "forgotten" and params.get("days") is not None:
+        try:
+            kwargs["days"] = max(1, int(params["days"]))
+        except (TypeError, ValueError):
+            pass
+    tids = gen(db, str(u.id), n=n, **kwargs) or []
+    if not tids:
+        return {"playlist_id": None, "tracks": 0, "name": None,
+                "mode": kind.producer, "pushed": False,
+                "message": "нет данных для этого типа"}
+    try:
+        tracks = [t for t in (db.get(Track, tid) for tid in tids) if t]
+        waved = create_energy_wave(tracks)
+        order = {str(t.id): i for i, t in enumerate(waved)}
+        tids = sorted(tids, key=lambda tid: order.get(tid, 999))
+    except Exception:
+        pass
+    today = date.today()
+    for old in db.query(Playlist).filter(
+            Playlist.is_auto_generated.is_(True),
+            Playlist.server_id == server.id,
+            Playlist.owner_user_id == u.id,
+            Playlist.name.like(f"{kind.title_ru} %")).all():
+        db.query(PlaylistTrack).filter(
+            PlaylistTrack.playlist_id == old.id).delete()
+        db.delete(old)
+    db.flush()
+    p = Playlist(
+        id=str(uuid.uuid4()), server_id=server.id, owner_user_id=u.id,
+        name=f"{kind.title_ru} · {today.isoformat()}",
+        comment=f"для {u.username}",
+        is_auto_generated=True,
+        generated_for_date=datetime.combine(today, datetime.min.time()),
+    )
+    db.add(p)
+    db.flush()
+    for pos, tid in enumerate(tids):
+        db.add(PlaylistTrack(playlist_id=p.id, track_id=tid, position=pos))
+    db.commit()
+    push = _auto_push(db, str(p.id))
+    return {"playlist_id": str(p.id), "name": p.name, "comment": p.comment,
+            "tracks": len(tids), "mode": kind.producer,
+            "pushed": bool(push.get("ok")), "push": push}
+
+
+@router.post("/generate")
+def generate_by_kind(payload: GenerateByKindIn, request: Request,
+                     db: Session = Depends(get_db)):
+    """Единая генерация: `{kind, n, user_id, params}`.
+
+    Алиасы (`daily-mix`, `discover-weekly`, `workout`, …) принимаются, чтобы
+    клиенты PC и мобилки не переучивались. Старые endpoint'ы не тронуты.
+    """
+    from app.services import playlist_kinds as _pk
+
+    kind = _pk.get(payload.kind)
+    if kind is None:
+        raise HTTPException(
+            404,
+            f"unknown kind: {payload.kind}. "
+            f"Смотри /api/playlists/kinds",
+        )
+    params = dict(payload.params or {})
+    n = _pk.clamp_n(kind, payload.n if payload.n is not None else params.get("n"))
+    user_id = payload.user_id or params.get("user_id")
+    user_id = str(user_id) if user_id else None
+    _check_body_user(getattr(getattr(request, "state", None), "brain_token", None),
+                     user_id)
+    params.pop("user_id", None)
+    params.pop("n", None)
+
+    if kind.producer == "daily":
+        query = str(params.get("query") or "").strip() or None
+        res = generate_daily(GenerateIn(n=n, user_id=user_id, query=query),
+                             request, db)
+    elif kind.producer == "my_wave":
+        res = my_wave({"user_id": user_id, "n": n,
+                       "seed_track_id": params.get("seed_track_id"),
+                       "mood": params.get("mood")}, request, db)
+    elif kind.producer == "weekly_discovery":
+        res = weekly_discovery({"user_id": user_id, "n": n}, request, db)
+    elif kind.producer == "ai":
+        query = str(params.get("query") or "").strip()
+        if not query:
+            raise HTTPException(400, "params.query required for kind=ai")
+        res = ai_generate({"user_id": user_id, "n": n, "query": query},
+                          request, db)
+    else:
+        smart_name = _pk.smart_kind(kind.producer) or kind.id
+        res = _generate_smart(db, kind, smart_name, user_id, n, params)
+    return {"ok": True, "kind": kind.id, **(res or {})}
 
 
 @router.post("/{playlist_id}/export")
