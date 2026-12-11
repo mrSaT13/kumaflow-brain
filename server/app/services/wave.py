@@ -338,6 +338,10 @@ ACTIVITY_HARD: dict[str, dict] = {
     'sleep': {'energy_max': 0.35, 'tempo_max': 95},
     'rest': {'energy_max': 0.4, 'tempo_max': 100},
     'workout': {'energy_min': 0.65, 'tempo_min': 120},
+    # Party — не «просто энергично»: без dance_min в «Вечеринку» попадал
+    # любой быстрый рок/метал. top_up_mood_pool добирает ближайшие треки,
+    # если прошедших меньше пачки, поэтому пустой волны это не даёт.
+    'party': {'energy_min': 0.65, 'tempo_min': 115, 'dance_min': 0.5},
 }
 # Жанр -> муд для треков без анализа (фолбек, пока нет TrackFeatures).
 # Точный звук всегда побеждает: как только трек проанализирован, решает аудио.
@@ -2164,6 +2168,10 @@ def score_candidates(db, user_id: str, candidate_ids: list[str],
                 if 'tempo_max' in _act_preset and bpm and bpm > _act_preset['tempo_max']:
                     _aok = False
                 if 'valence_min' in _act_preset and va < _act_preset['valence_min']:
+                    _aok = False
+                # dance_min был в пресетах (party), но не проверялся: «Вечеринка»
+                # фактически означала только «энергично и быстро», без танца.
+                if 'dance_min' in _act_preset and da < _act_preset['dance_min']:
                     _aok = False
                 if _aok:
                     ctx += 0.10

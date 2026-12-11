@@ -195,7 +195,8 @@ def _notify_once(db, user_id: str, year: int, phase: str, lang: str) -> None:
             title = f"Итоги {year} года готовы"
             body = "Целый год музыки на одной странице — загляни, пока не забыл."
         if _notify.notify(db, "info", title, body, user_id=user_id,
-                          link=f"/year?year={year}") is not None:
+                          link=f"/year?year={year}",
+                          meta={"route": "wrapped", "year": int(year)}) is not None:
             db.add(AppSetting(key=key, value={"notified": True}))
             db.commit()
     except Exception as e:  # noqa: BLE001
