@@ -1032,6 +1032,9 @@ def navidrome_reconcile(run_id: str, *args, **kwargs) -> dict:
         current_ids: set[str] = set()
         current_album_ids: set[str] = set()
         current_artist_ids: set[str] = set()
+        # normalized path -> текущая песня Navidrome (id/метаданные). Нужно,
+        # чтобы обновлять external_id на месте по пути, а не плодить дубли.
+        current_song_by_path: dict[str, dict] = {}
 
         def _progress(done: int, total: int) -> None:
             try:
@@ -1044,6 +1047,8 @@ def navidrome_reconcile(run_id: str, *args, **kwargs) -> dict:
                 pass
 
         async def _collect_snapshot():
+            from app.services.dedup import _norm_file_path
+
             async with SubsonicClient(url, auth, timeout=120.0) as client:
                 if not await client.ping():
                     raise RuntimeError("ping failed — проверьте URL/логин/пароль/токен Navidrome")
@@ -1145,6 +1150,15 @@ def navidrome_reconcile(run_id: str, *args, **kwargs) -> dict:
                                     if sid:
                                         current_ids.add(str(sid))
                                     if isinstance(song, dict):
+                                        _sp = song.get("path")
+                                        if sid and _sp:
+                                            current_song_by_path[_norm_file_path(str(_sp))] = {
+                                                "id": str(sid),
+                                                "path": str(_sp),
+                                                "title": song.get("title"),
+                                                "artist": song.get("artist"),
+                                                "album": song.get("album"),
+                                            }
                                         for key in ("artistId", "albumArtistId"):
                                             value = song.get(key)
                                             if value:
@@ -1178,10 +1192,50 @@ def navidrome_reconcile(run_id: str, *args, **kwargs) -> dict:
         if not current_ids:
             raise RuntimeError("Navidrome вернул пустой снимок — сверка пропущена")
 
-        # Сверка умеет только сшивать уже импортированные строки. Если после
-        # рескана Navidrome в базе ещё нет новых ID, сначала нужен library_scan:
-        # иначе старые строки останутся без пары (и sonic-анализ продолжит
-        # получать code=70 на устаревшие external_id).
+        # 1) Сначала обновляем external_id по совпадению пути — без вставки
+        # новых строк. После рескана Navidrome ID меняется, а путь к файлу
+        # остаётся тем же. Это сохраняет фичи, историю и лайки на той же
+        # записи и не плодит дубли. Library_scan для таких треков не нужен.
+        fixed_paths = 0
+        try:
+            from app.services.dedup import _norm_file_path
+            from app.services.playable import is_local_source
+
+            with session_scope() as db_fix:
+                rows = db_fix.query(Track).filter(Track.server_id == server_id).all()
+                known = {str(r.external_id or "") for r in rows}
+                by_path: dict[str, list] = {}
+                for row in rows:
+                    ext = str(row.external_id or "")
+                    if not ext or ext in current_ids or is_local_source(ext):
+                        continue
+                    if not row.path:
+                        continue
+                    key = _norm_file_path(row.path)
+                    if key and key in current_song_by_path:
+                        by_path.setdefault(key, []).append(row)
+                for key, candidates in by_path.items():
+                    new_id = str(current_song_by_path[key]["id"])
+                    if new_id in known:
+                        # Уже импортирован сканом — штатный reconcile сольёт
+                        # строки по одинаковому пути.
+                        continue
+                    candidates.sort(
+                        key=lambda r: (r.created_at is None, r.created_at or datetime.max)
+                    )
+                    keep = candidates[0]
+                    keep.external_id = new_id[:128]
+                    known.add(new_id)
+                    fixed_paths += 1
+                db_fix.commit()
+        except Exception as e:  # noqa: BLE001 — не валим сверку из-за одного пути
+            _append_log(run_id, "warn", f"Обновление ID по путям пропущено: {_err_text(e)}")
+        if fixed_paths:
+            _append_log(run_id, "info", f"ID обновлены по путям без дублей: {fixed_paths}")
+
+        # 2) Остальные старые строки сшиваем с уже импортированными.
+        # Если после рескана Navidrome в базе ещё нет новых ID, сначала нужен
+        # library_scan: иначе старые строки останутся без пары.
         try:
             with session_scope() as db_known:
                 known = {
