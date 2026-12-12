@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from app.core.config import get_settings
@@ -37,7 +38,25 @@ DEFAULTS: dict[str, Any] = {
 # трек в циклах clap_embed и sonic_analysis, а get_flags() открывает сессию к БД.
 # Поэтому кэшируем на TTL — образец из core/time.py.
 _TTL_SEC = 20.0
-_cache: dict[str, Any] = {"at": 0.0, "flags": None}
+_cache: dict[str, Any] = {"at": 0.0, "flags": None, "stored": None}
+
+
+def _stored_flags(db=None) -> dict[str, Any]:
+    """Только реально сохранённые в БД флаги (без DEFAULT-подмешивания)."""
+    try:
+        if db is None:
+            from app.db.database import session_scope
+
+            with session_scope() as _db:
+                return _stored_flags(_db)
+        from app.db.models import AppSetting
+
+        row = db.get(AppSetting, KEY)
+        if row is not None and isinstance(row.value, dict):
+            return {k: v for k, v in row.value.items() if k in DEFAULTS}
+    except Exception:
+        pass
+    return {}
 
 
 def _flags_cached() -> dict[str, Any]:
@@ -47,8 +66,11 @@ def _flags_cached() -> dict[str, Any]:
     flags = _cache.get("flags")
     if flags is not None and (now - float(_cache.get("at") or 0.0)) < _TTL_SEC:
         return flags  # type: ignore[return-value]
-    flags = get_flags()
+    stored = _stored_flags()
+    flags = dict(DEFAULTS)
+    flags.update(stored)
     _cache["flags"] = flags
+    _cache["stored"] = stored
     _cache["at"] = now
     return flags
 
@@ -56,58 +78,64 @@ def _flags_cached() -> dict[str, Any]:
 def invalidate_cache() -> None:
     """Сбросить кэш после записи флагов — чтобы backend увидел тумблер сразу."""
     _cache["flags"] = None
+    _cache["stored"] = None
     _cache["at"] = 0.0
 
 
+def _env_flag(name: str) -> bool | None:
+    """Явно заданный env-флаг (None = не задан)."""
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return None
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _settings_flag(field: str, default: bool) -> bool:
+    """Env/.env-значение, если оно реально задано; иначе default из DEFAULTS.
+
+    ``model_fields_set`` нужен, чтобы отличить «поле не задавали» (тогда
+    работает дефолт веба) от явного CLAP_ENABLED=false в compose/.env.
+    """
+    try:
+        s = get_settings()
+        if field in s.model_fields_set:
+            return bool(getattr(s, field))
+    except Exception:
+        pass
+    return bool(default)
+
+
 def clap_enabled(db=None) -> bool:
-    """CLAP-поиск по смыслу. Флаг из веба, с фолбэком на CLAP_ENABLED из env."""
-    try:
-        if db is not None:
-            return bool(get_flags(db).get("clap_enabled", True))
-        val = bool(_flags_cached().get("clap_enabled", True))
-    except Exception:
-        val = True
-    if val is False:
-        # Явное «выключено в вебе» уважаем. Но если флага в БД нет вовсе
-        # (настройку не открывали) — берём env, иначе у всех молча выключится.
-        stored = _flag_stored("clap_enabled")
-        if stored is not None:
-            return stored
-    try:
-        return bool(get_settings().clap_enabled)
-    except Exception:
-        return val
+    """CLAP-поиск по смыслу. Приоритет: БД → env → дефолт веба (вкл)."""
+    stored = _flag_stored("clap_enabled", db=db)
+    if stored is not None:
+        return stored
+    env = _env_flag("CLAP_ENABLED")
+    if env is not None:
+        return env
+    return _settings_flag("clap_enabled", bool(DEFAULTS["clap_enabled"]))
 
 
 def clap_audio_enabled(db=None) -> bool:
-    try:
-        if db is not None:
-            return bool(get_flags(db).get("clap_audio_enabled", True))
-        val = bool(_flags_cached().get("clap_audio_enabled", True))
-    except Exception:
-        val = True
-    if val is False:
-        stored = _flag_stored("clap_audio_enabled")
-        if stored is not None:
-            return stored
-    try:
-        return bool(getattr(get_settings(), "clap_audio_enabled", False))
-    except Exception:
-        return val
+    """CLAP аудио-гибрид. Приоритет: БД → env → дефолт веба (вкл)."""
+    stored = _flag_stored("clap_audio_enabled", db=db)
+    if stored is not None:
+        return stored
+    env = _env_flag("CLAP_AUDIO_ENABLED")
+    if env is not None:
+        return env
+    return _settings_flag("clap_audio_enabled", bool(DEFAULTS["clap_audio_enabled"]))
 
 
-def _flag_stored(key: str) -> bool | None:
+def _flag_stored(key: str, db=None) -> bool | None:
     """Значение флага в БД или None, если его там ещё не задавали."""
-    try:
-        from app.db.database import session_scope
-        from app.db.models import AppSetting
-
-        with session_scope() as db:
-            row = db.get(AppSetting, KEY)
-            if row is not None and isinstance(row.value, dict) and key in row.value:
-                return bool(row.value.get(key))
-    except Exception:
-        return None
+    if db is not None:
+        stored = _stored_flags(db)
+    else:
+        _flags_cached()
+        stored = _cache.get("stored") or {}
+    if key in stored:
+        return bool(stored[key])
     return None
 
 

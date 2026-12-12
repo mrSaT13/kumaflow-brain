@@ -594,16 +594,21 @@ def analyze_file(
 
     plan = _segment_plan(duration_full, sample_seconds)
     raws = []
+    errors: list[str] = []
     for _off, _len in plan:
         try:
             y, sr = load_audio_mono(path, sr=22050, offset=_off, duration=_len)
-        except Exception:
+        except Exception as e:  # noqa: BLE001 — пробуем остальные куски
+            errors.append(f"offset={_off:.0f}s: {e}")
             continue
         if y is None or len(y) < sr:
+            _got = 0.0 if y is None else len(y) / max(int(sr), 1)
+            errors.append(f"offset={_off:.0f}s: декодировано {_got:.2f}с < 1с")
             continue
         raws.append(_describe_segment(y, sr, librosa, np))
     if not raws:
-        raise RuntimeError("Не удалось декодировать аудио (меньше 1 секунды)")
+        _detail = "; ".join(errors[-3:]) or "ни один сегмент не декодирован"
+        raise RuntimeError(f"Не удалось декодировать аудио (меньше 1 секунды): {_detail}")
 
     agg = _aggregate(raws, np)
     tempo = agg["tempo"]

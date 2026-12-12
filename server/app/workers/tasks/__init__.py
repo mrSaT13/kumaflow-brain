@@ -1079,29 +1079,57 @@ def navidrome_reconcile(run_id: str, *args, **kwargs) -> dict:
 
                 total = max(1, len(albums))
                 _progress(0, total)
-                for idx, alb in enumerate(albums):
-                    if _is_cancelled(run_id):
-                        raise RuntimeError("Отменено пользователем")
-                    alid = alb.get("id") if isinstance(alb, dict) else None
-                    if alid:
-                        current_album_ids.add(str(alid))
-                        if isinstance(alb, dict):
+                # 24k альбомов по одному getAlbum — это часы. Тянем детали
+                # ограниченным пулом (6 одновременных запросов) и пишем
+                # прогресс в ScanLog, чтобы watchdog не считал run мёртвым.
+                sem = asyncio.Semaphore(6)
+                done = 0
+                failed_albums = 0
+
+                async def _one_album(idx: int, alb) -> None:
+                    nonlocal done, failed_albums
+                    async with sem:
+                        if idx % 25 == 0 and _is_cancelled(run_id):
+                            raise RuntimeError("Отменено пользователем")
+                        alid = alb.get("id") if isinstance(alb, dict) else None
+                        if alid:
+                            current_album_ids.add(str(alid))
                             for key in ("artistId", "albumArtistId"):
                                 value = alb.get(key)
                                 if value:
                                     current_artist_ids.add(str(value))
-                        detail = await client.get_album(str(alid))
-                        for song in detail.get("song") or []:
-                            sid = song.get("id") if isinstance(song, dict) else None
-                            if sid:
-                                current_ids.add(str(sid))
-                            if isinstance(song, dict):
-                                for key in ("artistId", "albumArtistId"):
-                                    value = song.get(key)
-                                    if value:
-                                        current_artist_ids.add(str(value))
-                    if idx % 25 == 0 or idx + 1 == total:
-                        _progress(idx + 1, total)
+                            try:
+                                detail = await client.get_album(str(alid))
+                            except Exception as e:  # noqa: BLE001 — один альбом не валит сверку
+                                failed_albums += 1
+                                _append_log(run_id, "warn", f"getAlbum {alid} не получен: {e}")
+                            else:
+                                for song in detail.get("song") or []:
+                                    sid = song.get("id") if isinstance(song, dict) else None
+                                    if sid:
+                                        current_ids.add(str(sid))
+                                    if isinstance(song, dict):
+                                        for key in ("artistId", "albumArtistId"):
+                                            value = song.get(key)
+                                            if value:
+                                                current_artist_ids.add(str(value))
+                        done += 1
+                        if done % 250 == 0 or done >= total:
+                            _progress(done, total)
+                            _append_log(run_id, "info", f"Детали альбомов: {done}/{total}…")
+
+                await asyncio.gather(*[_one_album(i, alb) for i, alb in enumerate(albums)])
+                if failed_albums:
+                    _append_log(
+                        run_id, "warn",
+                        f"Детали не получены у {failed_albums}/{total} альбомов — "
+                        "их треки не попали в снимок.",
+                    )
+                    if failed_albums > max(10, total // 500):
+                        raise RuntimeError(
+                            f"Снимок неполный: {failed_albums}/{total} альбомов "
+                            "не получены — сверка отменена, повторите позже"
+                        )
                 _append_log(
                     run_id, "info",
                     f"Текущих ID Navidrome: {len(current_ids)}, "
@@ -1113,6 +1141,27 @@ def navidrome_reconcile(run_id: str, *args, **kwargs) -> dict:
 
         if not current_ids:
             raise RuntimeError("Navidrome вернул пустой снимок — сверка пропущена")
+
+        # Сверка умеет только сшивать уже импортированные строки. Если после
+        # рескана Navidrome в базе ещё нет новых ID, сначала нужен library_scan:
+        # иначе старые строки останутся без пары (и sonic-анализ продолжит
+        # получать code=70 на устаревшие external_id).
+        try:
+            with session_scope() as db_known:
+                known = {
+                    str(x) for (x,) in db_known.query(Track.external_id)
+                    .filter(Track.server_id == server_id).all()
+                }
+            missing_current = len(current_ids - known)
+            if missing_current:
+                _append_log(
+                    run_id, "warn",
+                    f"В базе нет {missing_current} текущих ID Navidrome — "
+                    "сначала запустите «Сканировать библиотеку», иначе новые "
+                    "треки не с чем сшить и часть старых ID останется.",
+                )
+        except Exception as e:  # noqa: BLE001 — диагностика не должна валить сверку
+            logger.warning("reconcile missing-id check failed: {}", e)
 
         from app.services import dedup as _dd
 
@@ -1149,8 +1198,9 @@ def navidrome_reconcile(run_id: str, *args, **kwargs) -> dict:
         return {"status": "success", **result}
     except Exception as e:  # noqa: BLE001
         if "Отменено пользователем" in str(e) or _is_cancelled(run_id):
-            _append_log(run_id, "warn", "Сверка отменена пользователем")
-            return {"status": "failure", "error": "Отменено пользователем"}
+            reason = _cancel_reason(run_id)
+            _append_log(run_id, "warn", f"Сверка остановлена: {reason}")
+            return {"status": "failure", "error": reason}
         logger.exception("navidrome_reconcile failed: {}", e)
         _append_log(run_id, "error", str(e))
         _finish_run(run_id, "failure", str(e))
@@ -1178,12 +1228,12 @@ def sonic_analysis(run_id: str, *args, **kwargs) -> dict:
         music_dir = settings.music_dir or os.getenv("MUSIC_DIR", "")
         per_track_timeout = int(getattr(settings, "analysis_per_track_timeout_sec", 300) or 300)
         max_duration = int(getattr(settings, "analysis_max_duration_sec", 600) or 600)
-        job_timeout = int(getattr(settings, "analysis_job_timeout_sec", 600) or 600)
+        job_timeout = max(1200, int(getattr(settings, "analysis_job_timeout_sec", 1800) or 1800))
         auto_continue = bool(getattr(settings, "analysis_auto_continue", True))
     except Exception:
         sample_seconds, default_limit, music_dir = 90, 0, os.getenv("MUSIC_DIR", "")
-        per_track_timeout, auto_continue = 300, True
-        max_duration, job_timeout = 600, 600
+        per_track_timeout, auto_continue = 180, True
+        max_duration, job_timeout = 600, 1800
     try:
         from app.services import automation as _auto_flags_svc
 
@@ -1207,6 +1257,10 @@ def sonic_analysis(run_id: str, *args, **kwargs) -> dict:
         else:
             chunk_size = 100
         do_all = True
+
+    # RQ жёстко убивает job по job_timeout. Не берём чанк, который заведомо
+    # не успеет: ориентир ~20с на трек (с запасом к реальным ~10-15с).
+    chunk_size = max(5, min(int(chunk_size), max(5, int(job_timeout) // 20)))
 
     try:
         import librosa  # noqa: F401
@@ -1497,10 +1551,10 @@ def sonic_analysis(run_id: str, *args, **kwargs) -> dict:
                     pass
                 if total_processed % 25 == 0:
                     _append_log(run_id, "info", f"Обработано {total_processed}/{total_pending_initial} (ок: {ok}, ошибок: {fail}, пачка {chunk_size})")
-            # если запрошен только один chunk — выходим
-            if not do_all:
-                break
-            # иначе цикл возьмёт следующую пачку, пока не кончатся
+            # Один job = один чанк. RQ жёстко убивает job по job_timeout,
+            # поэтому «while True по всей библиотеке» не доживает до
+            # автопродолжения. Остаток ставит chain ниже.
+            break
 
         with session_scope() as db:
             q = db.query(Track).outerjoin(TrackFeatures, TrackFeatures.track_id == Track.id)
@@ -1511,7 +1565,10 @@ def sonic_analysis(run_id: str, *args, **kwargs) -> dict:
         if n_lyr or n_lyr_ai:
             summary += f" Тексты следом: {n_lyr_ai} с AI-настроением, {n_lyr} только текст."
         if remaining > 0:
-            summary += f" Осталось без анализа: {remaining} (прервано/ошибка?)."
+            if do_all and auto_continue:
+                summary += f" Осталось {remaining} — ставлю следующую пачку."
+            else:
+                summary += f" Осталось без анализа: {remaining}."
         else:
             summary += " Вся библиотека проанализирована."
         _append_log(run_id, "info", summary)
@@ -1529,7 +1586,7 @@ def sonic_analysis(run_id: str, *args, **kwargs) -> dict:
                         db.add(ScanRun(id=_new_id, server_id=_srv_id, phase="analysis",
                                        status="running", total_items=remaining, processed_items=0,
                                        started_at=datetime.utcnow()))
-                _job = _enq(sonic_analysis, _new_id, job_timeout=job_timeout, force=force, limit=chunk_size)
+                _job = _enq(sonic_analysis, _new_id, job_timeout=job_timeout, force=force, limit=0)
                 with session_scope() as db:
                     _nr = db.get(ScanRun, _new_id)
                     if _nr is not None:
@@ -1563,7 +1620,7 @@ def sonic_analysis(run_id: str, *args, **kwargs) -> dict:
                         db.add(ScanRun(id=_new_id, server_id=_srv_id, phase="analysis",
                                        status="running", total_items=0, processed_items=0,
                                        started_at=datetime.utcnow()))
-                _job = _enq2(sonic_analysis, _new_id, job_timeout=job_timeout, force=force, limit=chunk_size)
+                _job = _enq2(sonic_analysis, _new_id, job_timeout=job_timeout, force=force, limit=0)
                 _append_log(_new_id, "info", f"Перезапуск после таймаута (прошлый run {run_id[:8]}, job {_job})")
         except Exception as _ce2:  # noqa: BLE001
             logger.warning("analysis resume-after-timeout failed: {}", _ce2)

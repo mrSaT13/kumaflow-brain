@@ -139,9 +139,11 @@ def _analysis_timeout() -> int:
     try:
         from app.core.config import get_settings as _gs
 
-        return int(_gs().analysis_job_timeout_sec or 600)
+        # Пол: старый env ANALYSIS_JOB_TIMEOUT_SEC=600 не должен снова
+        # убивать чанк на середине.
+        return max(1200, int(_gs().analysis_job_timeout_sec or 1800))
     except Exception:
-        return 600
+        return 1800
 
 
 def _phase_spec(phase: str):

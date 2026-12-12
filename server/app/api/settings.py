@@ -1201,14 +1201,19 @@ def heavy_verify(db: Session = Depends(get_db)):
 
     warnings: list[str] = []
     n_tracks = int(db.query(Track).count() or 0)
-    n_feat = int(db.query(TrackFeatures).count() or 0)
+    n_feat = int(db.query(TrackFeatures).filter(
+        TrackFeatures.skip_reason.is_(None)).count() or 0)
+    n_skipped = int(db.query(TrackFeatures).filter(
+        TrackFeatures.skip_reason.is_not(None)).count() or 0)
 
     emb: dict[str, int] = {}
     for model, in db.query(TrackEmbedding.model).distinct().all():
         emb[str(model)] = int(db.query(TrackEmbedding).filter(
             TrackEmbedding.model == model).count() or 0)
     clap_n = int(emb.get("clap_audio", 0) or 0)
+    clap_text_n = int(emb.get("clap_text", 0) or 0)
     clap_pct = (100.0 * clap_n / n_tracks) if n_tracks else 0.0
+    clap_text_pct = (100.0 * clap_text_n / n_tracks) if n_tracks else 0.0
     # 512 — типичная размерность CLAP; для оценки RAM этого достаточно.
     ram_mb_est = clap_n * 512 * 4 / 1e6
 
@@ -1246,15 +1251,22 @@ def heavy_verify(db: Session = Depends(get_db)):
     except Exception as e:  # noqa: BLE001
         redis_res = {"ok": False, "error": str(e)[:200]}
 
-    if n_tracks and clap_n == 0:
+    if n_tracks and clap_n == 0 and clap_text_n == 0:
         warnings.append("CLAP не заполнен — k-NN канал recall не заработает.")
+    elif n_tracks and clap_n == 0:
+        warnings.append(
+            "CLAP-аудио не заполнен — k-NN/гибрид не заработают, "
+            f"текстовые эмбеддинги есть у {clap_text_pct:.1f}%.")
     elif n_tracks and clap_pct < 50.0:
         warnings.append(
-            f"CLAP покрыт только {clap_pct:.1f}% — recall видит часть библиотеки.")
+            f"CLAP-аудио покрыт только {clap_pct:.1f}% — recall видит часть библиотеки.")
     if n_tracks and n_feat < n_tracks * 0.8:
         warnings.append(
             f"Sonic-анализ покрыт {100.0 * n_feat / n_tracks:.1f}% — "
             "часть аудио-признаков обнулена.")
+    if n_skipped:
+        warnings.append(
+            f"Пропущено при анализе: {n_skipped} треков (длинные/битые/нет файла).")
     if not ranker_ready:
         warnings.append(
             f"Ранкеру мало данных: {decided} размеченных показов / "
@@ -1267,11 +1279,14 @@ def heavy_verify(db: Session = Depends(get_db)):
         "tracks": {
             "total": n_tracks,
             "analyzed": n_feat,
+            "skipped": n_skipped,
             "analyzed_pct": round(100.0 * n_feat / n_tracks, 1) if n_tracks else 0.0,
         },
         "embeddings": emb,
         "clap": {"model": "clap_audio", "count": clap_n,
                  "coverage_pct": round(clap_pct, 1),
+                 "text_count": clap_text_n,
+                 "text_coverage_pct": round(clap_text_pct, 1),
                  "ram_mb_est": round(ram_mb_est, 1)},
         "feedback": {"total": total_fb, "decided": decided,
                      "by_outcome": by_outcome,

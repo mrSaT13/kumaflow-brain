@@ -154,9 +154,9 @@ export type ClapSelftest = {
 
 export type HeavyVerify = {
   ok: boolean;
-  tracks: { total: number; analyzed: number; analyzed_pct: number };
+  tracks: { total: number; analyzed: number; skipped?: number; analyzed_pct: number };
   embeddings: Record<string, number>;
-  clap: { model: string; count: number; coverage_pct: number; ram_mb_est: number };
+  clap: { model: string; count: number; coverage_pct: number; text_count: number; text_coverage_pct: number; ram_mb_est: number };
   feedback: {
     total: number;
     decided: number;
@@ -486,6 +486,14 @@ export const api = {
       disk_tracks?: number;
       navidrome_tracks?: number;
       analyzed_tracks?: number;
+      skipped_tracks?: number;
+      pending_analysis?: number;
+      clap_text_tracks?: number;
+      clap_audio_tracks?: number;
+      feedback_total?: number;
+      feedback_decided?: number;
+      feedback_early_skip?: number;
+      ranker_ready?: boolean;
     }>("/api/library/overview"),
   servers: () =>
     http<{ servers: { id: string; type: string; name: string; url: string; enabled: boolean }[] }>(

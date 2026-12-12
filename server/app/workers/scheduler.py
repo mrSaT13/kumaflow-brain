@@ -307,19 +307,16 @@ def _write_heartbeat(error: str | None) -> None:
         logger.warning("не удалось записать heartbeat крона: {}", e)
 
 
-STALE_ANALYSIS_MIN = 45
-
-
 def _watchdog_analysis(db, now) -> None:
     """Перезапуск sonic-анализа, умершего без автопродолжения.
 
-    Условия: есть run phase=analysis status=running, а свежих ScanLog
-    (прогресс пишется каждые 25 треков) нет дольше STALE_ANALYSIS_MIN.
-    Остаток задача пересчитает сама из БД — просто ставим новый чанк.
+    Главный сценарий: RQ жёстко убивает job по job_timeout, ``_finish_run``
+    не выполняется, а run навсегда остаётся running. Поэтому сначала
+    спрашиваем у scan_runs, жив ли RQ-job: если его уже нет — перезапускаем
+    сразу (после 5-минутного стартового окна), а не ждём 3 часа.
     """
-    from datetime import timedelta
-
-    from app.db.models import ScanLog, ScanRun, Track, TrackFeatures
+    from app.db.models import ScanRun, Track, TrackFeatures
+    from app.services import scan_runs as _sr
 
     running = (
         db.query(ScanRun)
@@ -329,29 +326,11 @@ def _watchdog_analysis(db, now) -> None:
     )
     if not running:
         return
-    # свежий run (стартовал меньше порога назад) — даём работать
-    latest = running[0]
-    try:
-        last_log = (
-            db.query(ScanLog)
-            .filter(ScanLog.run_id == latest.id)
-            .order_by(ScanLog.created_at.desc())
-            .first()
-        )
-    except Exception:
-        last_log = None
-    anchor = None
-    if last_log is not None and last_log.created_at:
-        anchor = last_log.created_at
-    elif latest.started_at:
-        anchor = latest.started_at
-    if anchor is not None and now - anchor < timedelta(minutes=STALE_ANALYSIS_MIN):
+    reasons = {r.id: _sr.stale_reason(db, r, now=now) for r in running}
+    dead = [r for r in running if reasons.get(r.id)]
+    if not dead:
         return
-    # Двойная защита от ложного срабатывания: молодой run (старт <3ч назад)
-    # не трогаем даже без свежих логов — пачка медленных треков может молчать
-    # дольше порога, а дубль чанка = двойная работа по тем же трекам.
-    if latest.started_at is not None and now - latest.started_at < timedelta(hours=3):
-        return
+    latest = dead[0]
     remaining = (
         db.query(Track)
         .outerjoin(TrackFeatures, TrackFeatures.track_id == Track.id)
@@ -373,7 +352,8 @@ def _watchdog_analysis(db, now) -> None:
     for r in running:
         r.status = "failure"
         r.finished_at = now
-        r.error = "Сторож: нет прогресса >45 мин (RQ убил job по таймауту) — остаток перезапущен"
+        _why = reasons.get(r.id) or "RQ убил job по таймауту"
+        r.error = f"Сторож: {_why} — остаток перезапущен"
     new_id = str(_uuid.uuid4())
     db.add(ScanRun(id=new_id, server_id=latest.server_id, phase="analysis",
                    status="running", total_items=remaining, processed_items=0,
@@ -409,9 +389,20 @@ def _watchdog_analysis(db, now) -> None:
     try:
         from app.core.config import get_settings as _gs
 
-        _jt = int(_gs().analysis_job_timeout_sec or 600)
+        _jt = max(1200, int(_gs().analysis_job_timeout_sec or 1800))
     except Exception:
-        _jt = 600
+        _jt = 1800
+    # Run и ScanLog должны быть закоммичены ДО enqueue: воркер может
+    # стартовать мгновенно и не увидеть ещё не закоммиченную строку.
+    try:
+        db.commit()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("analysis watchdog: commit перед enqueue не удался: {}", e)
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return
     from app.services.queue import enqueue as _enqueue
 
     _enqueue(_t.sonic_analysis, new_id, job_timeout=_jt)

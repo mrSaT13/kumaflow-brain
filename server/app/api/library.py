@@ -9,7 +9,16 @@ from sqlalchemy.orm import Session
 from app.core.logging import get_logger
 from app.core.auth import require_admin, require_brain_auth
 from app.db import get_db, models
-from app.db.models import MediaServer, Track, Album, Artist, MediaUser, TrackFeatures
+from app.db.models import (
+    Album,
+    Artist,
+    MediaServer,
+    MediaUser,
+    RecommendationFeedback,
+    Track,
+    TrackEmbedding,
+    TrackFeatures,
+)
 
 logger = get_logger("api.library")
 
@@ -79,6 +88,24 @@ def overview(db: Session = Depends(get_db)):
     navidrome_tracks = db.query(Track).filter(
         ~Track.external_id.like("disk:%"), ~Track.external_id.like("demo-%")
     ).count()
+    analyzed = db.query(TrackFeatures).filter(TrackFeatures.skip_reason.is_(None)).count()
+    skipped = db.query(TrackFeatures).filter(TrackFeatures.skip_reason.is_not(None)).count()
+    emb = {
+        str(model): int(n or 0)
+        for model, n in db.query(TrackEmbedding.model, func.count())
+        .group_by(TrackEmbedding.model)
+        .all()
+    }
+    fb_outcomes = {
+        str(outcome): int(n or 0)
+        for outcome, n in db.query(RecommendationFeedback.outcome, func.count())
+        .filter(RecommendationFeedback.outcome.isnot(None))
+        .group_by(RecommendationFeedback.outcome)
+        .all()
+    }
+    fb_decided = sum(fb_outcomes.values())
+    fb_early = int(fb_outcomes.get("early_skip", 0)) + int(fb_outcomes.get("disliked", 0))
+    fb_total = db.query(RecommendationFeedback).count()
     return {
         "tracks": total_tracks,
         "albums": db.query(Album).count(),
@@ -88,8 +115,15 @@ def overview(db: Session = Depends(get_db)):
         "active_server": active,
         "disk_tracks": disk_tracks,
         "navidrome_tracks": navidrome_tracks,
-        "analyzed_tracks": db.query(TrackFeatures).filter(TrackFeatures.skip_reason.is_(None)).count(),
-        "skipped_tracks": db.query(TrackFeatures).filter(TrackFeatures.skip_reason.is_not(None)).count(),
+        "analyzed_tracks": analyzed,
+        "skipped_tracks": skipped,
+        "pending_analysis": max(0, total_tracks - analyzed - skipped),
+        "clap_text_tracks": emb.get("clap_text", 0),
+        "clap_audio_tracks": emb.get("clap_audio", 0),
+        "feedback_total": fb_total,
+        "feedback_decided": fb_decided,
+        "feedback_early_skip": fb_early,
+        "ranker_ready": fb_decided >= 1500 and fb_early >= 150,
     }
 
 

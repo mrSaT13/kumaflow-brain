@@ -222,7 +222,8 @@ export default function HeavyFeaturesCard() {
             <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
               <Meta label="треков" value={verify.tracks.total} />
               <Meta label="Sonic-анализ" value={`${verify.tracks.analyzed_pct}%`} />
-              <Meta label="CLAP" value={`${verify.clap.count} (${verify.clap.coverage_pct}%)`} />
+              <Meta label="CLAP текст" value={`${verify.clap.text_count ?? 0} (${verify.clap.text_coverage_pct ?? 0}%)`} />
+              <Meta label="CLAP аудио" value={`${verify.clap.count} (${verify.clap.coverage_pct}%)`} />
               <Meta label="RAM CLAP, ~МБ" value={verify.clap.ram_mb_est} />
               <Meta
                 label="feedback размечено"
