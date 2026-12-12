@@ -1220,9 +1220,17 @@ def navidrome_reconcile(run_id: str, *args, **kwargs) -> dict:
                         # Уже импортирован сканом — штатный reconcile сольёт
                         # строки по одинаковому пути.
                         continue
-                    candidates.sort(
-                        key=lambda r: (r.created_at is None, r.created_at or datetime.max)
-                    )
+
+                    def _keep_rank(r):
+                        # Сохраняем строку с уже посчитанными фичами, затем
+                        # самую старую (у неё обычно история/лайки).
+                        try:
+                            has_feat = db_fix.get(TrackFeatures, str(r.id)) is not None
+                        except Exception:
+                            has_feat = False
+                        return (not has_feat, r.created_at is None, r.created_at or datetime.max)
+
+                    candidates.sort(key=_keep_rank)
                     keep = candidates[0]
                     keep.external_id = new_id[:128]
                     known.add(new_id)
