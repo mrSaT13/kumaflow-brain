@@ -91,6 +91,12 @@ def _prune_old_dailies(db, server_id: str, owner_id, keep: int = DAILY_KEEP) -> 
     return len(doomed)
 
 
+def _err_text(exc: BaseException) -> str:
+    """Текст ошибки с типом. httpx TimeoutException часто имеет пустой str."""
+    text = str(exc).strip()
+    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+
+
 def _append_log(run_id: str, level: str, message: str) -> None:
     # scan_logs.run_id — NOT NULL, а кроновые джобы (daily/smart/weekly) ставятся
     # в очередь БЕЗ ScanRun. Раньше такой вызов падал NotNullViolation прямо в
@@ -1041,6 +1047,16 @@ def navidrome_reconcile(run_id: str, *args, **kwargs) -> dict:
             async with SubsonicClient(url, auth, timeout=120.0) as client:
                 if not await client.ping():
                     raise RuntimeError("ping failed — проверьте URL/логин/пароль/токен Navidrome")
+                try:
+                    _scan = await client.get_scan_status()
+                    if _scan and str(_scan.get("scanning")).lower() == "true":
+                        _append_log(
+                            run_id, "warn",
+                            "Navidrome сейчас сам сканирует папки — сверка может "
+                            "идти медленно. Лучше дождаться конца его сканирования.",
+                        )
+                except Exception:
+                    pass  # старые версии Navidrome не знают getScanStatus
                 albums: list = []
                 page_size = 500
                 offset = 0
@@ -1048,7 +1064,27 @@ def navidrome_reconcile(run_id: str, *args, **kwargs) -> dict:
                 while True:
                     if _is_cancelled(run_id):
                         raise RuntimeError("Отменено пользователем")
-                    page = await client.get_album_list2(type_="alphabeticalByName", size=page_size, offset=offset)
+                    page = None
+                    for attempt in range(3):
+                        try:
+                            page = await client.get_album_list2(
+                                type_="alphabeticalByName", size=page_size, offset=offset
+                            )
+                            break
+                        except Exception as e:  # noqa: BLE001 — таймаут/сеть
+                            _append_log(
+                                run_id, "warn",
+                                f"getAlbumList2 offset={offset}, попытка "
+                                f"{attempt + 1}/3: {_err_text(e)}",
+                            )
+                            if attempt >= 2:
+                                raise RuntimeError(
+                                    f"getAlbumList2 offset={offset} не отвечает: "
+                                    f"{_err_text(e)}"
+                                ) from e
+                            await asyncio.sleep(2.0 * (attempt + 1))
+                    if page is None:
+                        break
                     if not page:
                         break
                     incoming = {
@@ -1202,9 +1238,10 @@ def navidrome_reconcile(run_id: str, *args, **kwargs) -> dict:
             _append_log(run_id, "warn", f"Сверка остановлена: {reason}")
             return {"status": "failure", "error": reason}
         logger.exception("navidrome_reconcile failed: {}", e)
-        _append_log(run_id, "error", str(e))
-        _finish_run(run_id, "failure", str(e))
-        return {"status": "failure", "error": str(e)}
+        _detail = _err_text(e)
+        _append_log(run_id, "error", _detail)
+        _finish_run(run_id, "failure", _detail)
+        return {"status": "failure", "error": _detail}
 
 
 def sonic_analysis(run_id: str, *args, **kwargs) -> dict:
