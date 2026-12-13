@@ -272,6 +272,14 @@ def _tick_once() -> None:
             except Exception:
                 pass
         try:
+            _watchdog_reconcile(db, now)
+        except Exception as e:
+            logger.warning("reconcile watchdog failed: {}", e)
+            try:
+                db.rollback()
+            except Exception:
+                pass
+        try:
             _watchdog_orphans(db, now)
         except Exception as e:
             logger.warning("orphan watchdog failed: {}", e)
@@ -461,6 +469,105 @@ def _watchdog_backfills(db, now) -> None:
                            r.phase, str(r.id)[:8])
 
 
+def _watchdog_reconcile(db, now) -> None:
+    """Мёртвую сверку ID перезапускаем сами (до 3 попыток).
+
+    Это полный проход, а не пачка, поэтому ``chain_run`` не подходит: создаём
+    новый ScanRun с тем же server_id и счётчиком попыток в metadata_extra.
+    Без этого после падения воркера/сети приходилось жать «Сверка» руками.
+    """
+    import uuid as _uuid
+
+    from app.db.models import ScanLog, ScanRun
+    from app.services import scan_runs as _sr
+    from app.services.queue import enqueue as _enqueue
+    from app.workers import tasks as _t
+
+    rows = (
+        db.query(ScanRun)
+        .filter(
+            ScanRun.phase == "navidrome_reconcile",
+            ScanRun.status.in_(("queued", "running")),
+        )
+        .order_by(ScanRun.started_at.desc())
+        .all()
+    )
+    for r in rows:
+        reason = _sr.stale_reason(db, r, now=now)
+        if not reason:
+            continue
+        meta = dict(r.metadata_extra or {})
+        attempt = int(meta.get("reconcile_attempt", 0) or 0)
+        _sr.mark_stale(db, r, reason)
+        if attempt >= 2:
+            db.commit()
+            logger.warning(
+                "watchdog reconcile: попытки исчерпаны (run {})", str(r.id)[:8]
+            )
+            continue
+        if not r.server_id:
+            db.commit()
+            continue
+        new_id = str(_uuid.uuid4())
+        db.add(
+            ScanRun(
+                id=new_id,
+                server_id=r.server_id,
+                phase="navidrome_reconcile",
+                status="running",
+                total_items=r.total_items or 0,
+                processed_items=0,
+                started_at=now,
+                metadata_extra={"reconcile_attempt": attempt + 1},
+            )
+        )
+        try:
+            db.flush()
+            db.add(
+                ScanLog(
+                    id=str(_uuid.uuid4()),
+                    run_id=new_id,
+                    level="info",
+                    message=(
+                        f"Сторож: перезапуск сверки (попытка {attempt + 2}/3): "
+                        f"{reason}"
+                    ),
+                )
+            )
+            # Run должен быть виден воркеру до enqueue.
+            db.commit()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("watchdog reconcile: не удалось создать run: {}", e)
+            db.rollback()
+            continue
+        try:
+            job = _enqueue(_t.navidrome_reconcile, new_id, job_timeout=14400)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("watchdog reconcile: enqueue не удался: {}", e)
+            try:
+                nr = db.get(ScanRun, new_id)
+                if nr is not None:
+                    nr.status = "failure"
+                    nr.finished_at = now
+                    nr.error = f"Сторож: не удалось поставить в очередь: {e}"
+                db.commit()
+            except Exception:
+                db.rollback()
+            continue
+        try:
+            nr = db.get(ScanRun, new_id)
+            if nr is not None:
+                nr.metadata_extra = dict(nr.metadata_extra or {}) | {"job_id": str(job)}
+                db.commit()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("watchdog reconcile: job_id не записан: {}", e)
+            db.rollback()
+        logger.info(
+            "watchdog reconcile: перезапустил сверку (run %s, job %s)",
+            new_id[:8], job,
+        )
+
+
 def _watchdog_orphans(db, now) -> None:
     """Остальные фазы: мёртвый running/queued просто закрываем.
 
@@ -470,8 +577,11 @@ def _watchdog_orphans(db, now) -> None:
     """
     from app.services import scan_runs as _sr
 
-    n = _sr.recover_stale(db, exclude=("analysis", "clap", "clap_audio", "sonar"),
-                          now=now)
+    n = _sr.recover_stale(
+        db,
+        exclude=("analysis", "clap", "clap_audio", "sonar", "navidrome_reconcile"),
+        now=now,
+    )
     if n:
         db.commit()
         logger.info("watchdog: закрыл {} зависших run", n)
