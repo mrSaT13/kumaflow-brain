@@ -64,7 +64,11 @@ def job_alive(job_id: str | None) -> bool | None:
 
         job = _RQJob.fetch(str(job_id), connection=get_redis())
         status = job.get_status(refresh=True)
-        return str(status).lower() in _ALIVE_STATUSES
+        # RQ 2.x возвращает JobStatus enum: str(JobStatus.STARTED) —
+        # "JobStatus.STARTED", а не "started". Берём .value, иначе любой
+        # живой job выглядит мёртвым и watchdog убивает running-run.
+        raw = getattr(status, "value", status)
+        return str(raw).lower() in _ALIVE_STATUSES
     except Exception as e:  # noqa: BLE001
         name = type(e).__name__
         # Именно «job исчез из Redis» = он давно завершён/удалён по TTL.
