@@ -29,6 +29,7 @@ def _track_source(t: Track) -> str:
 def _track_to_dict(t: Track) -> dict:
     return {
         "id": str(t.id),
+        "external_id": t.external_id,
         "title": t.title,
         "artist_name": t.artist_name,
         "album_name": t.album_name,
@@ -156,27 +157,29 @@ def list_tracks(
 
 @router.get("/{track_id}")
 def get_track(track_id: str, db: Session = Depends(get_db)):
-    try:
-        uuid.UUID(track_id)
-    except ValueError:
-        raise HTTPException(400, "invalid id")
-    t = db.get(Track, track_id)
+    # Принимаем uuid И external_id (Navidrome song id): мобила шлёт external_id.
+    # Раньше здесь был строгий db.get(Track, task_id) → 404 на каждый трек,
+    # из-за чего обогащение настроений на телефоне молча не работало.
+    from app.services.track_resolve import get_track as _resolve_track
+
+    t = _resolve_track(db, track_id)
     if not t:
         raise HTTPException(404, "track not found")
+    tid = str(t.id)
 
-    f = db.get(TrackFeatures, track_id)
+    f = db.get(TrackFeatures, tid)
     cluster = (
-        db.query(TrackCluster).filter(TrackCluster.track_id == track_id).first()
+        db.query(TrackCluster).filter(TrackCluster.track_id == tid).first()
     )
     lyric = (
         db.query(Lyrics)
-        .filter(Lyrics.track_id == track_id)
+        .filter(Lyrics.track_id == tid)
         .order_by(Lyrics.fetched_at.desc())
         .first()
     )
     enrich = (
         db.query(TrackMetadataEnrich)
-        .filter(TrackMetadataEnrich.track_id == track_id)
+        .filter(TrackMetadataEnrich.track_id == tid)
         .all()
     )
 
