@@ -7,8 +7,14 @@
 #
 # Деплой на сервере:
 #   1. git clone https://github.com/mrSaT13/kumaflow-brain.git kumaflow && cd kumaflow
-#   2. Отредактируй СЕКРЕТЫ ниже (пароли + адрес Navidrome)
-#   3. docker compose pull && docker compose up -d
+#   2. docker compose pull && docker compose up -d
+#   3. Код первого входа: docker compose logs backend | grep BOOTSTRAP
+#
+# Заранее настраивать ничего не нужно: по умолчанию токена нет, и веб сам
+# попросит одноразовый код из лога. Опционально ниже можно задать
+# NAVIDROME_URL (если Navidrome не на этом хосте) и BRAIN_API_TOKEN
+# (если порты смотрят наружу: openssl rand -hex 32, тот же токен — в
+# плеер и мобилу).
 #
 # Обновление после нового пуша в main:
 #   git pull && docker compose pull && docker compose up -d
@@ -77,16 +83,19 @@ services:
       # 3 минуты, и вернёт слот пула. Только backend: у RQ-воркеров бывают
       # долгие аудио-задачи внутри одной сессии.
       DB_IDLE_IN_TX_TIMEOUT_MS: "180000"
-      # ВАЖНО: backend/worker'ы НЕ стартуют с плейсхолдерами токенов/ключей
-      # CHANGE_ME_* (fail-fast) — кроме POSTGRES_PASSWORD (там только warning:
-      # pgdata помнит пароль первой инициализации, смена только в env даст
-      # рассинхрон). Сгенерировать токен: openssl rand -hex 32. Тот же токен —
-      # в плеер/мобилу.
-      BRAIN_API_TOKEN: CHANGE_ME_brain_token
+      # По умолчанию токен пуст: веб попросит одноразовый код из лога
+      # (docker compose logs backend | grep BOOTSTRAP) и сам создаст
+      # admin-токен для браузера. Пусто = API открыт в пределах LAN.
+      # Если порты смотрят наружу, задай токен: openssl rand -hex 32
+      # (тот же токен — в плеер и мобилу).
+      # Валидатор роняет старт только на плейсхолдерах CHANGE_ME_*
+      # (кроме POSTGRES_PASSWORD — там warning: pgdata помнит пароль
+      # первой инициализации, смена только в env даст рассинхрон).
+      BRAIN_API_TOKEN: ""
       # Сейф паролей (opt-in автообновление вкусов, Fernet). Сгенерировать один раз:
       #   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
       # Пусто = автообновление выключено (ручной импорт работает всегда).
-      TASTE_VAULT_KEY: CHANGE_ME_taste_vault_key
+      TASTE_VAULT_KEY: ""
       # Твой внешний Navidrome. host.docker.internal = сам хост-сервер
       # (работает на Linux Docker 20.10+). Если Navidrome на другой машине —
       # впиши её IP: http://192.168.x.x:4533
@@ -144,9 +153,9 @@ services:
       # Потолок пула на процесс для фоновых воркеров/шедулера: им хватает
       # нескольких соединений, а не 30 каждому.
       DB_POOL_MAX_TOTAL: "6"
-      BRAIN_API_TOKEN: CHANGE_ME_brain_token
+      BRAIN_API_TOKEN: ""
       # Сейф паролей для автообновления вкусов (тот же ключ, что у backend).
-      TASTE_VAULT_KEY: CHANGE_ME_taste_vault_key
+      TASTE_VAULT_KEY: ""
       # Тот же «домашний» часовой пояс, что у backend и scheduler: воркер
       # создаёт daily-плейлист с local_today(), и без этого дата могла
       # отличаться от даты в API на сутки.
@@ -188,8 +197,8 @@ services:
       # Потолок пула на процесс для фоновых воркеров/шедулера: им хватает
       # нескольких соединений, а не 30 каждому.
       DB_POOL_MAX_TOTAL: "6"
-      BRAIN_API_TOKEN: CHANGE_ME_brain_token
-      TASTE_VAULT_KEY: CHANGE_ME_taste_vault_key
+      BRAIN_API_TOKEN: ""
+      TASTE_VAULT_KEY: ""
       MEDIA_SERVER_TYPE: navidrome
       NAVIDROME_URL: http://host.docker.internal:4533
       QUEUES: audio
@@ -228,8 +237,8 @@ services:
       # Потолок пула на процесс для фоновых воркеров/шедулера: им хватает
       # нескольких соединений, а не 30 каждому.
       DB_POOL_MAX_TOTAL: "6"
-      BRAIN_API_TOKEN: CHANGE_ME_brain_token
-      TASTE_VAULT_KEY: CHANGE_ME_taste_vault_key
+      BRAIN_API_TOKEN: ""
+      TASTE_VAULT_KEY: ""
       MEDIA_SERVER_TYPE: navidrome
       NAVIDROME_URL: http://host.docker.internal:4533
       QUEUES: clap
@@ -270,8 +279,8 @@ services:
       # Потолок пула на процесс для фоновых воркеров/шедулера: им хватает
       # нескольких соединений, а не 30 каждому.
       DB_POOL_MAX_TOTAL: "6"
-      BRAIN_API_TOKEN: CHANGE_ME_brain_token
-      TASTE_VAULT_KEY: CHANGE_ME_taste_vault_key
+      BRAIN_API_TOKEN: ""
+      TASTE_VAULT_KEY: ""
     # У образа есть HEALTHCHECK на :8000/health — scheduler порт не слушает,
     # поэтому контейнер вечно помечался unhealthy и пугал в docker compose ps.
     healthcheck:

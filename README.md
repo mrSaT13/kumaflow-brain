@@ -16,9 +16,9 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 [![Python 3.11](https://img.shields.io/badge/python-3.11-blue?logo=python)](server/)
 [![Next.js 14](https://img.shields.io/badge/Next.js-14-black?logo=next.js)](web/)
-[![Version](https://img.shields.io/badge/version-0.4.5-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.5.0-blue)](CHANGELOG.md)
 
-[🚀 Быстрый старт](#-быстрый-старт-за-5-минут) · [✨ Возможности](#-что-умеет) · [🧪 Тяжёлые функции](#-тяжёлые-функции) · [📸 Скриншоты](#-скриншоты) · [🏗 Архитектура](#-архитектура) · [📖 API](#-api) · [🛠 Разработка](#-локальная-разработка)
+[🚀 Быстрый старт](#-быстрый-старт-за-5-минут) · [✨ Возможности](#-что-умеет) · [🧪 Тяжёлые функции](#-тяжёлые-функции) · [📸 Скриншоты](#-скриншоты) · [🏗 Архитектура](#-архитектура) · [📖 API](#-api) · [🛠 Разработка](#-локальная-разработка) · [💬 Обсуждения](https://github.com/mrSaT13/kumaflow-brain/discussions)
 
 </div>
 
@@ -151,7 +151,7 @@ Recall, ranker и warm работают внутри `backend` (uvicorn) и по
 
 ```bash
 git clone https://github.com/mrSaT13/kumaflow-brain.git kumaflow && cd kumaflow
-nano docker-compose.yml   # заменить все CHANGE_ME_*: пароль PG, BRAIN_API_TOKEN (openssl rand -hex 32), URL Navidrome
+nano docker-compose.yml   # опционально: NAVIDROME_URL (если не на этом хосте), BRAIN_API_TOKEN (если открываете наружу)
 docker compose pull && docker compose up -d
 curl -s http://localhost:8000/api/health   # {"status":"ok"}
 # Если BRAIN_API_TOKEN пуст — код первого входа напечатан в логе:
@@ -160,7 +160,7 @@ docker compose logs backend | grep BOOTSTRAP
 
 Открой: веб — `http://<сервер>:3000` · API — `http://<сервер>:8000/api/health` · документация — `http://<сервер>:8000/api/docs`.
 
-При первом запуске без токена веб попросит одноразовый код из лога — он создаст admin-токен для браузера. Старые установки с токеном этот шаг не видят.
+**Для первого запуска ничего править не нужно.** В конфигурации по умолчанию токена нет, поэтому backend печатает в лог одноразовый `BOOTSTRAP CODE`, веб его спрашивает и создаёт admin-токен для браузера. Если Navidrome не на этом хосте — задай `NAVIDROME_URL`; если порты смотрят наружу — ещё и `BRAIN_API_TOKEN` (`openssl rand -hex 32`) и тот же токен впиши в плеер и мобилу. Установки с уже заданным токеном этот шаг не видят.
 
 Обновление до новой версии — те же две команды: `docker compose pull && docker compose up -d`.
 
@@ -265,7 +265,7 @@ cd deploy && docker compose up -d --build
 ```
 .
 ├── docker-compose.yml        # ДЕПЛОЙ: готовые образы из GHCR (без сборки)
-├── .env.example              # пример env для всего стека
+├── .env.example              # справочник переменных (корневой compose его не читает)
 ├── deploy/
 │   ├── docker-compose.yml    # локальная разработка: сборка из исходников
 │   ├── Dockerfile.server     # backend + workers
@@ -287,7 +287,7 @@ cd deploy && docker compose up -d --build
 
 | Файл | Назначение |
 |---|---|
-| `.env` (корень) | весь стек `docker-compose.yml` на сервере |
+| `.env` (корень) | корневой `docker-compose.yml` его не читает — значения задаются прямо в compose-файле |
 | `server/.env` | локальный запуск без Docker |
 | `web/.env.local` | локальный `npm run dev` (обычно не нужен — работает прокси `/api → backend`) |
 

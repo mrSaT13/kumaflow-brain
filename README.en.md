@@ -16,9 +16,9 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 [![Python 3.11](https://img.shields.io/badge/python-3.11-blue?logo=python)](server/)
 [![Next.js 14](https://img.shields.io/badge/Next.js-14-black?logo=next.js)](web/)
-[![Version](https://img.shields.io/badge/version-0.4.5-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.5.0-blue)](CHANGELOG.md)
 
-[🚀 Quick start](#-quick-start-in-5-minutes) · [✨ Features](#-features) · [🧪 Heavy features](#-heavy-features) · [📸 Screenshots](#-screenshots) · [🏗 Architecture](#-architecture) · [📖 API](#-api) · [🛠 Development](#-local-development)
+[🚀 Quick start](#-quick-start-in-5-minutes) · [✨ Features](#-features) · [🧪 Heavy features](#-heavy-features) · [📸 Screenshots](#-screenshots) · [🏗 Architecture](#-architecture) · [📖 API](#-api) · [🛠 Development](#-local-development) · [💬 Discussions](https://github.com/mrSaT13/kumaflow-brain/discussions)
 
 </div>
 
@@ -151,7 +151,7 @@ Default ports: `3000` — web · `8000` — API · `8001` — bridge · `5432` �
 
 ```bash
 git clone https://github.com/mrSaT13/kumaflow-brain.git kumaflow && cd kumaflow
-nano docker-compose.yml   # replace all CHANGE_ME_*: Postgres password, BRAIN_API_TOKEN (openssl rand -hex 32), Navidrome URL
+nano docker-compose.yml   # optional: NAVIDROME_URL (if not on this host), BRAIN_API_TOKEN (if exposed outside LAN)
 docker compose pull && docker compose up -d
 curl -s http://localhost:8000/api/health   # {"status":"ok"}
 # If BRAIN_API_TOKEN is empty, the first-login code is printed in the log:
@@ -160,7 +160,7 @@ docker compose logs backend | grep BOOTSTRAP
 
 Open: web — `http://<server>:3000` · API — `http://<server>:8000/api/health` · docs — `http://<server>:8000/api/docs`.
 
-On first run without a token, the web asks for the one-time code from the log and creates an admin token for the browser. Existing installs with a token never see this step.
+**A first run needs no edits.** The default configuration has no token, so the backend prints a one-time `BOOTSTRAP CODE` to the log, the web asks for it and creates an admin token for the browser. If your Navidrome is not on this host, set `NAVIDROME_URL`; if you expose the ports outside your LAN, also set `BRAIN_API_TOKEN` (`openssl rand -hex 32`) and use that token in the desktop and mobile clients. Existing installs that already have a token never see this step.
 
 Upgrading to a new version uses the same two commands: `docker compose pull && docker compose up -d`.
 
@@ -265,7 +265,7 @@ cd deploy && docker compose up -d --build
 ```
 .
 ├── docker-compose.yml        # DEPLOYMENT: prebuilt GHCR images (no build)
-├── .env.example              # example env for the whole stack
+├── .env.example              # reference of env vars (the root compose does not read it)
 ├── deploy/
 │   ├── docker-compose.yml    # local development: build from source
 │   ├── Dockerfile.server     # backend + workers
@@ -287,7 +287,7 @@ cd deploy && docker compose up -d --build
 
 | File | Purpose |
 |---|---|
-| `.env` (root) | the whole `docker-compose.yml` stack on the server |
+| `.env` (root) | not read by the root `docker-compose.yml` — set values directly in the compose file |
 | `server/.env` | local run without Docker |
 | `web/.env.local` | local `npm run dev` (usually not needed — `/api → backend` proxy is built in) |
 
