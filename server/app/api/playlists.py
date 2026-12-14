@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, date
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -56,6 +56,22 @@ def _auto_push(db: Session, playlist_id: str) -> dict:
         except Exception:
             pass
         return {"ok": False, "error": str(e)[:200]}
+
+
+def _push_in_background(playlist_id: str) -> None:
+    """Авто-пуш после ответа: сеть до Navidrome не должна держать запрос.
+
+    «Открытия недели» считаются по CLAP долго, и раньше выгрузка в Navidrome
+    шла прямо в запросе: клиент получал таймаут 15 с, хотя подборка уже была
+    готова. Теперь пуш — отдельная фоновая задача со своей сессией.
+    """
+    try:
+        from app.db.database import session_scope
+
+        with session_scope() as sdb:
+            _auto_push(sdb, playlist_id)
+    except Exception:
+        pass
 
 
 # Ретеншн Daily: храним последние 7 на юзера, старые с прошедшими датами сносим.
@@ -480,10 +496,13 @@ def my_wave(payload: dict, request: Request, db: Session = Depends(get_db)):
 
 
 @router.post("/weekly-discovery")
-def weekly_discovery(payload: dict, request: Request, db: Session = Depends(get_db)):
+def weekly_discovery(payload: dict, request: Request,
+                     background_tasks: BackgroundTasks,
+                     db: Session = Depends(get_db)):
     """Открытия недели по CLAP: средний вектор лайков -> ближайшие неслушанные + объяснение."""
     from app.core.auth import check_body_user
-    from app.db.models import MediaUser
+    from app.core.time import utcnow
+    from app.db.models import AppSetting, MediaUser
 
     user_id = str((payload or {}).get("user_id") or "")
     n = int((payload or {}).get("n") or 30)
@@ -499,6 +518,25 @@ def weekly_discovery(payload: dict, request: Request, db: Session = Depends(get_
             u = None
     if not u:
         raise HTTPException(404, "user not found")
+
+    # Кэш на 12 часов: пересчёт по CLAP занимает десятки секунд, а мобильный
+    # клиент ждёт 15 с на чтение. Второй и последующие заходы — мгновенные.
+    # `refresh: true` в теле (или ?refresh=1) — принудительный пересчёт.
+    _force = bool((payload or {}).get("refresh"))
+    _cache_key = f"weekly_discovery_cache:{u.id}:{n}"
+    if not _force:
+        try:
+            _row = db.get(AppSetting, _cache_key)
+            _val = _row.value if _row and isinstance(_row.value, dict) else {}
+            _at = str(_val.get("at") or "")
+            _res = _val.get("res")
+            if _res and _at:
+                _age = (utcnow() - datetime.fromisoformat(_at)).total_seconds()
+                if _age < 12 * 3600:
+                    return _res
+        except Exception:
+            pass
+
     server = resolve_active_server(db)
     db.commit()
     from app.services.discovery import weekly_discovery as _wd
@@ -540,10 +578,30 @@ def weekly_discovery(payload: dict, request: Request, db: Session = Depends(get_
     except Exception:
         pass
     db.commit()
-    push = _auto_push(db, str(p.id))
-    return {"playlist_id": str(p.id), "tracks": len(tids), "mode": res.get("mode"),
-            "explanations": res.get("explanations") or [], "steps": res.get("steps") or [],
-            "pushed": bool(push.get("ok")), "push": push}
+    # Пуш — в фон: сеть до Navidrome раньше съедала остаток таймаута клиента.
+    try:
+        background_tasks.add_task(_push_in_background, str(p.id))
+    except Exception:
+        pass
+    out = {"playlist_id": str(p.id), "tracks": len(tids),
+           "mode": res.get("mode"),
+           "explanations": res.get("explanations") or [],
+           "steps": res.get("steps") or [],
+           "pushed": False, "push": {"queued": True}}
+    # Кэшируем готовый ответ вместе с объяснениями: мобила строит из них
+    # причины и резолвит треки, поэтому отдать только id плейлиста нельзя.
+    try:
+        _cached = dict(out)
+        _cached["push"] = {"queued": True}
+        db.merge(AppSetting(key=_cache_key,
+                            value={"at": utcnow().isoformat(), "res": _cached}))
+        db.commit()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+    return out
 
 
 @router.post("/ai-generate")
