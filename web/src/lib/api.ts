@@ -1311,12 +1311,24 @@ export type YearNumbers = {
   top_genres: { name: string; plays: number }[];
   discoveries: number; top_months: { month: number; plays: number }[];
   new_likes: number; skips: number; replays: number; completes: number;
+  /** "year" — точные даты за год, "all_time" — по счётчикам плееров. */
+  basis?: "year" | "all_time";
+  /** Доля прослушиваний с точными датами (0..1). */
+  coverage?: number;
+  /** Есть ли датированные данные для часов/месяцев/дней. */
+  has_time_data?: boolean;
+  /** Сколько треков библиотеки не включали ни разу. */
+  unheard_tracks?: number;
+  /** Сколько треков бросали/скипали (кандидаты на второй шанс). */
+  abandoned_tracks?: number;
 };
 
 export type YearSummary = {
   ok: boolean; user_id: string; year: number; numbers: YearNumbers;
   story: string; story_lang: string; model: string; status: string;
   draft: boolean; generated_at?: string | null;
+  /** Старый «плоский» ответ без numbers — оставлен для совместимости. */
+  [k: string]: unknown;
 };
 
 export type AiSuggestion = {

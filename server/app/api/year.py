@@ -57,12 +57,18 @@ def my_year(request: Request, year: int | None = None,
             data["comment"] = year_wrap.comment_of(row.numbers, row, lang)
         return data
     numbers = year_wrap.year_numbers(db, uid, y)
-    return {**numbers,
+    # Формат ответа должен быть ОДИН на оба случая (сохранено / посчитано
+    # на лету). Раньше здесь отдавалась «плоская» карта без ключа `numbers`,
+    # а веб читал `data.numbers` — страница «Итоги года» оставалась пустой:
+    # заголовок с кнопками есть, тела нет. Плоские поля оставлены для старых
+    # клиентов, `numbers` — для веба и мобайла.
+    return {**numbers, "numbers": numbers,
             "story": "", "comment": year_wrap.comment_of(numbers, lang=lang),
             "persona": year_wrap.persona_of(numbers, lang),
             "comment_source": "numbers", "story_lang": "ru",
             "model": "", "status": "computed", "draft": True,
-            "user_id": uid, "generated_at": None}
+            "user_id": uid,
+            "generated_at": None}
 
 
 @router.post("/generate")

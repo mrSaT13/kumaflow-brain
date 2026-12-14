@@ -5,7 +5,7 @@ import threading
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from app.db import get_db
@@ -1094,6 +1094,52 @@ def _seed_to_dict(s) -> dict | None:
             'created_at': s.created_at.isoformat() if s.created_at else None}
 
 
+# Ретеншн автоплейлистов «Волна по …». Старый плейлист ТОГО ЖЕ сида
+# заменяется ниже по коду, но разные артисты/треки создают разные имена —
+# без этого лимита они копятся бесконечно (в отличие от KumaFlow Daily,
+# где уже есть DAILY_KEEP=7). Храним последние K на юзера.
+RADIO_PLAYLIST_KEEP = 10
+
+
+def _prune_old_radio_playlists(db: Session, server_id, owner_id,
+                               keep: int = RADIO_PLAYLIST_KEEP) -> list[str]:
+    """Удалить старые «Волна по …» сверх keep.
+
+    Возвращает external_id удалённых строк (id плейлистов в Navidrome) — их
+    надо удалить отдельной фоновой задачей: локальный DELETE не трогает копию
+    на медиа-сервере. Best-effort, не валит старт радио.
+    """
+    from app.db.models import Playlist, PlaylistTrack
+
+    try:
+        rows = db.query(Playlist).filter(
+            Playlist.is_auto_generated.is_(True),
+            Playlist.server_id == str(server_id),
+            Playlist.name.like("Волна по%"),
+        ).all()
+        want = None if owner_id is None else str(owner_id)
+        rows = [p for p in rows
+                if (None if p.owner_user_id is None else str(p.owner_user_id)) == want]
+
+        def _key(p):
+            gd = p.generated_for_date
+            ca = getattr(p, "created_at", None)
+            return (gd is not None, str(gd or ""), str(ca or ""))
+
+        rows.sort(key=_key, reverse=True)
+        doomed = rows[keep:] if len(rows) > keep else []
+        remote_ids = []
+        for p in doomed:
+            ext = str(getattr(p, "external_id", "") or "").strip()
+            if ext:
+                remote_ids.append(ext)
+            db.query(PlaylistTrack).filter(PlaylistTrack.playlist_id == p.id).delete()
+            db.delete(p)
+        return remote_ids
+    except Exception:
+        return []
+
+
 @router.get('/seed')
 def wave_seed_get(user_id: str, request: Request, db: Session = Depends(get_db)):
     """Отдать записанный сид радио для капсулы на главной (или null).
@@ -1110,7 +1156,9 @@ def wave_seed_get(user_id: str, request: Request, db: Session = Depends(get_db))
 
 
 @router.post('/seed')
-def wave_seed_start(payload: dict, request: Request, db: Session = Depends(get_db)):
+def wave_seed_start(payload: dict, request: Request,
+                    background_tasks: BackgroundTasks,
+                    db: Session = Depends(get_db)):
     """Старт радио по сиду для плеера (кнопок в вебе нет — плеер дёргает сам).
 
     {user_id, kind='artist'|'track', artist_name | track_id}.
@@ -1176,8 +1224,14 @@ def wave_seed_start(payload: dict, request: Request, db: Session = Depends(get_d
         Playlist.server_id == u.server_id,
         Playlist.owner_user_id == u.id,
     ).all()
+    _same_seed_remote = []
     for p in olds:
         if str(p.name or '').startswith(f"Волна по {label} "):
+            # Копию в Navidrome тоже убираем: иначе плейлист с тем же именем
+            # остаётся на медиа-сервере навсегда (в базе его уже нет).
+            ext = str(getattr(p, "external_id", "") or "").strip()
+            if ext:
+                _same_seed_remote.append(ext)
             db.query(PlaylistTrack).filter(PlaylistTrack.playlist_id == p.id).delete()
             db.delete(p)
     db.flush()
@@ -1196,7 +1250,19 @@ def wave_seed_start(payload: dict, request: Request, db: Session = Depends(get_d
         db.add(s)
     else:
         s.kind, s.ref, s.label, s.playlist_id = kind, ref, label, str(pl.id)
+    # Ретеншн: разные сиды = разные имена плейлистов, иначе растут без лимита.
+    # Новый p уже во flush, поэтому попадёт в выборку и останется как свежий.
+    _remote_to_delete = _same_seed_remote + _prune_old_radio_playlists(
+        db, u.server_id, u.id)
     db.commit()
+    # Копии в Navidrome удаляем ПОСЛЕ ответа: сеть не должна тормозить старт
+    # радио, а ошибка медиа-сервера не должна валить уже сделанный ретеншн.
+    if _remote_to_delete:
+        try:
+            from app.services.playlist_push import delete_remote_playlists
+            background_tasks.add_task(delete_remote_playlists, _remote_to_delete)
+        except Exception:
+            pass
 
     pushed = None
     try:

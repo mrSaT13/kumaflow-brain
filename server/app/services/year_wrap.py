@@ -27,9 +27,22 @@ def _bounds(year: int) -> tuple[datetime, datetime]:
 
 
 def year_numbers(db, user_id: str, year: int) -> dict[str, Any]:
-    """Агрегаты за год. Детерминировано, без LLM и без сети."""
+    """Агрегаты за год. Детерминировано, без LLM и без сети.
+
+    Два источника правды:
+      * датированные строки (`PlayHistory` + `PlayEvent('play')`) — точный
+        «этот год», но клиенты пишут их не всегда (bulk-синк шлёт агрегаты);
+      * `TrackStat.plays` — пер-юзерные счётчики (max-семантика), но за ВСЁ
+        время, без дат.
+
+    По треку берём максимум из датированного и агрегата: иначе Wrapped
+    показывал «3 прослушивания», пока мозг знал про 100+. Насколько данные
+    датированные — отдаём в `coverage`, а `basis` говорит, что показано.
+    Временные срезы (час/месяцы/дни) считаются ТОЛЬКО по датам: из агрегатов
+    их не восстановить, поэтому при низком покрытии они пустые, а не нулевые.
+    """
     from app.db.models import (ArtistBan, Favorite, PlayEvent, PlayHistory,
-                               Track, TrackDislike)
+                               Track, TrackDislike, TrackStat)
 
     start, end = _bounds(year)
     uid = str(user_id)
@@ -44,26 +57,77 @@ def year_numbers(db, user_id: str, year: int) -> dict[str, Any]:
         "discoveries": 0, "discoveries_sample": [], "top_months": [],
         "new_likes": 0, "new_dislikes": 0, "new_bans": 0,
         "skips": 0, "replays": 0, "completes": 0,
+        "basis": "year", "coverage": 0.0, "has_time_data": False,
+        "unheard_tracks": 0, "abandoned_tracks": 0,
         "summary_text_ru": "", "summary_text_en": "",
     }
-    if not hist:
+
+    # --- датированные прослушивания за год ---
+    hist_cnt: Counter = Counter(
+        str(h.track_id) for h in hist if h.track_id)
+    ev_cnt: Counter = Counter(
+        str(r[0]) for r in db.query(PlayEvent.track_id).filter(
+            PlayEvent.user_id == uid,
+            PlayEvent.created_at >= start,
+            PlayEvent.created_at < end,
+            PlayEvent.action == "play",
+        ).all() if r[0])
+    # Два датированных источника описывают одно и то же прослушивание —
+    # берём максимум, а не сумму, чтобы не задвоить.
+    dated_cnt: dict[str, int] = {}
+    for tid in set(hist_cnt) | set(ev_cnt):
+        dated_cnt[tid] = max(hist_cnt.get(tid, 0), ev_cnt.get(tid, 0))
+    dated_total = sum(dated_cnt.values())
+
+    # --- агрегаты за всё время (если дат нет) ---
+    agg_rows = db.query(TrackStat).filter(TrackStat.user_id == uid).all()
+    agg_cnt = {str(r.track_id): int(r.plays or 0) for r in agg_rows
+               if int(r.plays or 0) > 0}
+
+    plays_by_track: dict[str, int] = dict(agg_cnt)
+    for tid, n in dated_cnt.items():
+        # Датированное точнее к году, но если агрегат больше (синк пришёл
+        # позже) — не занижаем: это тот же счётчик, просто без дат.
+        plays_by_track[tid] = max(plays_by_track.get(tid, 0), n)
+
+    total_plays = sum(plays_by_track.values())
+    coverage = (dated_total / total_plays) if total_plays else 0.0
+    if not plays_by_track:
         base["summary_text_ru"] = _summary_text(base, year, "ru")
         base["summary_text_en"] = _summary_text(base, year, "en")
         base["persona_ru"] = _persona(base, "ru")
         base["persona_en"] = _persona(base, "en")
         return base
 
-    tids = [str(h.track_id) for h in hist if h.track_id]
+    tids = list(plays_by_track.keys())
     meta = {str(t.id): t for t in db.query(Track).filter(Track.id.in_(tids)).all()} if tids else {}
-    cnt = Counter(tids)
-    minutes = sum((meta[t].duration_sec or 0) for t in tids if t in meta) // 60
+    cnt = Counter(plays_by_track)
+    # Минуты: длительность × число прослушиваний (датированное или агрегат).
+    minutes = sum(
+        (getattr(meta[tid], "duration_sec", 0) or 0) * n
+        for tid, n in plays_by_track.items() if tid in meta
+    ) // 60
+    # Временные срезы — только по датированным строкам.
     days = Counter(h.played_at.date() for h in hist if h.played_at)
     months = Counter(h.played_at.month for h in hist if h.played_at)
     hours = [0] * 24
     for h in hist:
         if h.played_at:
             hours[int(h.played_at.hour) % 24] += 1
-    peak = max(range(24), key=lambda i: hours[i]) if any(hours) else None
+    # Временные срезы имеют смысл, только если даты покрывают заметную часть:
+    # почти всё датировано — ок; иначе нужен и объём, и хотя бы четверть.
+    has_time_data = (
+        dated_total > 0 and (
+            coverage >= 0.5
+            or (dated_total >= 30 and coverage >= 0.25)
+        )
+    )
+    peak = (max(range(24), key=lambda i: hours[i])
+            if has_time_data and any(hours) else None)
+    if not has_time_data:
+        hours = [0] * 24
+        days = Counter()
+        months = Counter()
 
     ac, gc = Counter(), Counter()
     for tid, n in cnt.items():
@@ -75,9 +139,11 @@ def year_numbers(db, user_id: str, year: int) -> dict[str, Any]:
         if t.genre:
             gc[str(t.genre)] += n
 
+    # «Открытия» — только по датам: без истории непонятно, новинка это или
+    # трек, который ты слушаешь третий год.
     before = {str(r[0]) for r in db.query(PlayHistory.track_id).filter(
         PlayHistory.user_id == uid, PlayHistory.played_at < start).all()}
-    firsts = [t for t in cnt if t not in before]
+    firsts = [t for t in cnt if t not in before] if has_time_data else []
 
     likes = db.query(Favorite).filter(
         Favorite.user_id == uid, Favorite.starred_at >= start,
@@ -110,10 +176,27 @@ def year_numbers(db, user_id: str, year: int) -> dict[str, Any]:
         if name not in artist_external and t.artist_external_id:
             artist_external[name] = str(t.artist_external_id)
 
+    # Что показать в «крючке возврата»: сколько библиотеки ты не слышал
+    # вообще и сколько треков бросал. Считается по счётчикам, не по датам.
+    unheard = 0
+    abandoned = 0
+    try:
+        total_tracks = db.query(Track).count()
+        unheard = max(0, int(total_tracks) - len(plays_by_track))
+        abandoned = sum(
+            1 for r in agg_rows if int(r.abandons or 0) > 0
+            or int(r.skips or 0) >= 3)
+    except Exception:
+        unheard, abandoned = 0, 0
+
     out: dict[str, Any] = {
-        "ok": True, "year": int(year), "plays": len(hist),
+        "ok": True, "year": int(year), "plays": int(total_plays),
         "unique_tracks": len(cnt), "minutes": int(minutes),
         "active_days": len(days), "peak_hour": peak, "hours": hours,
+        "basis": "year" if coverage >= 0.6 else "all_time",
+        "coverage": round(float(coverage), 3),
+        "has_time_data": bool(has_time_data),
+        "unheard_tracks": int(unheard), "abandoned_tracks": int(abandoned),
         "top_tracks": [
             {"track_id": tid, "title": (meta[tid].title if tid in meta else "—"),
              "artist_name": (meta[tid].artist_name if tid in meta else None),
@@ -140,8 +223,14 @@ def year_numbers(db, user_id: str, year: int) -> dict[str, Any]:
         ],
         "top_months": [{"month": m, "plays": n} for m, n in months.most_common(12)],
         "new_likes": int(likes), "new_dislikes": int(dislikes), "new_bans": int(bans),
-        "skips": events.get("skip", 0), "replays": events.get("replay", 0),
-        "completes": events.get("complete", 0),
+        # Скипы/повторы: есть даты — считаем по году, иначе по счётчикам
+        # (max, чтобы не занизить то, что клиент успел прислать).
+        "skips": max(events.get("skip", 0),
+                     sum(int(r.skips or 0) for r in agg_rows) if not has_time_data else 0),
+        "replays": max(events.get("replay", 0),
+                       sum(int(r.replays or 0) for r in agg_rows) if not has_time_data else 0),
+        "completes": max(events.get("complete", 0),
+                         sum(int(r.completes or 0) for r in agg_rows) if not has_time_data else 0),
     }
     out["summary_text_ru"] = _summary_text(out, year, "ru")
     out["summary_text_en"] = _summary_text(out, year, "en")
@@ -378,6 +467,11 @@ def needs_shape_refresh(numbers: dict | None) -> bool:
     if "summary_text_ru" not in numbers:
         return True
     if "persona_ru" not in numbers:
+        return True
+    # 0.4.4: цифры переехали на «датированное + агрегаты». Старые сохранённые
+    # итоги считались только по PlayHistory (там было «3 прослушивания» при
+    # реальных 100+) — такие записи пересчитываем на чтении.
+    if "basis" not in numbers or "coverage" not in numbers:
         return True
     arts = numbers.get("top_artists") or []
     if arts and isinstance(arts[0], dict) and "cover_track_id" not in arts[0]:

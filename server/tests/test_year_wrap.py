@@ -40,6 +40,10 @@ def test_year_numbers_and_generate(monkeypatch):
         assert n["plays"] == 3
         assert n["unique_tracks"] == 3
         assert n["minutes"] == 9
+        # Все прослушивания датированы — временные срезы честные.
+        assert n["basis"] == "year"
+        assert n["coverage"] == 1.0
+        assert n["has_time_data"] is True
         assert n["active_days"] == 3
         assert n["top_artists"][0]["name"] == "Artist"
         assert n["top_artists"][0]["plays"] == 3
@@ -84,6 +88,38 @@ def test_year_numbers_and_generate(monkeypatch):
         assert db.query(models.Notification).filter(
             models.Notification.user_id == uid).count() == 2
         assert db.query(models.YearSummary).count() == 1
+    finally:
+        db.close()
+
+
+def test_year_uses_player_counters_when_history_is_sparse():
+    """Главный баг: история писалась редко, а мозг знал про 100+ прослушиваний.
+
+    Wrapped считал только строки PlayHistory (3), поэтому артист года
+    показывал «3 прослушивания» при реальных 120. Теперь по треку берётся
+    максимум из датированного и пер-юзерных счётчиков, а UI по `basis`
+    понимает, что даты неполные.
+    """
+    db = SessionLocal()
+    try:
+        uid, tids = _setup(db)
+        # Датированные строки есть (_setup: 3), но счётчик куда больше.
+        db.add(models.TrackStat(user_id=uid, track_id=tids[0], plays=120))
+        db.flush()
+
+        n = year_wrap.year_numbers(db, uid, 2026)
+        # 120 из счётчика + по одному датированному на двух других треках.
+        assert n["plays"] == 122, n["plays"]
+        assert n["basis"] == "all_time", n["basis"]
+        assert n["coverage"] < 1.0
+        # Временные срезы не выдумываем — их нет.
+        assert n["has_time_data"] is False
+        assert n["peak_hour"] is None
+        assert n["top_months"] == []
+        assert n["active_days"] == 0
+        # А цифры и топ артиста — реальные (все три трека одного артиста).
+        assert n["top_artists"][0]["plays"] == 122
+        assert n["top_tracks"][0]["plays"] == 120
     finally:
         db.close()
 

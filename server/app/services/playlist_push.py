@@ -139,3 +139,56 @@ def maybe_auto_push(db, playlist_id: str) -> dict | None:
         except Exception:
             pass
     return res
+
+
+def delete_remote_playlists(remote_ids: list[str]) -> int:
+    """Фон: удалить уже выгруженные в Navidrome плейлисты.
+
+    Вызывается ПОСЛЕ ответа клиенту (FastAPI BackgroundTasks): сеть до
+    Navidrome может занять секунды, а ретеншн не должен тормозить старт радио.
+    Ошибки глотаются — локальный ретеншн уже выполнен, это best-effort уборка.
+    """
+    ids = [str(x).strip() for x in (remote_ids or []) if str(x).strip()]
+    if not ids:
+        return 0
+    try:
+        from app.db.database import session_scope
+        from app.services.media_server import get_media_server_config
+        from app.services.navidrome.client import SubsonicAuth, SubsonicClient
+
+        with session_scope() as db:
+            cfg = get_media_server_config(db)
+        url = str(cfg.get("url") or "").strip()
+        user = str(cfg.get("user") or "").strip()
+        password = str(cfg.get("password") or "")
+        token = str(cfg.get("token") or "")
+        if not url or not user:
+            return 0
+
+        async def _remove() -> int:
+            done = 0
+            async with SubsonicClient(
+                url,
+                SubsonicAuth(user=user, password=password, api_key=token),
+                timeout=60.0,
+            ) as client:
+                for pid in ids:
+                    try:
+                        await client.delete_playlist(pid)
+                        done += 1
+                    except Exception:
+                        # Один битый/удалённый вручную плейлист не должен
+                        # останавливать уборку остальных.
+                        continue
+            return done
+
+        removed = asyncio.run(_remove())
+        if removed:
+            logger.info("Navidrome: удалено плейлистов по ретеншну: {}", removed)
+        return removed
+    except Exception as e:  # noqa: BLE001
+        try:
+            logger.warning("Navidrome cleanup failed: {}", e)
+        except Exception:
+            pass
+        return 0
