@@ -124,6 +124,36 @@ def test_year_uses_player_counters_when_history_is_sparse():
         db.close()
 
 
+def test_year_excludes_banned_artists_and_dislikes():
+    """Забаненный артист не должен попадать в «Топ артистов» итогов года.
+
+    В поле было: «почему в топе забаненный BTS». Статистика считалась по
+    всей истории и не смотрела на баны/дизлайки — теперь смотрит.
+    """
+    db = SessionLocal()
+    try:
+        uid, tids = _setup(db)
+        db.add(models.TrackDislike(user_id=uid, track_id=tids[2]))
+        db.add(models.ArtistBan(user_id=uid, artist_name="Artist"))
+        db.flush()
+
+        n = year_wrap.year_numbers(db, uid, 2026)
+        assert n["plays"] == 0, n["plays"]
+        assert n["top_artists"] == []
+        assert n["top_tracks"] == []
+        assert n["filters"] == "bans_v1"
+    finally:
+        try:
+            db.query(models.TrackDislike).filter_by(
+                user_id=uid, track_id=tids[2]).delete()
+            db.query(models.ArtistBan).filter_by(
+                user_id=uid, artist_name="Artist").delete()
+            db.commit()
+        except Exception:
+            db.rollback()
+        db.close()
+
+
 def test_year_persona_from_llm(monkeypatch):
     """LLM переопределяет прозвище, но цифры и эмодзи остаются."""
     monkeypatch.setattr(ai, "is_configured", lambda: True)
