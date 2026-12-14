@@ -59,6 +59,7 @@ def year_numbers(db, user_id: str, year: int) -> dict[str, Any]:
         "skips": 0, "replays": 0, "completes": 0,
         "basis": "year", "coverage": 0.0, "has_time_data": False,
         "unheard_tracks": 0, "abandoned_tracks": 0,
+        "filters": "bans_v1",
         "summary_text_ru": "", "summary_text_en": "",
     }
 
@@ -101,6 +102,63 @@ def year_numbers(db, user_id: str, year: int) -> dict[str, Any]:
 
     tids = list(plays_by_track.keys())
     meta = {str(t.id): t for t in db.query(Track).filter(Track.id.in_(tids)).all()} if tids else {}
+
+    # Баны и дизлайки исключаем и из итогов: в «Топе артистов» оказывался
+    # забаненный BTS, потому что статистика считалась по всей истории без
+    # учёта того, что пользователь его выключил. Баны действуют на всё время
+    # (не только за год) — так же, как в волне и плейлистах.
+    try:
+        _dis = {str(r[0]) for r in db.query(TrackDislike.track_id).filter(
+            TrackDislike.user_id == uid).all()}
+    except Exception:
+        _dis = set()
+    _ban_names: set[str] = set()
+    _ban_ids: set[str] = set()
+    try:
+        from app.db.models import ArtistBan as _AB
+        _now = datetime.utcnow()
+        _ban_names = {
+            str(r[0] or "").lower() for r in db.query(_AB.artist_name).filter(
+                _AB.user_id == uid,
+                (_AB.expires_at.is_(None)) | (_AB.expires_at > _now),
+            ).all() if r[0]
+        }
+        try:
+            from app.services.artist_names import load_bans as _lb
+            _bn, _bi = _lb(db, uid)
+            _ban_names |= {str(b).lower() for b in _bn}
+            _ban_ids |= {str(i) for i in _bi}
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+    if _dis or _ban_names or _ban_ids:
+        def _allowed(tid: str) -> bool:
+            if tid in _dis:
+                return False
+            t = meta.get(tid)
+            if t is None:
+                return True
+            a = str(getattr(t, "artist_name", "") or "").lower()
+            if a and a in _ban_names:
+                return False
+            aid = str(getattr(t, "artist_external_id", "") or "")
+            if aid and aid in _ban_ids:
+                return False
+            return True
+
+        plays_by_track = {k: v for k, v in plays_by_track.items()
+                          if _allowed(k)}
+        total_plays = sum(plays_by_track.values())
+        coverage = (dated_total / total_plays) if total_plays else 0.0
+        if not plays_by_track:
+            base["summary_text_ru"] = _summary_text(base, year, "ru")
+            base["summary_text_en"] = _summary_text(base, year, "en")
+            base["persona_ru"] = _persona(base, "ru")
+            base["persona_en"] = _persona(base, "en")
+            return base
+
     cnt = Counter(plays_by_track)
     # Минуты: длительность × число прослушиваний (датированное или агрегат).
     minutes = sum(
@@ -195,6 +253,9 @@ def year_numbers(db, user_id: str, year: int) -> dict[str, Any]:
         "active_days": len(days), "peak_hour": peak, "hours": hours,
         "basis": "year" if coverage >= 0.6 else "all_time",
         "coverage": round(float(coverage), 3),
+        # Маркер версии фильтров: старые сохранённые итоги без него
+        # пересчитываются на чтении (баны/дизлайки теперь исключены).
+        "filters": "bans_v1",
         "has_time_data": bool(has_time_data),
         "unheard_tracks": int(unheard), "abandoned_tracks": int(abandoned),
         "top_tracks": [
@@ -472,6 +533,8 @@ def needs_shape_refresh(numbers: dict | None) -> bool:
     # итоги считались только по PlayHistory (там было «3 прослушивания» при
     # реальных 100+) — такие записи пересчитываем на чтении.
     if "basis" not in numbers or "coverage" not in numbers:
+        return True
+    if numbers.get("filters") != "bans_v1":
         return True
     arts = numbers.get("top_artists") or []
     if arts and isinstance(arts[0], dict) and "cover_track_id" not in arts[0]:
