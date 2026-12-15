@@ -306,6 +306,12 @@ def wave_continue(payload: dict, request: Request, db: Session = Depends(get_db)
         p = payload or {}
         radio_session_id = _pick_non_null(p, 'radio_session_id', 'radioSessionId')
         base_seed = _pick_non_null(p, 'base_seed', 'baseSeed')
+        # Карточки каталога: decade — жёсткий фильтр эпохи, card_id — метка
+        # для метрик, playlist_name — имя очереди на устройствах. Без них
+        # всё это None/пусто, и обычная волна идёт прежним путём.
+        _decade_req = _pick_non_null(p, 'decade', 'decadeStart')
+        _card_req = _pick_non_null(p, 'card_id', 'cardId')
+        _playlist_name_req = _pick_non_null(p, 'playlist_name', 'playlistName')
         # --- тёплая пачка: мгновенная отдача предрассчитанного (Redis).
         # Только без rebuild и без смены пилюль: скипы/дрейф/настройки —
         # честный синхронный путь ниже. Любой сбой -> промах -> синхронно.
@@ -325,7 +331,8 @@ def wave_continue(payload: dict, request: Request, db: Session = Depends(get_db)
                     str(e.get('action') or '') in ('skip', 'dislike', 'abandon')
                     for e in _events_req if isinstance(e, dict))
                 if (not _delta['settings_changed'] and not _rebuild_req
-                        and not _ratings_req and not _neg_events):
+                        and not _ratings_req and not _neg_events
+                        and not _decade_req and not _card_req):
                     _warm = _wb.get(str(u.id), _current_id, _eff, _count_req,
                                     radio_session_id, db=db)
                     if _warm:
@@ -412,6 +419,8 @@ def wave_continue(payload: dict, request: Request, db: Session = Depends(get_db)
             changed_keys=list(_delta['changed_keys']),
             settings_version=int(_delta.get('version') or 1),
             base_seed=base_seed,
+            decade=_decade_req,
+            card_id=_card_req,
         )
         # result может быть None — раньше он сразу шлёлся в **, и None бы
         # уронил бы ответ. Теперь проверяем до распаковки.
@@ -419,7 +428,8 @@ def wave_continue(payload: dict, request: Request, db: Session = Depends(get_db)
         # Кэш повтора + предрасчёт СЛЕДУЮЩЕЙ пачки, пока юзер слушает.
         # Ошибка не влияет на ответ; выключено тумблером 'warm'.
         try:
-            if result.get('tracks') and not result.get('warm'):
+            if (result.get('tracks') and not result.get('warm')
+                    and not _decade_req and not _card_req):
                 from app.services import warm_batch as _wb2
                 if _wb2.enabled(db):
                     _wb2.put(str(u.id),
@@ -473,7 +483,7 @@ def wave_continue(payload: dict, request: Request, db: Session = Depends(get_db)
         elif dev and result.get('tracks'):
             _live_patch(str(u.id), {
                 'is_wave': True,
-                'playlist_name': 'Моя волна',
+                'playlist_name': str(_playlist_name_req)[:120] if _playlist_name_req else 'Моя волна',
                 'wave_settings': dict(_eff) if isinstance(_eff, dict) else None,
             }, dev)
         return {'ok': True, 'user_id': str(u.id), **result}
@@ -491,6 +501,21 @@ def wave_continue(payload: dict, request: Request, db: Session = Depends(get_db)
                 _wtimer.log()
         except Exception:
             pass
+
+
+@router.get('/catalog')
+def wave_catalog(user_id: str, request: Request = None,
+                 db: Session = Depends(get_db)):
+    """Каталог готовых волн/плейлистов для веба и плееров.
+
+    Карточка — пресет с кнопкой play (`/api/wave/continue`), не готовый поток.
+    Пилот: жёсткая «Волна 2010-е» (только 2010–2019) + плейлист-снимок.
+    """
+    from app.services import wave_catalog as _catalog
+
+    check_body_user(getattr(request.state, "brain_token", None), user_id)
+    u = _require_user(db, user_id)
+    return _catalog.build_catalog(db, str(u.id))
 
 
 @router.get('/options')
@@ -703,6 +728,7 @@ def wave_publish(payload: dict, request: Request, db: Session = Depends(get_db))
     cli_name = str(pri.get('playlist_name') or '').strip()[:120]
     cli_set = pri.get('wave_settings')
     cli_set = cli_set if isinstance(cli_set, dict) and cli_set else None
+    cli_card = str(pri.get('card_id') or '').strip()[:64] or None
     _live_put(uid, {'queue': queue,
                           'current_track_id': str(cur) if cur else None,
                           'position_sec': _int(pri.get('position_sec')),
@@ -715,6 +741,7 @@ def wave_publish(payload: dict, request: Request, db: Session = Depends(get_db))
                           'is_wave': bool(pri.get('is_wave')) or bool(prev.get('is_wave')),
                           'playlist_name': cli_name or prev_name,
                           'wave_settings': cli_set or prev_set,
+                           'card_id': cli_card or prev.get('card_id'),
                           # Сид радио (трек/артист) — иначе принимающее
                           # устройство продолжит ленту по вкусу, а не по сиду.
                           'radio_seed': str(pri.get('radio_seed') or '').strip()[:160] or None},
@@ -759,7 +786,8 @@ def _devices_summary(user_id: str, db=None) -> list[dict]:
                     'queue_len': len(q),
                     'paused': bool(e.get('paused')),
                     'is_wave': bool(e.get('is_wave')),
-                    'playlist_name': e.get('playlist_name') or None})
+                    'playlist_name': e.get('playlist_name') or None,
+                     'card_id': e.get('card_id') or None})
     return out
 
 
@@ -840,6 +868,7 @@ def wave_resume(user_id: str, request: Request, device: str | None = None,
         # шапка писала «Моя коллекция».
         'is_wave': bool(entry.get('is_wave')),
         'playlist_name': entry.get('playlist_name'),
+        'card_id': entry.get('card_id'),
         'wave_settings': entry.get('wave_settings') or None,
         'radio_seed': entry.get('radio_seed') or None,
         'track': ({
@@ -904,6 +933,8 @@ def wave_live(user_id: str, request: Request, device: str | None = None,
     ?device=<slot> — конкретный плеер; без него — самый свежий слот.
     devices[] — все живые плееры (селектор устройств на вебе).
     """
+    from datetime import datetime as _dt, timezone as _dt_tz
+
     from app.services.track_resolve import get_track as _gt
 
     check_body_user(getattr(request.state, "brain_token", None), user_id)
@@ -1083,7 +1114,14 @@ def wave_live(user_id: str, request: Request, device: str | None = None,
             'device': entry.get('device'),
             'device_id': slot,
             'devices': devices,
-            'paused': bool(entry.get('paused'))}
+            'paused': bool(entry.get('paused')),
+            # Для каталога: по playlist_name/card_id веб понимает, какая
+            # карточка играет; updated_at — когда слот последний раз обновлялся.
+            'playlist_name': entry.get('playlist_name'),
+            'card_id': entry.get('card_id'),
+            'wave_settings': entry.get('wave_settings') if isinstance(entry.get('wave_settings'), dict) else None,
+            'updated_at': (_dt.fromtimestamp(float(entry['ts']), _dt_tz.utc).isoformat()
+                           if entry.get('ts') else None)}
 
 
 def _seed_to_dict(s) -> dict | None:

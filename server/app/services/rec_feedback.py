@@ -103,6 +103,7 @@ def mark_served(
     rebuild_reason: str | None = None,
     change_reason: str | None = None,
     id_for_from: str | None = None,
+    card_id: str | None = None,
 ) -> int:
     """Записать факт выдачи треков. Возвращает число новых записей.
 
@@ -163,6 +164,15 @@ def mark_served(
             score_f = float(score) if score is not None else None
         except (TypeError, ValueError):
             score_f = None
+        # Метка карточки каталога (`decade:2010`) — без новой колонки: лежит
+        # в score_breakdown рядом с компонентами скора. comp_stats пропускает
+        # нечисловые значения, поэтому на старые метрики это не влияет.
+        _breakdown = (t.get("score_breakdown") or t.get("scoreBreakdown")
+                      or t.get("comp") or score_breakdown)
+        if card_id:
+            _breakdown = ({**_breakdown, "card_id": card_id}
+                          if isinstance(_breakdown, dict)
+                          else {"card_id": card_id})
         db.add(
             _RF(
                 user_id=str(user_id),
@@ -198,7 +208,7 @@ def mark_served(
                     if rendered_position is not None
                     else int(t.get("rank", idx)) if t.get("rank") is not None else idx
                 ),
-                score_breakdown=(t.get("score_breakdown") or t.get("scoreBreakdown") or t.get("comp") or score_breakdown),
+                score_breakdown=_breakdown,
                 settings_snapshot=(t.get("settings_snapshot") or t.get("settingsSnapshot") or settings_snapshot),
                 rebuild_reason=(t.get("rebuild_reason") or t.get("rebuildReason") or rebuild_reason),
                 change_reason=(t.get("change_reason") or t.get("changeReason") or change_reason),
@@ -777,6 +787,18 @@ def summary(db, user_id: str | None = None, days: int = 7, source: str | None = 
         return "regular"
 
     by_fallback = _group_stats(rows, _fallback_key)
+    # Метрики по карточкам каталога: сколько лайков/дослушиваний дала каждая
+    # «волна 2010-х» и т.п. Ключ лежит в score_breakdown.card_id, без DDL.
+    def _card_key(r) -> str | None:
+        b = r.score_breakdown
+        if isinstance(b, dict) and b.get("card_id"):
+            return str(b["card_id"])[:64]
+        rc = r.reason_code
+        if rc and str(rc).startswith("card:"):
+            return str(rc)[5:][:64]
+        return None
+
+    by_card = _group_stats(rows, _card_key)
 
     return {
         "days": days,
@@ -798,6 +820,7 @@ def summary(db, user_id: str | None = None, days: int = 7, source: str | None = 
         "by_setting": by_setting,
         "by_component": by_component,
         "by_fallback": sorted(by_fallback.values(), key=lambda x: -x["served"]),
+        "by_card": sorted(by_card.values(), key=lambda x: -x["served"])[:24],
         "by_score": by_score,
         # Сравнение пилюль для A/B-решений — из тех же rows, без новых запросов.
         "comparison": _compare_settings(rows),

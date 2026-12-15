@@ -755,6 +755,11 @@ def _generate_smart(db: Session, kind, smart_name: str, user_id: str | None,
             kwargs["days"] = max(1, int(params["days"]))
         except (TypeError, ValueError):
             pass
+    if smart_name == "decade" and params.get("decade") is not None:
+        try:
+            kwargs["decade"] = int(params["decade"])
+        except (TypeError, ValueError):
+            pass
     tids = gen(db, str(u.id), n=n, **kwargs) or []
     if not tids:
         return {"playlist_id": None, "tracks": 0, "name": None,
@@ -768,20 +773,25 @@ def _generate_smart(db: Session, kind, smart_name: str, user_id: str | None,
     except Exception:
         pass
     today = date.today()
+    _pl_title = kind.title_ru
+    if smart_name == "decade":
+        _dv = int(kwargs.get("decade") or 2010)
+        _pl_title = f"{(_dv // 10) * 10}-е"
     for old in db.query(Playlist).filter(
             Playlist.is_auto_generated.is_(True),
             Playlist.server_id == server.id,
             Playlist.owner_user_id == u.id,
-            Playlist.name.like(f"{kind.title_ru} %")).all():
+            Playlist.name.like(f"{_pl_title} %")).all():
         db.query(PlaylistTrack).filter(
             PlaylistTrack.playlist_id == old.id).delete()
         db.delete(old)
     db.flush()
     p = Playlist(
         id=str(uuid.uuid4()), server_id=server.id, owner_user_id=u.id,
-        name=f"{kind.title_ru} · {today.isoformat()}",
+        name=f"{_pl_title} · {today.isoformat()}",
         comment=f"для {u.username}",
         is_auto_generated=True,
+        generated_playlist_type=kind.id,
         generated_for_date=datetime.combine(today, datetime.min.time()),
     )
     db.add(p)

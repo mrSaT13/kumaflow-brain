@@ -46,6 +46,12 @@ KINDS: dict[str, str] = {
     "forgotten": "Забытые любимые",
     "night": "Ночь",
     "sport": "Спорт",
+    # Снимки эпох обновляются той же ежедневной задачей smart_playlists.
+    "decade_1980": "80-е",
+    "decade_1990": "90-е",
+    "decade_2000": "2000-е",
+    "decade_2010": "2010-е",
+    "decade_2020": "2020-е",
 }
 
 
@@ -269,9 +275,55 @@ def sport(db, user_id: str, n: int = 30) -> list[str]:
     return _energy_pool(db, user_id, "sport", n)
 
 
+def decade(db, user_id: str, n: int = 30,
+           decade: int | None = None) -> list[str]:
+    """Плейлист-снимок эпохи: только [decade, decade+9], без соседних лет."""
+    from app.db.models import Track
+
+    from app.services import playable as _pl_dec
+    from app.services import wave as _wave
+
+    try:
+        d = int(decade) if decade is not None else 2010
+        d = d if 1900 <= d <= 2099 else 2010
+        d = (d // 10) * 10
+    except (TypeError, ValueError):
+        d = 2010
+    dis, _bans = _exclusions(db, user_id)
+    ids = [str(r[0]) for r in
+           db.query(Track.id).filter(
+               Track.year.isnot(None),
+               Track.year >= d, Track.year <= d + 9).all()
+           if str(r[0]) not in dis]
+    if not ids:
+        return []
+    try:
+        ids, _ = _pl_dec.playable_ids(db, ids)
+    except Exception:
+        pass
+    if not ids:
+        return []
+    tun = _tun_all(db, user_id)
+    _sw = _tun_int(tun, "score_window", 800)
+    return _wave.rerank_pool(db, user_id, ids[:max(50, _sw)],
+                             kind="decade", n=n, source="smart")
+
+
+def _decade_generator(start: int):
+    def gen(db, user_id: str, n: int = 30) -> list[str]:
+        return decade(db, user_id, n=n, decade=start)
+    return gen
+
+
 GENERATORS = {
     "discoveries": discoveries,
     "forgotten": forgotten,
     "night": night,
     "sport": sport,
+    "decade": decade,
+    "decade_1980": _decade_generator(1980),
+    "decade_1990": _decade_generator(1990),
+    "decade_2000": _decade_generator(2000),
+    "decade_2010": _decade_generator(2010),
+    "decade_2020": _decade_generator(2020),
 }

@@ -11,6 +11,7 @@ import { api } from "@/lib/api";
 import type { PushResult } from "@/lib/api";
 import { useCurrentUser } from "@/lib/useCurrentUser";
 import { useIsAdmin } from "@/lib/useIsAdmin";
+import CatalogCards from "@/components/CatalogCards";
 import { fmtDate } from "@/lib/format";
 
 /** Хвост тоста про авто-выгрузку в Navidrome. Пусто, если тумблер выключен. */
@@ -47,6 +48,14 @@ export default function PlaylistsPage() {
   const { data, mutate } = useSWR(["/api/playlists", showHidden], () => api.listPlaylists(showHidden), { refreshInterval: 4000 });
   const { users: usersList, userId: coldUser, setUserId: setColdUser } = useCurrentUser();
   const usersData = { users: usersList };
+  // Каталог волн и живой статус — это админка: смотрим, что собрано и кто
+  // слушает, и при необходимости запускаем волну/пересобираем снимок.
+  const catalogUser = coldUser || usersList[0]?.id || "";
+  const { data: catalog } = useSWR(catalogUser ? ["catalog", catalogUser] : null,
+    () => api.waveCatalog(catalogUser), { refreshInterval: 60000 });
+  const { data: live } = useSWR(catalogUser ? ["catalog-live", catalogUser] : null,
+    () => api.waveLive(catalogUser), { refreshInterval: 8000 });
+  const [tab, setTab] = useState<string>("all");
   // POST /clusters/build — require_admin; генерации плейлистов открыты всем.
   const { isAdmin } = useIsAdmin();
   // Не просто «занято», а ЧТО именно занято: иначе крутилка висит на одной
@@ -190,6 +199,38 @@ export default function PlaylistsPage() {
         }
       />
 
+      {/* Подвкладки: «Все плейлисты» — управление existing плейлистами,
+          остальные — каталог готовых волн для контроля и запуска. */}
+      <div className="flex gap-2 overflow-x-auto pb-2 mb-4 border-b border-border/40">
+        {[{ id: "all", title: "Все плейлисты" }, ...(catalog?.sections ?? [])].map((s) => (
+          <button
+            key={s.id}
+            onClick={() => setTab(s.id)}
+            className={`kuma-pill whitespace-nowrap ${tab === s.id ? "text-text border-accent/60" : "hover:text-text"}`}
+          >
+            {s.title}
+          </button>
+        ))}
+      </div>
+
+      {tab !== "all" && (
+        <>
+          <div className="text-sm text-muted mb-3">
+            {catalog?.sections.find((s) => s.id === tab)?.cards.length ?? 0} карточек ·
+            {" "}живой статус обновляется каждые 8 секунд
+          </div>
+          <CatalogCards
+            cards={catalog?.sections.find((s) => s.id === tab)?.cards ?? []}
+            live={live}
+            busy={busy}
+            setBusy={setBusy}
+            toast={toast}
+            mutate={mutate}
+          />
+        </>
+      )}
+
+      {tab === "all" && <>
       {/* Что именно идёт и сколько уже ждём. Без этого нажатие на «Создать
           AI-микс» выглядит как «ничего не произошло»: запрос синхронный, а
           ответ приходит через секунды-минуты (LLM + сбор кандидатов). */}
@@ -435,6 +476,7 @@ export default function PlaylistsPage() {
           </div>
         )}
       </Section>
+      </>}
     </>
   );
 }

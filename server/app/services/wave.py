@@ -3903,8 +3903,15 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                   changed_keys: list[str] | None = None,
                   settings_version: int | None = None,
                   base_seed: str | None = None,
-                  dry_run: bool = False) -> dict:
-    """Главная функция: дельта -> сиды -> кандидаты -> скоринг -> следующие N."""
+                  dry_run: bool = False,
+                  decade: int | None = None,
+                  card_id: str | None = None) -> dict:
+    """Главная функция: дельта -> сиды -> кандидаты -> скоринг -> следующие N.
+
+    `decade` (например 2010) — жёсткая волна по десятилетию: пул и сиды только
+    из [decade, decade+9]. `card_id` пишется в rec_feedback для метрик карточки.
+    По умолчанию оба None — путь обычной волны не меняется.
+    """
     from app.db.models import Track, TrackDislike
     from app.services import wave_settings as _wset_normalize
     from app.services.wave_session import MORPH_KEYS as _MORPH_KEYS
@@ -3922,6 +3929,17 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
             settings[_k] = _wset_normalize.normalize_setting(_k, settings[_k])
     if base_seed:
         settings['base_seed'] = str(base_seed).strip()[:128]
+    # Жёсткая декадная волна: нормализуем 2015 -> 2010, неверное -> None.
+    # Ничего не пишем в settings: это отдельный параметр запроса, не пилюля,
+    # поэтому обычная волна и её снимок настроек остаются прежними.
+    decade_requested: int | None = None
+    if decade is not None:
+        try:
+            _dv = int(decade)
+            if 1900 <= _dv <= 2099:
+                decade_requested = (_dv // 10) * 10
+        except (TypeError, ValueError):
+            pass
     accepted_seeds, generated_id_for_from, serialized_seed = build_setting_seeds(settings)
     if not id_for_from:
         id_for_from = generated_id_for_from
@@ -4281,6 +4299,50 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                 _gl("wave").info("collab: добавлено {} треков в пул сверх лимита", len(_missing[:_collab_extra]))
             except Exception:
                 pass
+    # ЖЁСТКАЯ ВОЛНА ПО ДЕСЯТИЛЕТИЮ (карточка «2010-е»). Только треки с year
+    # в [decade, decade+9]; сиды — из той же эпохи, радио-якорь снимаем, чтобы
+    # он не увёл в другой вайб. Без `decade` этот блок не выполняется вообще.
+    decade_info: dict | None = None
+    if decade_requested is not None:
+        decade_info = {"requested": decade_requested, "strict": True,
+                       "available": 0, "fallback": False}
+        try:
+            _d_end = decade_requested + 9
+            _dq = db.query(Track.id).filter(
+                Track.year.isnot(None),
+                Track.year >= decade_requested,
+                Track.year <= _d_end)
+            try:
+                from app.services import playable as _pl_decade
+                _dq = _pl_decade.apply(_dq, db)
+            except Exception:
+                pass
+            _dec_excl = set(played) | set(dis)
+            _decade_ids = [str(r[0]) for r in _dq.all()
+                           if str(r[0]) not in _dec_excl]
+            decade_info["available"] = len(_decade_ids)
+            if _decade_ids:
+                import random as _random_decade
+                _rng_decade = _random_decade.Random(
+                    f"decade:{decade_requested}:{user_id}")
+                _rng_decade.shuffle(_decade_ids)
+                cand = _decade_ids[:_pool_limit]
+                seeds = _decade_ids[:_seed_limit]
+                _radio_anchor = None
+            else:
+                # В этой эпохе нет ни одного играбельного трека: честно
+                # помечаем фолбэк в ответе, молча подмешивать другие годы не
+                # будем. Обычная волна здесь не страдает — она без decade.
+                decade_info["fallback"] = True
+                try:
+                    from app.core.logging import get_logger as _gl_dec
+                    _gl_dec("wave").warning(
+                        "decade {}: 0 playable tracks, strict filter skipped",
+                        decade_requested)
+                except Exception:
+                    pass
+        except Exception:
+            decade_info["fallback"] = True
     # Мета кандидатов — один проход чанками (SQLite держит ~999 vars в IN).
     # Нужна и для банов, и для вырезания «той же песни» под другим row id.
     meta: dict[str, Any] = {}
@@ -5172,6 +5234,7 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                 rebuild_reason=rebuild_reason,
                 change_reason=change_reason,
                 id_for_from=id_for_from,
+                card_id=card_id,
             )
         except Exception as e:
             try:
@@ -5261,4 +5324,6 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
             'rendered_position': rendered_position,
             'change_reason': change_reason,
             'id_for_from': id_for_from,
+            'card_id': card_id,
+            'decade': decade_info,
             'profile_version': datetime.utcnow().isoformat() + 'Z'}

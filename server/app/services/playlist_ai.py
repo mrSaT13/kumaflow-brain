@@ -587,7 +587,18 @@ def _fallback_result(query: str, candidates: list[Track], desired: int,
         out.append(str(t.id))
         if len(out) >= desired:
             break
-    return {"name": f"Микс: {query[:24]}", "comment": f"ИИ недоступен: {reason}. Показан локальный набор." if reason else "Локальный набор", "ids": out, "from_fallback": True}
+    # Имя из запасных шаблонов ПК (детерминированных), а не «Микс: <запрос>».
+    # При желании админ видит и alternatives — это подсказки для переименования.
+    try:
+        from app.services import playlist_naming as _pnaming
+        _nm = _pnaming.generate_name(
+            "mix", seed=query or " ".join(out[:3]),
+            genres=[getattr(t, "genre", None) for t in candidates_sorted])
+    except Exception:
+        _nm = {"name": f"Микс: {query[:24]}", "alternatives": []}
+    return {"name": _nm["name"], "name_alternatives": _nm.get("alternatives", []),
+            "comment": f"ИИ недоступен: {reason}. Показан локальный набор." if reason else "Локальный набор",
+            "ids": out, "from_fallback": True}
 
 
 def generate_from_prompt(db: Session, query: str, desired: int = 30,

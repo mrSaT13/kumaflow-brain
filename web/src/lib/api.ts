@@ -786,6 +786,7 @@ export const api = {
     settings?: Record<string, string>; exclude_ids?: string[];
     recent_events?: { track_id: string; action: string; position_sec?: number }[];
     ratings_delta?: Record<string, unknown>[];
+    card_id?: string; decade?: number; playlist_name?: string; rebuild_reason?: string;
   }) =>
     http<{
       ok: boolean; user_id: string;
@@ -794,6 +795,26 @@ export const api = {
       drift?: { severity: string; consecutive_skips: number; temp_banned_genres: string[] } | null;
       count_requested?: number; count_effective?: number; adaptive?: string | null;
     }>(`/api/wave/continue`, { method: "POST", body: JSON.stringify(body) }),
+  /** Каталог готовых волн: карточки-пресеты для веба и плееров. */
+  waveCatalog: (user_id: string) => http<{
+    ok: boolean; user_id: string; version: number; generated_at: string;
+    sections: {
+      id: string; title: string;
+      cards: {
+        id: string; title: string; subtitle: string; icon: string;
+        palette: { from: string; to: string };
+        ready: boolean; available?: number;
+        play: { method: string; endpoint: string; body: Record<string, unknown> };
+        playlist?: { method: string; endpoint: string; body: Record<string, unknown> };
+        snapshot?: { id: string; name: string; track_count: number; created_at: string | null };
+        name_alternatives?: string[];
+      }[];
+    }[];
+  }>(`/api/wave/catalog?user_id=${encodeURIComponent(user_id)}`),
+  generateByKind: (body: { kind: string; n?: number; user_id?: string; params?: Record<string, unknown> }) =>
+    http<{ ok: boolean; kind: string; playlist_id?: string | null; name?: string | null; tracks?: number; message?: string }>(
+      `/api/playlists/generate`, { method: "POST", body: JSON.stringify(body) },
+    ),
   waveSeeds: (user_id: string, limit = 5) =>
     http<{ ok: boolean; user_id: string; seeds: string[] }>(
       `/api/wave/seeds?user_id=${encodeURIComponent(user_id)}&limit=${limit}`,
@@ -809,7 +830,7 @@ export const api = {
     ),
   // position_sec/duration_sec/device — это handoff: по ним другое устройство
   // продолжает прослушивание с того же места (GET /api/wave/resume).
-  wavePublish: (body: { user_id: string; queue: string[]; current_track_id?: string | null; position_sec?: number | null; duration_sec?: number | null; device?: string; paused?: boolean }) =>
+  wavePublish: (body: { user_id: string; queue: string[]; current_track_id?: string | null; position_sec?: number | null; duration_sec?: number | null; device?: string; paused?: boolean; card_id?: string; playlist_name?: string }) =>
     http<{ ok: boolean; queued: number }>(`/api/wave/publish`, { method: "POST", body: JSON.stringify(body) }),
   /** Живой слот плеера. device_id — стабильный id плеера; без него — самый свежий слот. */
   waveLive: (user_id: string, device_id?: string | null) => {
@@ -819,7 +840,8 @@ export const api = {
       ok: boolean; user_id: string; current: number; age_sec?: number | null; stale?: boolean;
       current_track_id?: string | null; position_sec?: number | null; duration_sec?: number | null;
       device?: string | null; device_id?: string | null; paused?: boolean;
-      devices?: { device_id: string; device: string | null; age_sec: number; queue_len: number; paused: boolean }[];
+      playlist_name?: string | null; card_id?: string | null; updated_at?: string | null;
+      devices?: { device_id: string; device: string | null; display_name?: string; age_sec: number; queue_len: number; paused: boolean; playlist_name?: string | null; card_id?: string | null }[];
       queue: { track_id: string; title: string; artist_name?: string; album_name?: string | null; genre?: string | null; cover_art_id?: string | null; reason: string; mood?: string | null; moods?: string[]; energy?: number | null; tempo?: number | null; like?: boolean | null }[];
     }>(`/api/wave/live?${q.toString()}`);
   },

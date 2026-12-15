@@ -131,6 +131,24 @@ KINDS: dict[str, Kind] = {
         aliases=("weekly-discovery", "discover-weekly", "weekly",
                  "discoveries", "smart-discoveries"),
     ),
+    # --- эпохи ---------------------------------------------------------------
+    "decade": Kind(
+        id="decade",
+        group="discovery",
+        title_ru="Волна по эпохе",
+        title_en="Decade Wave",
+        emoji="🕰",
+        producer="decade",
+        description_ru="Плейлист-снимок хитов выбранного десятилетия.",
+        description_en="A snapshot playlist of hits from a chosen decade.",
+        schedule="on_demand",
+        params=(
+            Param("decade", "int",
+                  description_ru="Год внутри десятилетия, например 2010",
+                  description_en="A year inside the decade, e.g. 2010"),
+        ),
+        aliases=("decades", "decade-wave", "эпоха"),
+    ),
     # --- AI -----------------------------------------------------------------
     "ai": Kind(
         id="ai",
