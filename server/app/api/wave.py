@@ -484,6 +484,7 @@ def wave_continue(payload: dict, request: Request, db: Session = Depends(get_db)
             _live_patch(str(u.id), {
                 'is_wave': True,
                 'playlist_name': str(_playlist_name_req)[:120] if _playlist_name_req else 'Моя волна',
+                'card_id': str(_card_req)[:64] if _card_req else None,
                 'wave_settings': dict(_eff) if isinstance(_eff, dict) else None,
             }, dev)
         return {'ok': True, 'user_id': str(u.id), **result}
