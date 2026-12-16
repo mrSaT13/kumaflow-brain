@@ -81,6 +81,13 @@ def list_settings(db: Session = Depends(get_db)):
                 _ai[f"has_{_k}"] = bool(_ai.get(_k))
                 _ai[_k] = ""
         db_settings["ai"] = _ai
+    if isinstance(db_settings.get("audiobookshelf"), dict):
+        _ab = dict(db_settings["audiobookshelf"])
+        db_settings["audiobookshelf"] = {
+            "url": _ab.get("url") or "",
+            "enabled": bool(_ab.get("enabled", True)),
+            "has_token": bool(_ab.get("token_enc")),
+        }
     return {"runtime": runtime, "db": db_settings}
 
 
@@ -140,6 +147,55 @@ def ai_test(payload: dict | None = None):
         return {"ok": True, "response": text}
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "error": str(e)}
+
+
+@router.post("/ai/chat")
+def ai_chat(payload: dict | None = None):
+    """Короткий текст от LLM мозга для клиентов (подпись волны, название микса).
+
+    В отличие от /ai/test — настраиваемые max_tokens/temperature и без
+    привязки к «проверке». Возвращает {ok,text}. Промпт в логи не пишем.
+    """
+    if not ai.is_configured():
+        return {"ok": False, "error": "AI не настроен"}
+    data = payload or {}
+    messages: list[dict[str, str]] = []
+    raw_messages = data.get("messages")
+    if isinstance(raw_messages, list):
+        for m in raw_messages[:10]:
+            if not isinstance(m, dict):
+                continue
+            content = str(m.get("content") or "")[:4000]
+            if not content.strip():
+                continue
+            role = str(m.get("role") or "user")
+            if role not in ("system", "user", "assistant"):
+                role = "user"
+            messages.append({"role": role, "content": content})
+    if not messages:
+        prompt = str(data.get("prompt") or "").strip()
+        if not prompt:
+            return {"ok": False, "error": "prompt required"}
+        messages = [{"role": "user", "content": prompt[:4000]}]
+    try:
+        temperature = float(data.get("temperature", 0.6))
+    except (TypeError, ValueError):
+        temperature = 0.6
+    temperature = max(0.0, min(1.5, temperature))
+    try:
+        max_tokens = int(data.get("max_tokens", 200))
+    except (TypeError, ValueError):
+        max_tokens = 200
+    max_tokens = max(16, min(1000, max_tokens))
+    try:
+        text = ai.chat(
+            messages=messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        return {"ok": True, "text": text}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": str(e)[:300]}
 
 
 @router.get("/ai/models")
@@ -313,6 +369,36 @@ async def test_bridge(payload: dict | None = None, db: Session = Depends(get_db)
         return {"ok": True, "status": 200, "body": health}
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "error": str(e)}
+
+
+@router.get("/audiobookshelf")
+def get_audiobookshelf(db: Session = Depends(get_db)):
+    """Настройки Audiobookshelf (токен не отдаём — только has_token)."""
+    from app.services import audiobookshelf as _abs
+
+    return _abs.get_abs_config(db, include_secrets=False)
+
+
+@router.post("/audiobookshelf")
+def save_audiobookshelf(payload: dict, db: Session = Depends(get_db)):
+    """Сохранить URL/токен/тумблер ABS. Пустой token = оставить прежний."""
+    from app.services import audiobookshelf as _abs
+
+    try:
+        saved = _abs.save_abs_config(db, payload or {})
+        return {"ok": True, "saved": saved}
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": f"Не удалось сохранить: {e}"}
+
+
+@router.post("/audiobookshelf/test")
+def test_audiobookshelf(payload: dict | None = None, db: Session = Depends(get_db)):
+    """Проверить подключение к ABS. Пустое тело — проверяет сохранённые настройки."""
+    from app.services import audiobookshelf as _abs
+
+    return _abs.test_connection(db, payload or None)
 
 
 @router.get("/automation")

@@ -128,6 +128,9 @@ MOOD_ALIASES: dict[str, str] = {
     # нормализатором без этой строки пилюля плеера 'aggressive' перестала бы
     # узнаваться — пресет не находился, фильтр выключался.
     'aggressive': 'aggressive',
+    # Карточка каталога «Праздничное» шлёт mood=party: маппим на танцевальный
+    # пресет (раньше norm_mood('party') возвращал None → пилюля выключалась).
+    'party': 'dance',
 }
 
 # Подстрочки -> канонический код. Нужны потому, что слова настроения в БД
@@ -587,19 +590,32 @@ def drop_non_music_tracks(db, ids: list[str]) -> list[str]:
         pass
     try:
         from app.db.models import Track as _T
+        from app.services.content_guard import is_non_music_fields as _is_ab_fields
 
         uniq = list(dict.fromkeys(str(i) for i in ids if i))
         titles: dict[str, str] = {}
+        blocked: set[str] = set()
         for i in range(0, len(uniq), 500):
             try:
                 for t in db.query(_T).filter(
                         _T.id.in_(uniq[i:i + 500])).all():
-                    titles[str(t.id)] = t.title or ""
+                    tid_s = str(t.id)
+                    titles[tid_s] = t.title or ""
+                    # Аудиокниги/подкасты/спектакли не берём в волну/радио —
+                    # рекомендации не должны смешиваться с книгами.
+                    if _is_ab_fields(
+                        genre=getattr(t, "genre", None),
+                        album=getattr(t, "album_name", None),
+                        path=getattr(t, "path", None),
+                        title=getattr(t, "title", None),
+                    ):
+                        blocked.add(tid_s)
             except Exception:
                 break
         out = [c for c in ids
-               if not (str(c) in titles and
-                       _is_non_music_track(titles[str(c)]))]
+               if str(c) not in blocked and
+               not (str(c) in titles and
+                    _is_non_music_track(titles[str(c)]))]
         if len(out) != len(ids):
             try:
                 from app.core.logging import get_logger as _gl
@@ -1103,7 +1119,12 @@ def mood_filter_passes(feat, genre: str | None, want: set[str],
         есть данные: coarse-фильтр, который не даёт «спокойному» треку
         пройти пилюлю «Боевое».
     """
-    if not want and not target:
+    # Раньше здесь стоял `if not want and not target: return True`, и это
+    # отключало жёсткие фильтры занятий (rest/sleep/workout/party), у которых
+    # нет ни want, ни target — «Медитация» играла любой рок. Проверяем, есть
+    # ли вообще рамки, прежде чем пропускать трек.
+    _has_limits = any(bool(lim) for lim in (limits or ()))
+    if not want and not target and not _has_limits:
         return True
     if feat is None:
         if not want:

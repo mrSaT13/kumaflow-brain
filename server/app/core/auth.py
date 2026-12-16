@@ -194,6 +194,8 @@ _BOOTSTRAP_EXACT: dict[str, set[str]] = {
     "/api/settings/ai/models": {"GET"},
     "/api/settings/bridge": {"GET", "POST"},
     "/api/settings/bridge/test": {"POST"},
+    "/api/settings/audiobookshelf": {"GET", "POST"},
+    "/api/settings/audiobookshelf/test": {"POST"},
     # Управление уже выпущенными токенами (выключить/удалить свой).
     "/api/settings/automation": {"GET"},
 }

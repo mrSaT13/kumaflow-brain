@@ -122,6 +122,7 @@ export default function SettingsPage() {
   const { data, mutate } = useSWR("/api/settings", () => api.settings());
   const { data: media, mutate: mutateMedia } = useSWR("/api/settings/media-server", () => api.getMediaServer());
   const { data: bridge, mutate: mutateBridge } = useSWR("/api/settings/bridge", () => api.getBridge());
+  const { data: absCfg, mutate: mutateAbs } = useSWR("/api/settings/audiobookshelf", () => api.getAudiobookshelf());
   const { data: bridgeStats, mutate: mutateBridgeStats } = useSWR("bridge-enrich-stats", () => api.bridgeEnrichStats());
   const { data: syncCfg, mutate: mutateSync } = useSWR("/api/library-sync/config", () => api.getLibrarySync());
   // Диагностика крона: «работает ли планировщик». Раньше ответ на этот вопрос
@@ -180,6 +181,11 @@ export default function SettingsPage() {
   const [lastfmUser, setLastfmUser] = useState("");
   const [bridgeResult, setBridgeResult] = useState<string | null>(null);
   const [bridgeBusy, setBridgeBusy] = useState(false);
+  const [absUrl, setAbsUrl] = useState("");
+  const [absToken, setAbsToken] = useState("");
+  const [absEnabled, setAbsEnabled] = useState(false);
+  const [absResult, setAbsResult] = useState<string | null>(null);
+  const [absBusy, setAbsBusy] = useState(false);
   const [enrichBusy, setEnrichBusy] = useState(false);
   const [enrichLimit, setEnrichLimit] = useState(25);
   const [enrichKind, setEnrichKind] = useState<"all" | "artist" | "track" | "album">("all");
@@ -205,6 +211,56 @@ export default function SettingsPage() {
     setBridgeEnabled(Boolean(bridge.enabled));
     setLastfmUser(bridge.lastfm_user ?? "");
   }, [bridge]);
+
+  useEffect(() => {
+    if (!absCfg) return;
+    setAbsUrl(absCfg.url ?? "");
+    setAbsEnabled(Boolean(absCfg.enabled));
+  }, [absCfg]);
+
+  async function saveAbs() {
+    setAbsBusy(true);
+    setAbsResult(null);
+    try {
+      const r = await api.saveAudiobookshelf({
+        url: absUrl.trim(),
+        token: absToken.trim() || undefined,
+        enabled: absEnabled,
+      });
+      if (r.ok) {
+        setAbsToken("");
+        setAbsResult("✓ Сохранено");
+        await mutateAbs();
+      } else {
+        setAbsResult(`✗ Ошибка: ${r.error ?? "не удалось сохранить"}`);
+      }
+    } catch (e) {
+      setAbsResult(`✗ Ошибка: ${String(e)}`);
+    } finally {
+      setAbsBusy(false);
+    }
+  }
+
+  async function testAbs() {
+    setAbsBusy(true);
+    setAbsResult(null);
+    try {
+      const r = await api.testAudiobookshelf({
+        url: absUrl.trim() || undefined,
+        token: absToken.trim() || undefined,
+      });
+      if (r.ok) {
+        const names = (r.libraries ?? []).map((l) => l.name).join(", ");
+        setAbsResult(`✓ Audiobookshelf отвечает${names ? ` · ${names}` : ""}`);
+      } else {
+        setAbsResult(`✗ Ошибка: ${r.error ?? "не удалось подключиться"}`);
+      }
+    } catch (e) {
+      setAbsResult(`✗ Ошибка: ${String(e)}`);
+    } finally {
+      setAbsBusy(false);
+    }
+  }
 
   useEffect(() => {
     if (!syncCfg) return;
@@ -533,6 +589,56 @@ export default function SettingsPage() {
         </Card>
       </Section>
       }
+
+      {tab === "connections" && <Section title="Аудиокниги (Audiobookshelf)">
+        <Card>
+          <div className="text-sm text-muted mb-3">
+            Статус:{" "}
+            <Badge tone={absCfg?.configured && absCfg?.enabled ? "ok" : "warn"}>
+              {absCfg?.configured ? (absCfg.enabled ? "включено" : "выключено") : "не настроено"}
+            </Badge>{" "}
+            {absCfg?.url && <span className="text-xs">· {absCfg.url}</span>}
+            {absCfg?.source === "env" && <span className="text-xs"> · из env</span>}
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <Field label="URL Audiobookshelf *" value={absUrl} onChange={setAbsUrl} placeholder="http://192.168.1.10:13378" />
+            <Field
+              label="API-токен"
+              value={absToken}
+              onChange={setAbsToken}
+              type="password"
+              placeholder={absCfg?.has_token ? "Сохранён — введите новый, чтобы заменить" : "токен из настроек Audiobookshelf"}
+            />
+            <label className="block">
+              <div className="text-xs text-muted mb-1">Состояние</div>
+              <select className="kuma-input" value={absEnabled ? "on" : "off"} onChange={(e) => setAbsEnabled(e.target.value === "on")}>
+                <option value="on">Включено</option>
+                <option value="off">Выключено</option>
+              </select>
+            </label>
+          </div>
+          <div className="mt-4 flex gap-2 flex-wrap">
+            <Button onClick={saveAbs} disabled={absBusy || !absUrl.trim()}>
+              <Check className="w-4 h-4" /> {absBusy ? "Сохранение…" : "Сохранить"}
+            </Button>
+            <Button variant="ghost" onClick={testAbs} disabled={absBusy || !absUrl.trim()}>
+              <Wifi className="w-4 h-4" /> {absBusy ? "Проверяю…" : "Проверить подключение"}
+            </Button>
+          </div>
+          {absResult && (
+            <div className={`mt-3 text-sm p-3 rounded-lg border ${absResult.startsWith("✓") ? "border-emerald-300 text-emerald-700 bg-emerald-50 dark:bg-emerald-950" : "border-rose-300 text-rose-700 bg-rose-50 dark:bg-rose-950"}`}>
+              {absResult}
+            </div>
+          )}
+          <div className="text-xs text-muted mt-3">
+            Токен хранится на сервере (шифр Fernet) и на устройства не попадает — плееры ходят в мозг
+            через <code className="kuma-pill">/api/audiobooks/*</code>. Книги не попадают в библиотеку
+            треков, Sonic/CLAP-анализ и рекомендации. В мобильном плеере виджет «Книги» на главной
+            появляется сам, когда интеграция активна. Из Docker-контейнера <code className="kuma-pill">localhost</code> —
+            это сам контейнер: укажите LAN-IP машины с Audiobookshelf.
+          </div>
+        </Card>
+      </Section>}
 
       {tab === "connections" && <TimezoneCard />}
 

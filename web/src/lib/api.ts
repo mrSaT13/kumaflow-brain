@@ -1163,6 +1163,22 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body ?? {}),
     }),
+  getAudiobookshelf: () =>
+    http<{ configured: boolean; enabled: boolean; url: string; has_token: boolean; source?: string }>(
+      `/api/settings/audiobookshelf`,
+    ),
+  saveAudiobookshelf: (body: { url: string; token?: string; enabled?: boolean; clear_token?: boolean }) =>
+    http<{
+      ok: boolean;
+      saved?: { configured: boolean; enabled: boolean; url: string; has_token: boolean };
+      error?: string;
+    }>(`/api/settings/audiobookshelf`, { method: "POST", body: JSON.stringify(body) }),
+  testAudiobookshelf: (body?: { url?: string; token?: string }) =>
+    http<{
+      ok: boolean;
+      error?: string;
+      libraries?: { id: string; name: string; media_type?: string }[];
+    }>(`/api/settings/audiobookshelf/test`, { method: "POST", body: JSON.stringify(body ?? {}) }),
   bridgeStatus: () =>
     http<{ enabled: boolean; url: string; reachable: boolean; error?: string }>(`/api/bridge/status`),
   bridgeArtistMeta: (name: string) =>

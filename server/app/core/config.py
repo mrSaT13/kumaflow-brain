@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "KumaFlow Brain"
-    app_version: str = "0.5.3"
+    app_version: str = "0.5.4"
     env: Literal["dev", "prod"] = "dev"
     log_level: str = "INFO"
     # Часовой пояс «домашнего» времени: границы суток для daily-плейлистов,
@@ -115,6 +115,12 @@ class Settings(BaseSettings):
     library_sync_url: str = ""
     library_sync_token: str = ""
 
+    # Audiobookshelf (книги) — опционально; основной способ настройки — веб-UI
+    # мозга (AppSetting.audiobookshelf, токен шифром в Vault). Env — fallback.
+    audiobookshelf_url: str = ""
+    audiobookshelf_token: str = ""
+    audiobookshelf_enabled: bool = True
+
     # Настоящий аудио-анализ (worker): где лежат файлы и сколько брать за прогон.
     # MUSIC_DIR — та же папка музыки, что у Navidrome (только чтение).
     # Если не задан — worker тянет аудио стримом из Navidrome через Subsonic API.
@@ -168,6 +174,7 @@ class Settings(BaseSettings):
         "opencode_api_key",
         "lmstudio_api_key",
         "yandex_music_token",
+        "audiobookshelf_token",
         "jellyfin_token",
         "emby_token",
     )

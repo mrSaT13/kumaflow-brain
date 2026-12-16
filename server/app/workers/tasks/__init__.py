@@ -1318,6 +1318,7 @@ def sonic_analysis(run_id: str, *args, **kwargs) -> dict:
     """
     from app.core.config import get_settings
     from app.services import audio_analysis as aa
+    from app.services.content_guard import music_only_filter as _music_only
 
     force = bool(kwargs.get("force", False))
     try:
@@ -1385,6 +1386,7 @@ def sonic_analysis(run_id: str, *args, **kwargs) -> dict:
             if not run:
                 return {"status": "no run"}
             q0 = db.query(Track).outerjoin(TrackFeatures, TrackFeatures.track_id == Track.id)
+            q0 = q0.filter(_music_only(Track))
             if not force:
                 q0 = q0.filter(TrackFeatures.track_id.is_(None))
             total_pending_initial = q0.count()
@@ -1406,6 +1408,7 @@ def sonic_analysis(run_id: str, *args, **kwargs) -> dict:
             # берём следующую пачку непроанализированных
             with session_scope() as db:
                 q = db.query(Track).outerjoin(TrackFeatures, TrackFeatures.track_id == Track.id)
+                q = q.filter(_music_only(Track))
                 if not force:
                     q = q.filter(TrackFeatures.track_id.is_(None))
                 q = q.order_by(Track.created_at.asc())
@@ -2463,12 +2466,14 @@ def clap_embed(*args, **kwargs):
             _append_log(run_id, "warn", msg)
             _finish_run(run_id, "success")
             return {"status": "success", "skipped": True, "reason": msg}
+        from app.services.content_guard import music_only_filter as _music_only
+
         limit = _chunk_limit(kwargs, CLAP_TEXT_CHUNK)
         with session_scope() as db:
             run = db.get(ScanRun, run_id) if run_id else None
-            total = db.query(Track).count()
+            total = db.query(Track).filter(_music_only(Track)).count()
             have = db.query(TrackEmbedding.track_id).filter(TrackEmbedding.model == "clap_text").subquery()
-            missing_q = db.query(Track).filter(~Track.id.in_(db.query(have.c.track_id)))
+            missing_q = db.query(Track).filter(~Track.id.in_(db.query(have.c.track_id))).filter(_music_only(Track))
             missing_before = missing_q.count()
             # Прогресс — покрытие ВСЕЙ библиотеки, а не позиция в текущей пачке:
             # иначе счётчик не доходил до total_items никогда.
@@ -2505,7 +2510,7 @@ def clap_embed(*args, **kwargs):
                     db.commit()
             db.commit()
             have2 = db.query(TrackEmbedding.track_id).filter(TrackEmbedding.model == "clap_text").subquery()
-            remaining = db.query(Track).filter(~Track.id.in_(db.query(have2.c.track_id))).count()
+            remaining = db.query(Track).filter(~Track.id.in_(db.query(have2.c.track_id))).filter(_music_only(Track)).count()
         _append_log(run_id, "info",
                     f"CLAP пачка готова ok:{ok}, осталось без эмбеддингов: {remaining}/{total}")
         _finish_run(run_id, "success")
@@ -2542,13 +2547,15 @@ def clap_embed_audio(*args, **kwargs):
             _append_log(run_id, "warn", msg)
             _finish_run(run_id, "success")
             return {"status": "success", "skipped": True, "reason": msg}
+        from app.services.content_guard import music_only_filter as _music_only
+
         limit = _chunk_limit(kwargs, CLAP_AUDIO_CHUNK)
         with session_scope() as db:
             run = db.get(ScanRun, run_id) if run_id else None
-            total = db.query(Track).count()
+            total = db.query(Track).filter(_music_only(Track)).count()
             have = db.query(TrackEmbedding.track_id).filter(
                 TrackEmbedding.model == "clap_audio").subquery()
-            missing_q = db.query(Track).filter(~Track.id.in_(db.query(have.c.track_id)))
+            missing_q = db.query(Track).filter(~Track.id.in_(db.query(have.c.track_id))).filter(_music_only(Track))
             missing_before = missing_q.count()
             done_base = max(0, total - missing_before)
             ordered = missing_q.order_by(Track.id)
@@ -2624,7 +2631,7 @@ def clap_embed_audio(*args, **kwargs):
                 run.processed_items = done_base + len(chunk)
             have2 = db.query(TrackEmbedding.track_id).filter(
                 TrackEmbedding.model == "clap_audio").subquery()
-            remaining = db.query(Track).filter(~Track.id.in_(db.query(have2.c.track_id))).count()
+            remaining = db.query(Track).filter(~Track.id.in_(db.query(have2.c.track_id))).filter(_music_only(Track)).count()
         _append_log(run_id, "info",
                     f"Audio-emb пачка готова ok:{ok}/{len(chunk)}, "
                     f"осталось без эмбеддингов: {remaining}/{total}")
@@ -2660,13 +2667,14 @@ def sonar_enroll(*args, **kwargs) -> dict:
 
         from app.services import audio_analysis as aa
         from app.services import sonar as _sonar
+        from app.services.content_guard import music_only_filter as _music_only
         from app.services.media_server import get_media_server_config
 
         with session_scope() as db:
             run = db.get(ScanRun, run_id) if run_id else None
             cfg = get_media_server_config(db)
             db.commit()
-            total = db.query(Track).count()
+            total = db.query(Track).filter(_music_only(Track)).count()
             if run:
                 run.total_items = total
                 run.processed_items = 0
@@ -2674,7 +2682,7 @@ def sonar_enroll(*args, **kwargs) -> dict:
                 # пачки на большой библиотеке заметно не мгновенны, а UI не
                 # должен показывать «70497 / 0».
                 db.commit()
-            q = db.query(Track)
+            q = db.query(Track).filter(_music_only(Track))
             # Точное покрытие: отпечатки — distinct track_id, поэтому
             # total - len(have) и есть «сколько уже готово».
             _have_ids: set[str] = set()

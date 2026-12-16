@@ -376,6 +376,12 @@ def _load_playable_sync():
             q = _pl.apply(q, db)
         except Exception:
             pass
+        try:
+            from app.services.content_guard import music_only_filter as _mf
+
+            q = q.filter(_mf(Track))
+        except Exception:
+            pass
         return [str(r[0]) for r in q.all()]
 
 

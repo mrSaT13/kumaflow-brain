@@ -32,6 +32,7 @@ from app.api import (
     i18n as i18n_api,
     year as year_api,
     push as push_api,
+    audiobooks as audiobooks_api,
 )
 from app.core.config import get_settings
 from app.core.logging import configure_logging
@@ -268,6 +269,7 @@ def create_app() -> FastAPI:
     app.include_router(year_api.admin_router, prefix="/api/year", tags=["year"])
     app.include_router(push_api.router, prefix="/api/push", tags=["push"])
     app.include_router(push_api.admin_router, prefix="/api/push", tags=["push"])
+    app.include_router(audiobooks_api.router, prefix="/api/audiobooks", tags=["audiobooks"])
 
     return app
 
