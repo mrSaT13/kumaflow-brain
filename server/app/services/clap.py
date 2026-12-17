@@ -22,6 +22,12 @@ AUDIO_ONNX_CANDIDATES = [MODELS_DIR / "clap_audio.onnx", MODELS_DIR / "audio_mod
 _sess_text = None
 _sess_audio = None
 _tokenizer = None
+_last_audio_error = ""
+
+
+def get_last_audio_error() -> str:
+    """Последняя причина, почему get_audio_embedding() вернул None (для логов)."""
+    return _last_audio_error
 
 
 def _find_text_onnx() -> Path | None:
@@ -205,61 +211,141 @@ def _get_audio_session():
         logger.info("clap audio session loaded: {} threads={}", p, threads)
         return _sess_audio
     except Exception as e:
+        global _last_audio_error
+        _last_audio_error = f"session: {type(e).__name__}: {e}"
         logger.warning("clap audio session failed: {}", e)
         return None
+
+
+def _clap_log_mel(path: Path) -> np.ndarray | None:
+    """10с моно 48кГц -> log-mel [T, 64] как в ClapFeatureExtractor (rand_trunc).
+
+    Xenova/clap-htsat-unfused обучен на 48кГц, n_fft=1024, hop=480,
+    64 mel-полосы 50..14000 Гц, 10 секунд (1001 кадр), dB-шкала. Старый код
+    грузил 22кГц + mel 0..11025 и слал [64,431] — модель падала на каждом
+    треке (и исключение глоталось в warning, поэтому в задачах было ok:0).
+    """
+    from app.services.audio_analysis import load_audio_mono as _load
+
+    y, _ = _load(str(path), sr=48000, offset=0.0, duration=10.0)
+    if y is None or len(y) == 0:
+        return None
+    y = np.asarray(y, dtype=np.float32).ravel()
+    max_len = 48000 * 10
+    if y.size < max_len:
+        # padding="repeatpad": повторяем короткий фрагмент, потом нули
+        reps = int(np.ceil(max_len / max(1, y.size)))
+        y = np.tile(y, reps)[:max_len]
+        y = np.pad(y, (0, max(0, max_len - y.size)))
+    else:
+        y = y[:max_len]
+    import librosa  # type: ignore
+
+    mel = librosa.feature.melspectrogram(
+        y=y, sr=48000, n_fft=1024, hop_length=480, win_length=1024,
+        window="hann", n_mels=64, fmin=50, fmax=14000, power=2.0,
+        center=True,
+    )
+    mel = (10.0 * np.log10(np.maximum(mel, 1e-10))).astype(np.float32)
+    return mel.T  # [T=1001, M=64]
+
+
+def _fit_audio_input(mel: np.ndarray, dims: list[int]) -> tuple[np.ndarray, str] | None:
+    """Подогнать [T, 64] под форму входа ONNX (обычно [B,1,T,64])."""
+    T, M = mel.shape
+    def _fit_axis(a: np.ndarray, axis: int, target: int) -> np.ndarray:
+        if target <= 0 or a.shape[axis] == target:
+            return a
+        if a.shape[axis] > target:
+            sl = [slice(None)] * a.ndim
+            sl[axis] = slice(0, target)
+            return a[tuple(sl)]
+        pad = [(0, 0)] * a.ndim
+        pad[axis] = (0, target - a.shape[axis])
+        return np.pad(a, pad)
+    if len(dims) == 4:
+        if dims[3] == M or (dims[3] in (-1, 0) and dims[2] != M):
+            t_target = dims[2] if dims[2] > 0 else 0
+            a = _fit_axis(mel, 0, t_target)[None, None, :, :]
+            return a.astype(np.float32), "nchw_tm"
+        if dims[2] == M:
+            t_target = dims[3] if dims[3] > 0 else 0
+            a = _fit_axis(mel, 0, t_target).T[None, None, :, :]
+            return a.astype(np.float32), "nchw_mt"
+        a = _fit_axis(mel, 0, dims[2] if dims[2] > 0 else 0)[None, None, :, :]
+        return a.astype(np.float32), "nchw_guess"
+    if len(dims) == 3:
+        if dims[1] == M:
+            t_target = dims[2] if dims[2] > 0 else 0
+            return _fit_axis(mel, 0, t_target).T[None, :, :].astype(np.float32), "tm"
+        t_target = dims[1] if dims[1] > 0 else 0
+        return _fit_axis(mel, 0, t_target)[None, :, :].astype(np.float32), "tm"
+    return None
 
 
 def get_audio_embedding(path: str | Path, dim: int = 512) -> list[float] | None:
     """Аудио -> нормализованный эмбеддинг CPU ONNX. None = фолбек на librosa.
 
-    Динозавр-friendly: opt-in флагом, 1 поток, ~10с моно 22кГц, ошибок наружу нет.
-    Без модели/флага — тихо None, скоринг идет по старым 9 фичам 1в1.
+    Динозавр-friendly: opt-in флагом, 1 поток, 10с моно 48кГц в формате
+    ClapFeatureExtractor. Без модели/флага — тихо None.
     """
+    global _last_audio_error
+    _last_audio_error = ""
     if not is_audio_available():
+        _last_audio_error = "clap audio недоступен (флаг/модель)"
         return None
     p = Path(path)
     if not p.exists() or p.stat().st_size == 0:
+        _last_audio_error = f"файл не найден/пуст: {p}"
         return None
     try:
         sess = _get_audio_session()
         if sess is None:
+            if not _last_audio_error:
+                _last_audio_error = "audio session не загрузилась"
             return None
-        import librosa  # type: ignore
-
-        # Легкий вход: моно 22050, первые 10с (не весь трек — быстро и хватает
-        # для тембра/грува). Загрузка — общим путём без audioread-ворнингов.
-        from app.services.audio_analysis import load_audio_mono as _load
-
-        y, _ = _load(str(p), sr=22050, offset=0.0, duration=10.0)
-        if y is None or len(y) < 22050:
+        mel = _clap_log_mel(p)
+        if mel is None:
+            _last_audio_error = "не удалось декодировать аудио"
             return None
-        # log-mel 64 полосы. Раскладку подгоняем под вход модели:
-        # Xenova audio_model ждёт [B, T, M], иные экспорты — NCHW.
-        mel = librosa.feature.melspectrogram(y=y, sr=22050, n_mels=64)
-        mel = np.log1p(np.maximum(mel, 0)).astype(np.float32)  # [M, T]
-        ort_inputs = {}
         try:
             inputs = list(sess.get_inputs())
             first = inputs[0]
             dims = [int(d) if isinstance(d, int) else -1
                     for d in (first.shape or [])]
-        except Exception:
-            inputs, first, dims = [], None, []
-        try:
-            if first is not None and len(dims) == 3:
-                ort_inputs[first.name] = mel.T[np.newaxis, :, :]  # [1, T, M]
-            elif first is not None and len(dims) == 4:
-                ort_inputs[first.name] = mel[np.newaxis, np.newaxis, :, :]  # NCHW
-            elif first is not None:
-                ort_inputs[first.name] = mel.T[np.newaxis, :, :]
-            else:
-                return None
-        except Exception:
+        except Exception as e:  # noqa: BLE001
+            _last_audio_error = f"inputs: {type(e).__name__}: {e}"
             return None
+        fitted = _fit_audio_input(mel, dims)
+        if fitted is None:
+            _last_audio_error = f"неподдерживаемая форма входа {dims}"
+            return None
+        arr, _layout = fitted
+        ort_inputs = {}
+        for inp in inputs:
+            nm = inp.name.lower()
+            if "feature" in nm or inp is first:
+                ort_inputs[inp.name] = arr
+            elif "is_longer" in nm:
+                # 10с уже repeatpad-нуты до max_length -> is_longer = False
+                if "bool" in str(getattr(inp, "type", "")).lower():
+                    ort_inputs[inp.name] = np.zeros((1, 1), dtype=bool)
+                else:
+                    ort_inputs[inp.name] = np.zeros((1, 1), dtype=np.int64)
+            else:
+                # прочие входы: нулевой тензор нужной формы (если есть)
+                try:
+                    shp = [int(d) if isinstance(d, int) and d > 0 else 1
+                           for d in (inp.shape or [1])]
+                    dt = np.bool_ if "bool" in str(getattr(inp, "type", "")).lower() else np.int64
+                    ort_inputs[inp.name] = np.zeros(tuple(shp), dtype=dt)
+                except Exception:
+                    pass
         out = sess.run(None, ort_inputs)
         vec = np.array(out[0].reshape(-1), dtype=np.float32)
         n = float(np.linalg.norm(vec))
         if n <= 0:
+            _last_audio_error = "нулевой эмбеддинг"
             return None
         vec = vec / n
         if vec.shape[0] != dim:
@@ -271,6 +357,7 @@ def get_audio_embedding(path: str | Path, dim: int = 512) -> list[float] | None:
             if n2 > 0:
                 vec = vec / n2
         return vec.astype(np.float32).tolist()
-    except Exception as e:
-        logger.warning("clap audio embedding failed (fallback librosa): {}", e)
+    except Exception as e:  # noqa: BLE001
+        _last_audio_error = f"{type(e).__name__}: {e}"
+        logger.warning("clap audio embedding failed: {}", e)
         return None

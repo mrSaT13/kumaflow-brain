@@ -5,6 +5,7 @@ import { useState } from "react";
 import { Play, Save } from "lucide-react";
 import { Badge, Button, Card } from "@/components/ui";
 import { useToast, fmtErr } from "@/components/toasts";
+import { useConfirm } from "@/components/dialog";
 import { api } from "@/lib/api";
 import { useIsAdmin } from "@/lib/useIsAdmin";
 import { fmtDate } from "@/lib/format";
@@ -379,6 +380,7 @@ function SonarCard({ isAdmin, busy, setBusy }: {
     refreshInterval: 15000,
   });
   const toast = useToast();
+  const [confirmNode, confirm] = useConfirm();
   const cov = data?.coverage;
 
   async function enroll() {
@@ -386,6 +388,26 @@ function SonarCard({ isAdmin, busy, setBusy }: {
     try {
       const r = await api.sonarEnroll(0, false);
       toast(`Сонар: отпечатки ставятся в фон пачками, с автопродолжением (run ${r.run_id.slice(0, 8)}). Следите в «Задачи и логи».`, "ok");
+      mutate();
+    } catch (e: unknown) {
+      toast(fmtErr(e), "err");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function rebuild() {
+    const ok = await confirm({
+      title: "Пересобрать отпечатки Сонара?",
+      message: `Будут удалены все старые отпечатки (${cov?.fingerprinted ?? 0}) и библиотека просканируется заново. Пока идёт сканирование, распознавание треков работать не будет.`,
+      confirmText: "Удалить и пересобрать",
+      danger: true,
+    });
+    if (!ok) return;
+    setBusy(true);
+    try {
+      const r = await api.sonarEnroll(0, true);
+      toast(`Сонар: старые отпечатки удалены, полная пересборка запущена (run ${r.run_id.slice(0, 8)}).`, "ok");
       mutate();
     } catch (e: unknown) {
       toast(fmtErr(e), "err");
@@ -424,6 +446,7 @@ function SonarCard({ isAdmin, busy, setBusy }: {
 
   return (
     <Card>
+      {confirmNode}
       <div className="flex items-center gap-2 flex-wrap text-sm">
         <span className="font-medium">Сонар</span>
         <Badge tone={data?.enabled ? "ok" : "default"}>
@@ -436,8 +459,11 @@ function SonarCard({ isAdmin, busy, setBusy }: {
         )}
         {isAdmin && (
           <span className="flex gap-2 ml-auto">
-            <Button variant="ghost" onClick={enroll} disabled={busy || !data?.enabled} title="Снять отпечатки следующими 500 трекам без печатей">
-              <Play className="w-3 h-3" /> снять +500
+            <Button variant="ghost" onClick={enroll} disabled={busy || !data?.enabled} title="Снять отпечатки следующим трекам без печатей (пачками, с автопродолжением)">
+              <Play className="w-3 h-3" /> снять недостающие
+            </Button>
+            <Button variant="ghost" onClick={rebuild} disabled={busy || !data?.enabled} title="Удалить все старые отпечатки и просканировать библиотеку заново">
+              Пересобрать
             </Button>
             <Button variant="ghost" onClick={enrich} disabled={busy || !data?.enabled} title="Добить пустые жанр/год/альбом из двойников по отпечаткам">
               Добить метаданные

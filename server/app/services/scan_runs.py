@@ -90,7 +90,7 @@ def _naive(dt: datetime | None) -> datetime | None:
 def stale_reason(db, run: ScanRun, now: datetime | None = None,
                  stale_min: int = STALE_RUN_MIN) -> str | None:
     """Причина считать run мёртвым или None, если он ещё может работать."""
-    if run is None or run.status in ("success", "failure"):
+    if run is None or run.status in ("success", "failure", "partial"):
         return None
     now = _naive(now) or datetime.utcnow()
     alive = job_alive(_job_id(run))
@@ -130,7 +130,7 @@ def stale_reason(db, run: ScanRun, now: datetime | None = None,
 
 def mark_stale(db, run: ScanRun, reason: str) -> None:
     """Пометить run проваленным, чтобы фаза снова запускалась. Без commit."""
-    if run.status in ("success", "failure"):
+    if run.status in ("success", "failure", "partial"):
         return
     run.status = "failure"
     run.finished_at = datetime.utcnow()

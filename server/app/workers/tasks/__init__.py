@@ -6,7 +6,7 @@ import random
 import re
 import time
 import uuid
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from pathlib import Path
 
 from app.core.logging import get_logger
@@ -147,7 +147,7 @@ def _finish_run(run_id: str, status: str = "success", error: str | None = None) 
             # (watchdog перезапустил остаток). Иначе рестарт показывает ошибку
             # в UI, а фоновый воркер продолжает и молча переворачивает failure
             # обратно в success.
-            if run.status in ("success", "failure"):
+            if run.status in ("success", "failure", "partial"):
                 return
             run.status = status
             run.finished_at = datetime.utcnow()
@@ -2435,6 +2435,12 @@ def yandex_enrich(*args, **kwargs):
 CLAP_TEXT_CHUNK = 10000
 CLAP_AUDIO_CHUNK = 200
 SONAR_CHUNK = 500
+# После стольких неудачных попыток трек больше не берём в пачки Сонара
+# (битый файл/недоступный источник не должен крутиться вечно).
+SONAR_MAX_FAIL_ATTEMPTS = 3
+# Но блокировка не вечная: временный сбой (упал Навидром, переехал файл)
+# не должен отрезать трек навсегда — через столько часов пробуем снова.
+SONAR_FAIL_RETRY_HOURS = 24
 
 
 def _chunk_limit(kwargs: dict, default: int) -> int:
@@ -2539,7 +2545,7 @@ def clap_embed_audio(*args, **kwargs):
     run_id = args[0] if args else None
     try:
         from app.services import audio_analysis as aa
-        from app.services.clap import get_audio_embedding, is_audio_available
+        from app.services.clap import get_audio_embedding, get_last_audio_error, is_audio_available
         from app.services.media_server import get_media_server_config
 
         if not is_audio_available():
@@ -2576,12 +2582,16 @@ def clap_embed_audio(*args, **kwargs):
                 music_dir = _gs().music_dir or ""
             except Exception:
                 music_dir = ""
-        ok = 0
+        ok, fail, skipped = 0, 0, 0
         stopped = False
+        abort_reason = ""
+        streak = 0
+        last_err = ""
         for idx, t in enumerate(chunk):
             if _is_cancelled(run_id):
                 stopped = True
                 break
+            err = ""
             try:
                 _local = aa.resolve_local_file(t.path, music_dir)
                 if _local is not None:
@@ -2598,6 +2608,7 @@ def clap_embed_audio(*args, **kwargs):
                     )
                     _tmp = Path(_src)
                 else:
+                    skipped += 1
                     continue
                 try:
                     vec = get_audio_embedding(_src)
@@ -2616,15 +2627,35 @@ def clap_embed_audio(*args, **kwargs):
                                                   dim=len(vec),
                                                   vector=_np.array(vec, dtype=_np.float32).tobytes()))
                             ok += 1
+                    streak = 0
+                else:
+                    fail += 1
+                    err = get_last_audio_error() or "get_audio_embedding вернул None"
             except Exception as e:  # noqa: BLE001 — один трек не валит пачку
+                fail += 1
+                err = f"{type(e).__name__}: {e}"
                 logger.warning("audio-emb skip {}: {}", t.id, e)
+            if err:
+                # streak считает только ПОДРЯД идентичные ошибки: сломанная
+                # модель/декодер повторяет текст5 раз подряд (abort), а 5
+                # разных битых файлов подряд — не повод ронять весь бэкфилл.
+                streak = streak + 1 if err == last_err else 1
+                last_err = err
+                if fail <= 3:
+                    _append_log(run_id, "warn",
+                                f"Audio-emb ошибка ({t.title or t.id}): {err[:300]}")
+            # Модель/декодер сломан целиком: не жжём 200 треков впустую.
+            if ok == 0 and streak >= 5:
+                abort_reason = f"5 треков подряд с одной и той же ошибкой: {last_err[:400]}"
+                _append_log(run_id, "error", f"Audio-emb остановлено: {abort_reason}")
+                break
             if (idx + 1) % 10 == 0:
                 with session_scope() as db:
                     run = db.get(ScanRun, run_id) if run_id else None
                     if run:
                         run.processed_items = done_base + idx + 1
                 _append_log(run_id, "info",
-                            f"Audio-emb {done_base + idx + 1}/{total} ok:{ok}")
+                            f"Audio-emb {done_base + idx + 1}/{total} ok:{ok} fail:{fail}")
         with session_scope() as db:
             run = db.get(ScanRun, run_id) if run_id else None
             if run:
@@ -2632,18 +2663,37 @@ def clap_embed_audio(*args, **kwargs):
             have2 = db.query(TrackEmbedding.track_id).filter(
                 TrackEmbedding.model == "clap_audio").subquery()
             remaining = db.query(Track).filter(~Track.id.in_(db.query(have2.c.track_id))).filter(_music_only(Track)).count()
+        if abort_reason:
+            status, err_msg = "failure", abort_reason
+        elif stopped:
+            status, err_msg = ("partial" if ok > 0 else "failure"), "остановлено до завершения пачки"
+        elif ok == 0 and fail == 0:
+            # Вся пачка без источника (нет файла, disk:-внешники): не ошибка
+            # и не повод писать failure с пустым текстом (resume тогда крутил
+            # бы тот же первый чанк вечно). Прогресса нет — цепочка не ставится.
+            status, err_msg = "success", None
+            _append_log(run_id, "warn",
+                        f"Audio-emb: все {len(chunk)} треков пачки без источника аудио — пропущены")
+        elif fail == 0 and skipped == 0:
+            status, err_msg = "success", None
+        elif ok == 0:
+            status, err_msg = "failure", (f"ни один трек не обработан (fail={fail}, skip={skipped}): {last_err[:300]}")
+        else:
+            status, err_msg = "partial", f"частично: ok={ok}, fail={fail}, skip={skipped}"
         _append_log(run_id, "info",
-                    f"Audio-emb пачка готова ok:{ok}/{len(chunk)}, "
-                    f"осталось без эмбеддингов: {remaining}/{total}")
-        _finish_run(run_id, "success")
-        if not stopped and remaining > 0 and remaining < missing_before:
+                    f"Audio-emb пачка готова ok:{ok}/{len(chunk)} fail:{fail} skip:{skipped}, "
+                    f"осталось без эмбеддингов: {remaining}/{total}"
+                    + (f" · ошибка: {last_err[:200]}" if last_err and status != "success" else ""))
+        _finish_run(run_id, status, err_msg)
+        if status in ("success", "partial") and not stopped and remaining > 0 and remaining < missing_before and ok > 0:
             from app.services import scan_runs as _sruns
 
             _sruns.chain_run(run_id, "clap_audio", clap_embed_audio,
                              job_timeout=7200, kwargs={"limit": limit},
                              remaining=remaining)
-        return {"status": "success", "ok": ok, "total": len(chunk),
-                "remaining": remaining}
+        return {"status": status, "ok": ok, "failed": fail,
+                "skipped": skipped, "total": len(chunk),
+                "remaining": remaining, "error": err_msg}
     except Exception as e:  # noqa: BLE001
         logger.exception("clap_embed_audio failed: {}", e)
         if run_id:
@@ -2674,7 +2724,21 @@ def sonar_enroll(*args, **kwargs) -> dict:
             run = db.get(ScanRun, run_id) if run_id else None
             cfg = get_media_server_config(db)
             db.commit()
-            total = db.query(Track).filter(_music_only(Track)).count()
+            from app.db.models import AudioFingerprint as _AF, SonarFailure as _SF
+
+            # Таблицу ошибок создаёт только init_db (lifespan API), а воркер
+            # его не вызывает: при деплое «перезапустили только воркер»
+            # sonar_failures может не быть — ensure, иначе весь ран падает.
+            try:
+                _SF.__table__.create(bind=db.get_bind(), checkfirst=True)
+            except Exception:
+                pass
+
+            music = _music_only(Track)
+            fp_exists = db.query(_AF.track_id).filter(
+                _AF.track_id == Track.id).exists()
+            total = db.query(Track).filter(music).count()
+            have_count = db.query(Track).filter(music, fp_exists).count()
             if run:
                 run.total_items = total
                 run.processed_items = 0
@@ -2682,18 +2746,27 @@ def sonar_enroll(*args, **kwargs) -> dict:
                 # пачки на большой библиотеке заметно не мгновенны, а UI не
                 # должен показывать «70497 / 0».
                 db.commit()
-            q = db.query(Track).filter(_music_only(Track))
-            # Точное покрытие: отпечатки — distinct track_id, поэтому
-            # total - len(have) и есть «сколько уже готово».
-            _have_ids: set[str] = set()
-            if not force:
-                _have_ids = _sonar.fingerprinted_ids(db)
-                if _have_ids:
-                    q = q.filter(~Track.id.in_(list(_have_ids)[:50000]))
-            done_base = max(0, total - len(_have_ids)) if not force else 0
+            # Anti-join вместо IN по списку id: без обрезки на 50k и без
+            # гигантского списка параметров в SQL на больших библиотеках.
+            # Считаем только музыкальные треки — как и total.
+            # Битые/недоступные треки после N попыток не берём, чтобы
+            # цепочка пачек не крутила их вечно; но сбой старше суток
+            # считаем временным и даём треку ещё шанс (SONAR_FAIL_RETRY_HOURS).
+            _fail_cutoff = datetime.utcnow() - timedelta(
+                hours=SONAR_FAIL_RETRY_HOURS)
+            blocked = db.query(_SF.track_id).filter(
+                _SF.track_id == Track.id,
+                _SF.attempts >= SONAR_MAX_FAIL_ATTEMPTS,
+                _SF.last_failed_at >= _fail_cutoff).exists()
+            eligible = [music, ~fp_exists] + ([] if force else [~blocked])
+
+            def _eligible_q():
+                return db.query(Track).filter(*eligible)
+
+            done_base = max(0, total - have_count) if not force else 0
             chunk_limit = limit if limit > 0 else SONAR_CHUNK
-            missing_before = max(0, total - done_base)
-            todos = q.limit(chunk_limit).all()
+            missing_before = _eligible_q().count()
+            todos = _eligible_q().limit(chunk_limit).all()
             try:
                 music_dir = (cfg.get("music_dir") or "").strip()
             except Exception:
@@ -2730,6 +2803,11 @@ def sonar_enroll(*args, **kwargs) -> dict:
                         _tmp = _Path(src)
                     else:
                         skipped += 1
+                        try:
+                            with session_scope() as _db:
+                                _sonar.record_failure(_db, tid, "нет доступного источника аудио")
+                        except Exception:  # noqa: BLE001 — учёт не должен валить пачку
+                            pass
                         continue
                     try:
                         hashes = _sonar.fingerprint_file(src)
@@ -2741,12 +2819,35 @@ def sonar_enroll(*args, **kwargs) -> dict:
                                 pass
                     if not hashes:
                         fail += 1
+                        try:
+                            with session_scope() as _db:
+                                _sonar.record_failure(_db, tid, "пустой отпечаток (тишина/ошибка декода)")
+                        except Exception:  # noqa: BLE001 — учёт не должен валить пачку
+                            pass
                         continue
+                    stored = 0
                     with session_scope() as _db:
-                        _sonar.store(_db, tid, hashes)
-                    ok += 1
+                        stored = _sonar.store(_db, tid, hashes)
+                        if stored:
+                            _sonar.clear_failure(_db, tid)
+                    if stored:
+                        ok += 1
+                    else:
+                        # store() глотает ошибку БД и возвращает 0 — не считаем
+                        # трек готовым и не затираем запись об ошибке.
+                        fail += 1
+                        try:
+                            with session_scope() as _db:
+                                _sonar.record_failure(_db, tid, "не удалось записать отпечаток в БД")
+                        except Exception:  # noqa: BLE001
+                            pass
                 except Exception as e:  # noqa: BLE001 — один трек не валит пачку
                     fail += 1
+                    try:
+                        with session_scope() as _db:
+                            _sonar.record_failure(_db, tid, str(e))
+                    except Exception:
+                        pass
                     logger.warning("sonar enroll skip {}: {}", tid, e)
                 if (idx + 1) % 10 == 0:
                     with session_scope() as _db:
@@ -2763,19 +2864,61 @@ def sonar_enroll(*args, **kwargs) -> dict:
                         # Страховка: знаменатель не должен остаться нулевым,
                         # иначе история рисует «70497 / 0».
                         r.total_items = total
-                remaining = max(0, total - len(_sonar.fingerprinted_ids(_db)))
+                from app.db.models import AudioFingerprint as _AF2, SonarFailure as _SF2
+
+                _music2 = _music_only(Track)
+                _fp_exists2 = _db.query(_AF2.track_id).filter(
+                    _AF2.track_id == Track.id).exists()
+                _done_now = _db.query(Track).filter(
+                    _music2, _fp_exists2).count()
+                remaining = max(0, total - _done_now)
+                _blocked2 = _db.query(_SF2.track_id).filter(
+                    _SF2.track_id == Track.id,
+                    _SF2.attempts >= SONAR_MAX_FAIL_ATTEMPTS,
+                    _SF2.last_failed_at >= (datetime.utcnow() - timedelta(
+                        hours=SONAR_FAIL_RETRY_HOURS))).exists()
+                pending_now = _db.query(Track).filter(
+                    _music2, ~_fp_exists2, ~_blocked2).count()
+                blocked_now = _db.query(Track).filter(
+                    _music2, ~_fp_exists2, _blocked2).count()
         _append_log(run_id, "info",
                     f"Sonar пачка готова ok:{ok} fail:{fail} skip:{skipped}, "
-                    f"осталось без печатей: {remaining}/{total}")
-        _finish_run(run_id, "success")
-        if not stopped and remaining > 0 and remaining < missing_before and ok > 0:
+                    f"осталось без печатей: {remaining}/{total} "
+                    f"(в очереди {pending_now}, пропущено после ошибок {blocked_now})")
+        attempted = len(todos)
+        if stopped:
+            status = "partial" if ok > 0 else "failure"
+            err = "остановлено до завершения пачки"
+        elif attempted == 0:
+            if remaining > 0:
+                # Берать нечего: весь остаток заблокирован после N ошибок.
+                # Это не сбой — partial терминальный, «Продолжить» его не
+                # перезапустит (иначе петля: resume -> снова пусто -> failure).
+                status = "partial"
+                err = (f"все оставшиеся без отпечатков треки пропущены после "
+                       f"{SONAR_MAX_FAIL_ATTEMPTS} ошибок — {blocked_now} "
+                       f"(повтор через {SONAR_FAIL_RETRY_HOURS} ч), "
+                       f"без отпечатков {remaining}")
+            else:
+                status, err = "success", None
+        elif fail == 0 and skipped == 0:
+            status, err = "success", None
+        elif ok == 0:
+            status = "failure"
+            err = f"не удалось обработать ни один трек (fail={fail}, skip={skipped})"
+        else:
+            status = "partial"
+            err = f"частично: ok={ok}, fail={fail}, skip={skipped}"
+        _finish_run(run_id, status, err)
+        if not stopped and pending_now > 0 and pending_now < missing_before and ok > 0:
             from app.services import scan_runs as _sruns
 
             _sruns.chain_run(run_id, "sonar", sonar_enroll, job_timeout=7200,
                              kwargs={"limit": chunk_limit, "force": False},
-                             remaining=remaining, total=total)
-        return {"status": "success", "ok": ok, "failed": fail,
-                "skipped": skipped, "remaining": remaining}
+                             remaining=pending_now, total=total)
+        return {"status": status, "ok": ok, "failed": fail,
+                "skipped": skipped, "remaining": remaining,
+                "pending": pending_now, "blocked": blocked_now}
     except Exception as e:  # noqa: BLE001
         logger.exception("sonar_enroll failed: {}", e)
         if run_id:

@@ -27,51 +27,62 @@ USER_AGENT = os.getenv(
     "BRIDGE_USER_AGENT", "KumaFlowBridge/0.1 ( https://github.com/mrSaT13/kumaflow-brain )"
 ).strip()
 CACHE_TTL_SEC = int(os.getenv("BRIDGE_CACHE_TTL_HOURS", "24")) * 3600
+DEGRADED_TTL_SEC = int(os.getenv("BRIDGE_DEGRADED_TTL_MINUTES", "10")) * 60
 MB_MIN_INTERVAL = 1.1   # MusicBrainz: не чаще ~1 req/s
 LFM_MIN_INTERVAL = 0.25  # Last.fm: не чаще ~5 req/s
+DZ_MIN_INTERVAL = 0.12   # Deezer: ~50 req / 5 s на IP
 
 MB_API = "https://musicbrainz.org/ws/2"
 LFM_API = "http://ws.audioscrobbler.com/2.0/"
+DEEZER_API = "https://api.deezer.com"
 
 app = FastAPI(title="KumaFlow Bridge", version=APP_VERSION)
 
-_cache: dict[str, tuple[float, Any]] = {}
-_mb_lock = asyncio.Lock()
-_lfm_lock = asyncio.Lock()
-_mb_last = 0.0
-_lfm_last = 0.0
+_cache: dict[str, tuple[float, int, Any]] = {}
+# Потолок in-memory кэша: ключи формируются из пользовательского ввода
+# (search?q=, artist?name= и т.п.) и без лимита растут до рестарта.
+CACHE_MAX_ENTRIES = 2000
+_MB_LOCK = asyncio.Lock()
+_LFM_LOCK = asyncio.Lock()
+_DZ_LOCK = asyncio.Lock()
+_locks = {"mb": _MB_LOCK, "lfm": _LFM_LOCK, "dz": _DZ_LOCK}
+_intervals = {"mb": MB_MIN_INTERVAL, "lfm": LFM_MIN_INTERVAL, "dz": DZ_MIN_INTERVAL}
+_lasts = {"mb": 0.0, "lfm": 0.0, "dz": 0.0}
 
 
 def _get_cache(key: str) -> Any | None:
     hit = _cache.get(key)
     if not hit:
         return None
-    ts, value = hit
-    if time.time() - ts > CACHE_TTL_SEC:
+    ts, ttl, value = hit
+    if time.time() - ts > ttl:
         _cache.pop(key, None)
         return None
     return value
 
 
-def _set_cache(key: str, value: Any) -> None:
-    _cache[key] = (time.time(), value)
+def _set_cache(key: str, value: Any, ttl: int | None = None) -> None:
+    if key not in _cache and len(_cache) >= CACHE_MAX_ENTRIES:
+        now = time.time()
+        for k in [k for k, (ts, t, _v) in _cache.items() if now - ts > t]:
+            _cache.pop(k, None)
+        while len(_cache) >= CACHE_MAX_ENTRIES:
+            _cache.pop(next(iter(_cache)))  # FIFO по времени добавления
+    _cache[key] = (time.time(), ttl or CACHE_TTL_SEC, value)
+
+
+def _ttl(degraded: bool) -> int | None:
+    """Пониженный TTL, если часть источников не ответила (чтобы не залипало на сутки)."""
+    return DEGRADED_TTL_SEC if degraded else None
 
 
 async def _throttle(which: str) -> None:
     """Простой rate-limiter: минимальный интервал между запросами к провайдеру."""
-    global _mb_last, _lfm_last
-    if which == "mb":
-        async with _mb_lock:
-            wait = MB_MIN_INTERVAL - (time.time() - _mb_last)
-            if wait > 0:
-                await asyncio.sleep(wait)
-            _mb_last = time.time()
-    else:
-        async with _lfm_lock:
-            wait = LFM_MIN_INTERVAL - (time.time() - _lfm_last)
-            if wait > 0:
-                await asyncio.sleep(wait)
-            _lfm_last = time.time()
+    async with _locks[which]:
+        wait = _intervals[which] - (time.time() - _lasts[which])
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _lasts[which] = time.time()
 
 
 def _client() -> httpx.AsyncClient:
@@ -79,6 +90,19 @@ def _client() -> httpx.AsyncClient:
         timeout=15,
         headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
     )
+
+
+def _err_brief(e: BaseException) -> str:
+    """Короткий текст ошибки для detail ответа: БЕЗ query-string.
+
+    str(httpx.HTTPStatusError) печатает полный URL запроса, включая
+    api_key=… Last.fm — такой detail утекал бы в JSON-ответ клиенту (502).
+    """
+    s = str(e) or type(e).__name__
+    if "?" in s:
+        s = s.split("?", 1)[0] + "?…"
+    s = s.replace("api_key=", "api_key=***")
+    return s[:300]
 
 
 def _image_url(node: dict[str, Any]) -> str:
@@ -159,6 +183,10 @@ async def _lfm_artist_info(name: str, mbid: str = "") -> dict[str, Any]:
         r = await c.get(LFM_API, params=params)
         r.raise_for_status()
         info = r.json().get("artist", {})
+        if not isinstance(info, dict) or not info:
+            # HTTP200 с payload ошибки (Pro-гейт и т.п.) — это не успех:
+            # иначе lfm_ok=True при пустых данных и404 становится недостижим.
+            raise ValueError("lastfm artist.getinfo: нет artist в ответе")
         tags = [t["name"] for t in info.get("tags", {}).get("tag", []) if t.get("name")]
         similar = [
             {"name": a.get("name", ""), "url": a.get("url", "")}
@@ -176,6 +204,296 @@ async def _lfm_artist_info(name: str, mbid: str = "") -> dict[str, Any]:
         }
 
 
+_EMPTY_LFM = {
+    "tags": [], "similar": [], "bio": "", "url": "",
+    "listeners": "", "playcount": "", "image_url": "",
+}
+
+
+async def _lfm_artist_info_safe(name: str, mbid: str = "") -> tuple[dict[str, Any], bool]:
+    """Last.fm artist.getinfo без исключений: (данные, ok)."""
+    if not LASTFM_API_KEY:
+        return dict(_EMPTY_LFM), False
+    try:
+        data = await _lfm_artist_info(name, mbid)
+        return data, True
+    except Exception:
+        return dict(_EMPTY_LFM), False
+
+
+async def _mb_artist_lookup(mbid: str) -> dict[str, Any]:
+    """Lookup артиста в MusicBrainz с тегами и жанрами (для mood-фолбэка)."""
+    if not mbid:
+        return {}
+    try:
+        await _throttle("mb")
+        async with _client() as c:
+            r = await c.get(f"{MB_API}/artist/{mbid}", params={"inc": "tags+genres", "fmt": "json"})
+            r.raise_for_status()
+            data = r.json()
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _mb_tags(node: dict[str, Any]) -> list[str]:
+    out: list[str] = []
+    for key in ("genres", "tags"):
+        items = node.get(key) or []
+        if isinstance(items, dict):
+            items = [items]
+        for t in items:
+            if not isinstance(t, dict):
+                continue
+            n = str(t.get("name") or "").strip().lower()
+            if n and n not in out:
+                out.append(n)
+    return out
+
+
+# --- Deezer (бесплатный публичный API, без ключа) ---
+
+def _dz_valid_url(v: Any) -> bool:
+    # Deezer иногда отдаёт битую картинку с пустым хэшем: .../images/artist//1000x1000-...
+    return isinstance(v, str) and bool(v) and "//" not in v.split("://", 1)[-1]
+
+
+def _dz_pic(node: dict[str, Any]) -> str:
+    for k in ("picture_xl", "picture_big", "picture_medium", "picture_small"):
+        v = node.get(k)
+        if _dz_valid_url(v):
+            return v
+    return ""
+
+
+def _dz_cover(node: dict[str, Any]) -> str:
+    for k in ("cover_xl", "cover_big", "cover_medium", "cover_small"):
+        v = node.get(k)
+        if _dz_valid_url(v):
+            return v
+    return ""
+
+
+async def _deezer_get(path: str, **params: str) -> dict[str, Any]:
+    await _throttle("dz")
+    async with _client() as c:
+        r = await c.get(f"{DEEZER_API}/{path.lstrip('/')}", params=params or None)
+        r.raise_for_status()
+        data = r.json()
+    if isinstance(data, dict) and data.get("error"):
+        raise httpx.HTTPError(f"Deezer error: {data['error']}")
+    if not isinstance(data, dict):
+        return {"data": data}
+    return data
+
+
+async def _dz_search_artist(name: str) -> dict[str, Any] | None:
+    try:
+        data = await _deezer_get("search/artist", q=name, limit="1")
+    except httpx.HTTPError:
+        raise  # сбой Deezer — не «артист не найден»: различаем выше
+    except Exception:
+        return None
+    items = data.get("data") or []
+    return items[0] if items and isinstance(items[0], dict) else None
+
+
+def _dz_norm_artist(a: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "name": str(a.get("name") or ""),
+        "url": str(a.get("link") or ""),
+        "image_url": _dz_pic(a),
+        "fans": str(a.get("nb_fan") or ""),
+        "deezer_id": str(a.get("id") or ""),
+    }
+
+
+def _dz_norm_track(t: dict[str, Any]) -> dict[str, Any]:
+    al = t.get("album") or {}
+    ar = t.get("artist") or {}
+    return {
+        "title": str(t.get("title") or ""),
+        "artist": str(ar.get("name") or ""),
+        "album": str(al.get("title") or ""),
+        "cover_url": _dz_cover(al) if isinstance(al, dict) else "",
+        "duration": t.get("duration") or 0,
+        "rank": t.get("rank") or 0,
+        "url": str(t.get("link") or ""),
+        "preview_url": str(t.get("preview") or ""),
+        "deezer_id": str(t.get("id") or ""),
+    }
+
+
+async def _dz_artist_bundle(name: str) -> dict[str, Any]:
+    """Похожие артисты, фото, популярность из Deezer по имени."""
+    out: dict[str, Any] = {
+        "deezer_id": "", "deezer_url": "", "image_url": "", "fans": "", "albums": "",
+        "similar": [],
+    }
+    try:
+        a = await _dz_search_artist(name)
+    except httpx.HTTPError:
+        a = None  # Deezer упал: обогащение деградирует, но /artist не падает
+    if not a:
+        return out
+    aid = a.get("id")
+    norm = _dz_norm_artist(a)
+    out.update({
+        "deezer_id": norm["deezer_id"],
+        "deezer_url": norm["url"],
+        "image_url": norm["image_url"],
+        "fans": norm["fans"],
+        "albums": str(a.get("nb_album") or ""),
+    })
+    if aid:
+        try:
+            rel = await _deezer_get(f"artist/{aid}/related", limit="30")
+            out["similar"] = [
+                _dz_norm_artist(x) for x in (rel.get("data") or [])
+                if isinstance(x, dict) and x.get("name")
+            ]
+        except Exception:
+            pass
+    return out
+
+
+async def _dz_top_tracks(name: str, limit: int = 10) -> list[dict[str, Any]]:
+    a = await _dz_search_artist(name)
+    if not a or not a.get("id"):
+        return []
+    try:
+        top = await _deezer_get(f"artist/{a['id']}/top", limit=str(limit))
+    except httpx.HTTPError:
+        raise  # outage -> 502 у вызывающего, а не «not found» (404)
+    except Exception:
+        return []
+    return [
+        _dz_norm_track(t) for t in (top.get("data") or [])[:limit]
+        if isinstance(t, dict) and t.get("title")
+    ]
+
+
+async def _dz_search_track(artist: str, title: str) -> dict[str, Any] | None:
+    try:
+        data = await _deezer_get("search/track", q=f"{artist} {title}", limit="10")
+    except httpx.HTTPError:
+        raise  # outage -> 502 у вызывающего, а не «track not found» (404)
+    except Exception:
+        return None
+    items = [t for t in (data.get("data") or []) if isinstance(t, dict)]
+    if not items:
+        return None
+    pick = None
+    for t in items:
+        a = str((t.get("artist") or {}).get("name") or "")
+        if a.strip().lower() == artist.strip().lower():
+            pick = t
+            break
+    pick = pick or items[0]
+    tr = _dz_norm_track(pick)
+    tr["name"] = tr.pop("title")
+    tr["image_url"] = tr.pop("cover_url")
+    return tr
+
+
+async def _dz_search_album(artist: str, album: str) -> dict[str, Any] | None:
+    try:
+        data = await _deezer_get("search/album", q=f"{artist} {album}", limit="10")
+    except httpx.HTTPError:
+        raise  # outage -> 502 у вызывающего, а не «album not found» (404)
+    except Exception:
+        return None
+    items = [a for a in (data.get("data") or []) if isinstance(a, dict)]
+    if not items:
+        return None
+    pick = None
+    for a in items:
+        ar = str((a.get("artist") or {}).get("name") or "")
+        if ar.strip().lower() == artist.strip().lower():
+            pick = a
+            break
+    pick = pick or items[0]
+    return {
+        "name": str(pick.get("title") or album),
+        "artist": str((pick.get("artist") or {}).get("name") or artist),
+        "image_url": _dz_cover(pick),
+        "url": str(pick.get("link") or ""),
+        "nb_tracks": pick.get("nb_tracks") or 0,
+        "release_date": str(pick.get("release_date") or ""),
+        "deezer_id": str(pick.get("id") or ""),
+    }
+
+
+async def _artist_data(name: str, require_mb: bool = False) -> dict[str, Any]:
+    """Единая сборка артиста: MusicBrainz + Last.fm (если жив) + Deezer-фолбэк."""
+    mb: dict[str, Any] | None = None
+    mb_err = ""
+    try:
+        mb = await _mb_search_artist(name)
+    except (httpx.HTTPError, ValueError) as e:
+        # Сбой MB — это НЕ «артиста нет»: раньше исключение маскировалось
+        # в None и endpoint отдавал 404/чужой Deezer-фолбэк (ValueError =
+        # битый/не-JSON ответ апстрима).
+        mb_err = type(e).__name__
+    if require_mb:
+        if mb is None:
+            if mb_err:
+                raise HTTPException(status_code=502,
+                                    detail=f"MusicBrainz unavailable: {mb_err}")
+            # MB жив, но совпадений нет: не подсовываем чужие теги/био
+            # из нечёткого фолбэка Deezer/Last.fm (иначе в БД сервера
+            # на неделю попадают метаданные другого артиста).
+            raise HTTPException(status_code=404, detail="artist not found")
+
+    mbid = str((mb or {}).get("id") or "")
+    mb_name = str((mb or {}).get("name") or name)
+    lfm, lfm_ok = await _lfm_artist_info_safe(mb_name, mbid)
+
+    mb_tags: list[str] = []
+    if not lfm["tags"] and mbid:
+        mb_tags = _mb_tags(await _mb_artist_lookup(mbid))
+
+    dz = await _dz_artist_bundle(mb_name)
+
+    tag_names: list[str] = []
+    for t in [*lfm["tags"], *mb_tags]:
+        t = str(t).strip()
+        if t and t not in tag_names:
+            tag_names.append(t)
+
+    similar = lfm["similar"] or dz["similar"]
+    # Фото из Deezer качественнее (Last.fm часто отдаёт звёздочку-заглушку)
+    image_url = dz["image_url"] or lfm["image_url"]
+    listeners = lfm["listeners"] or dz["fans"]
+    degraded = (not lfm_ok and bool(LASTFM_API_KEY)) or not dz["deezer_id"] or not mbid
+
+    return {
+        "name": mb_name,
+        "mbid": mbid,
+        "country": str((mb or {}).get("country") or ""),
+        "type": str((mb or {}).get("type") or ""),
+        "tags": tag_names,
+        "mood": _mood_from_tags(tag_names),
+        "mood_tags": [t for t in tag_names if t.strip().lower() in MOOD_WORDS],
+        "similar_artists": similar,
+        "bio_summary": lfm["bio"],
+        "lastfm_url": lfm["url"],
+        "listeners": listeners,
+        "playcount": lfm["playcount"],
+        "image_url": image_url,
+        "fans": dz["fans"],
+        "albums": dz["albums"],
+        "deezer_id": dz["deezer_id"],
+        "deezer_url": dz["deezer_url"],
+        "sources": {"musicbrainz": bool(mbid), "lastfm": lfm_ok, "deezer": bool(dz["deezer_id"])},
+        "_degraded": degraded,
+    }
+
+
+def _strip_private(data: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in data.items() if not k.startswith("_")}
+
+
 @app.get("/api/bridge/health")
 async def health() -> dict[str, Any]:
     return {
@@ -184,6 +502,7 @@ async def health() -> dict[str, Any]:
         "providers": {
             "musicbrainz": True,
             "lastfm": bool(LASTFM_API_KEY),
+            "deezer": True,
         },
         "cache_entries": len(_cache),
     }
@@ -196,33 +515,10 @@ async def artist(name: str = Query(..., min_length=1, max_length=256)) -> dict[s
     hit = _get_cache(key)
     if hit is not None:
         return {"cached": True, **hit}
-    try:
-        mb = await _mb_search_artist(name.strip())
-    except httpx.HTTPError as e:
-        raise HTTPException(status_code=502, detail=f"MusicBrainz unavailable: {e}")
-    if not mb:
-        raise HTTPException(status_code=404, detail="artist not found")
-    mbid = mb.get("id", "")
-    try:
-        lfm = await _lfm_artist_info(mb.get("name", name), mbid)
-    except httpx.HTTPError:
-        lfm = {"tags": [], "similar": [], "bio": "", "url": ""}
-    result = {
-        "name": mb.get("name", name),
-        "mbid": mbid,
-        "country": mb.get("country", ""),
-        "type": mb.get("type", ""),
-        "tags": lfm["tags"],
-        "mood": _mood_from_tags(lfm["tags"]),
-        "mood_tags": [t for t in lfm["tags"] if t.strip().lower() in MOOD_WORDS],
-        "similar_artists": lfm["similar"],
-        "bio_summary": lfm["bio"],
-        "lastfm_url": lfm["url"],
-        "listeners": lfm.get("listeners", ""),
-        "playcount": lfm.get("playcount", ""),
-        "image_url": lfm.get("image_url", ""),
-    }
-    _set_cache(key, result)
+    data = await _artist_data(name.strip(), require_mb=True)
+    degraded = bool(data.pop("_degraded", False))
+    result = _strip_private(data)
+    _set_cache(key, result, _ttl(degraded))
     return {"cached": False, **result}
 
 
@@ -385,19 +681,61 @@ async def cover(mbid: str = Query(..., min_length=1), size: int = Query(500, ge=
 @app.get("/api/bridge/mood")
 async def mood(name: str = Query(..., min_length=1, max_length=256)):
     """Настроение артиста: только mood-слова, жанры отфильтрованы."""
-    lfm = await _lfm_artist_info(name.strip())
-    return {
-        "artist": name,
-        **_mood_from_tags(lfm["tags"]),
-        "all_tags": lfm["tags"],
-        "bio_summary": lfm["bio"],
+    key = f"mood:{name.strip().lower()}"
+    hit = _get_cache(key)
+    if hit is not None:
+        return {"cached": True, **hit}
+    raw = await _artist_data(name.strip())
+    degraded = bool(raw.pop("_degraded", False))
+    data = _strip_private(raw)
+    result = {
+        "artist": data["name"],
+        **data["mood"],
+        "all_tags": data["tags"],
+        "bio_summary": data["bio_summary"],
+        "sources": data["sources"],
     }
+    # Кэш обязателен: без него каждый запрос гонит MB+LFM+Deezer-цикл
+    # (до5 апстрим-вызовов через общий throttle).
+    _set_cache(key, result, _ttl(degraded))
+    return {"cached": False, **result}
 
 
 @app.get("/api/bridge/tags")
 async def tags(name: str = Query(..., min_length=1, max_length=256)):
-    """Все теги артиста + похожие + био (без MusicBrainz)."""
-    return await _lfm_artist_info(name.strip())
+    """Все теги артиста + похожие + био + популярность."""
+    key = f"tags:{name.strip().lower()}"
+    hit = _get_cache(key)
+    if hit is not None:
+        return {"cached": True, **hit}
+    raw = await _artist_data(name.strip())
+    degraded = bool(raw.pop("_degraded", False))
+    result = _strip_private(raw)
+    _set_cache(key, result, _ttl(degraded))
+    return {"cached": False, **result}
+
+
+async def _mb_release(artist: str, album: str) -> dict[str, Any] | None:
+    try:
+        await _throttle("mb")
+        async with _client() as c:
+            r = await c.get(
+                f"{MB_API}/release-group",
+                params={"query": f'artist:"{artist}" AND release:"{album}"', "fmt": "json", "limit": 1},
+            )
+            r.raise_for_status()
+            groups = r.json().get("release-groups", [])
+    except Exception:
+        return None
+    if not groups:
+        return None
+    g = groups[0]
+    return {
+        "title": g.get("title", album),
+        "mbid": g.get("id", ""),
+        "primary_type": g.get("primary-type", ""),
+        "first_release_date": g.get("first-release-date", ""),
+    }
 
 
 @app.get("/api/bridge/track")
@@ -405,18 +743,50 @@ async def track(
     artist: str = Query(..., min_length=1, max_length=256),
     title: str = Query(..., min_length=1, max_length=256),
 ):
-    """Теги/настроение/похожие трека из Last.fm (аддитивный источник)."""
+    """Теги/настроение/похожие трека: Last.fm, а без него — Deezer."""
     key = f"track:{artist.strip().lower()}:{title.strip().lower()}"
     hit = _get_cache(key)
     if hit is not None:
         return {"cached": True, **hit}
-    try:
-        info = await _lfm_entity_info("track.getInfo", artist=artist.strip(), track=title.strip())
-    except httpx.HTTPError as e:
-        raise HTTPException(status_code=502, detail=f"Last.fm unavailable: {e}")
-    if not info.get("name"):
-        raise HTTPException(status_code=404, detail="track not found")
-    _set_cache(key, info)
+    info: dict[str, Any] | None = None
+    lfm_ok = False
+    if LASTFM_API_KEY:
+        try:
+            cand = await _lfm_entity_info("track.getInfo", artist=artist.strip(), track=title.strip())
+            if cand.get("name"):
+                info = cand
+                lfm_ok = True
+        except Exception:
+            info = None
+    if info is None:
+        try:
+            dz = await _dz_search_track(artist.strip(), title.strip())
+        except httpx.HTTPError as e:
+            raise HTTPException(status_code=502,
+                                detail=f"Deezer unavailable: {_err_brief(e)}")
+        if not dz:
+            raise HTTPException(status_code=404, detail="track not found")
+        info = {
+            "name": dz["name"],
+            "artist": dz["artist"],
+            "mbid": "",
+            "tags": [],
+            "mood": _mood_from_tags([]),
+            "mood_tags": [],
+            "similar": [],
+            "summary": "",
+            "url": dz["url"],
+            "listeners": "",
+            "playcount": "",
+            "image_url": dz["image_url"],
+            "album": dz["album"],
+            "duration": dz["duration"],
+            "rank": dz["rank"],
+            "preview_url": dz["preview_url"],
+            "deezer_id": dz["deezer_id"],
+        }
+    info["sources"] = {"lastfm": lfm_ok, "deezer": bool(info.get("deezer_id"))}
+    _set_cache(key, info, _ttl(not lfm_ok))
     return {"cached": False, **info}
 
 
@@ -425,24 +795,63 @@ async def album(
     album_name: str = Query(..., min_length=1, max_length=256, alias="album"),
     artist: str = Query(..., min_length=1, max_length=256),
 ):
-    """Альбом: теги Last.fm + MBID + ссылка на обложку."""
+    """Альбом: Last.fm, а без него — MusicBrainz + Deezer-обложка."""
     key = f"album:{artist.strip().lower()}:{album_name.strip().lower()}"
     hit = _get_cache(key)
     if hit is not None:
         return {"cached": True, **hit}
-    try:
-        info = await _lfm_entity_info("album.getInfo", artist=artist.strip(), album=album_name.strip())
-    except httpx.HTTPError as e:
-        raise HTTPException(status_code=502, detail=f"Last.fm unavailable: {e}")
-    if not info.get("name"):
-        raise HTTPException(status_code=404, detail="album not found")
+    info: dict[str, Any] | None = None
+    lfm_ok = False
+    if LASTFM_API_KEY:
+        try:
+            cand = await _lfm_entity_info("album.getInfo", artist=artist.strip(), album=album_name.strip())
+            if cand.get("name"):
+                info = cand
+                lfm_ok = True
+        except Exception:
+            info = None
+    if info is None:
+        rel = await _mb_release(artist.strip(), album_name.strip())
+        try:
+            dz = await _dz_search_album(artist.strip(), album_name.strip())
+        except httpx.HTTPError as e:
+            # MB нашёл релиз — отдаём его без Deezer-обложки, а не 502/404.
+            if rel:
+                dz = None
+            else:
+                raise HTTPException(status_code=502,
+                                    detail=f"Deezer unavailable: {_err_brief(e)}")
+        if not rel and not dz:
+            raise HTTPException(status_code=404, detail="album not found")
+        info = {
+            "name": (rel or {}).get("title") or (dz or {}).get("name") or album_name,
+            "artist": (dz or {}).get("artist") or artist,
+            "mbid": (rel or {}).get("mbid", ""),
+            "tags": [],
+            "mood": _mood_from_tags([]),
+            "mood_tags": [],
+            "similar": [],
+            "summary": "",
+            "url": (dz or {}).get("url", ""),
+            "listeners": "",
+            "playcount": "",
+            "image_url": (dz or {}).get("image_url", ""),
+            "nb_tracks": (dz or {}).get("nb_tracks", 0),
+            "release_date": (rel or {}).get("first_release_date", "") or (dz or {}).get("release_date", ""),
+            "deezer_id": (dz or {}).get("deezer_id", ""),
+        }
     info["cover_url"] = (
         f"https://coverartarchive.org/release-group/{info['mbid']}/front-500"
         if info.get("mbid") else ""
     )
     if not info.get("image_url"):
         info["image_url"] = info["cover_url"]
-    _set_cache(key, info)
+    info["sources"] = {
+        "lastfm": lfm_ok,
+        "musicbrainz": bool(info.get("mbid")),
+        "deezer": bool(info.get("deezer_id")),
+    }
+    _set_cache(key, info, _ttl(not lfm_ok))
     return {"cached": False, **info}
 
 
@@ -450,18 +859,48 @@ async def album(
 
 @app.get("/api/bridge/chart/artists")
 async def chart_artists(limit: int = Query(50, ge=1, le=200)):
-    """Глобальный чарт Last.fm (chart.getTopArtists)."""
+    """Глобальный чарт: Last.fm (chart.getTopArtists), без него — Deezer chart."""
     key = f"chart:artists:{limit}"
     hit = _get_cache(key)
     if hit is not None:
-        return {"cached": True, "artists": hit}
-    try:
-        payload = await _lfm_raw("chart.gettopartists", limit=str(limit))
-    except httpx.HTTPError as e:
-        raise HTTPException(status_code=502, detail=f"Last.fm unavailable: {e}")
-    artists = _artist_list(payload, "artists")
-    _set_cache(key, artists)
-    return {"cached": False, "artists": artists}
+        return {"cached": True, **hit}
+    artists: list[dict[str, Any]] = []
+    source = "lastfm"
+    lfm_ok = False
+    if LASTFM_API_KEY:
+        try:
+            payload = await _lfm_raw("chart.gettopartists", limit=str(limit))
+            artists = _artist_list(payload, "artists")
+            lfm_ok = bool(artists)
+        except Exception:
+            artists = []
+    if not artists:
+        try:
+            payload = await _deezer_get("chart/0/artists", limit=str(limit))
+        except (httpx.HTTPError, ValueError) as e:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Last.fm unavailable (API requires Last.fm Pro since 01.12.2026) and Deezer failed: {_err_brief(e)}",
+            )
+        artists = []
+        for a in (payload.get("data") or [])[:limit]:
+            if not isinstance(a, dict) or not a.get("name"):
+                continue
+            norm = _dz_norm_artist(a)
+            artists.append({
+                "name": norm["name"],
+                "mbid": "",
+                "listeners": norm["fans"],
+                "playcount": "",
+                "image_url": norm["image_url"],
+                "url": norm["url"],
+                "deezer_id": norm["deezer_id"],
+                "position": a.get("position"),
+            })
+        source = "deezer"
+    result = {"source": source, "artists": artists}
+    _set_cache(key, result, _ttl(not lfm_ok))
+    return {"cached": False, **result}
 
 
 @app.get("/api/bridge/geo/artists")
@@ -469,7 +908,7 @@ async def geo_artists(
     country: str = Query("Russian Federation", min_length=2, max_length=64),
     limit: int = Query(50, ge=1, le=200),
 ):
-    """Топ артистов страны (geo.getTopArtists)."""
+    """Топ артистов страны (geo.getTopArtists). Доступно только с Last.fm Pro."""
     country = country.strip()
     if country.lower() in ("russia", "rf", "россия"):
         country = "Russian Federation"
@@ -479,8 +918,11 @@ async def geo_artists(
         return {"cached": True, "country": country, "artists": hit}
     try:
         payload = await _lfm_raw("geo.gettopartists", country=country.strip(), limit=str(limit))
-    except httpx.HTTPError as e:
-        raise HTTPException(status_code=502, detail=f"Last.fm unavailable: {e}")
+    except (httpx.HTTPError, ValueError) as e:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Last.fm unavailable (API requires Last.fm Pro since 01.12.2026): {_err_brief(e)}",
+        )
     artists = _artist_list(payload, "topartists")
     _set_cache(key, artists)
     return {"cached": False, "country": country, "artists": artists}
@@ -492,7 +934,7 @@ async def top_artists(
     period: str = Query("7day", pattern="^(7day|1month|3month|6month|12month|overall)$"),
     limit: int = Query(50, ge=1, le=200),
 ):
-    """Топ артистов пользователя с числом прослушиваний (user.getTopArtists)."""
+    """Топ артистов пользователя Last.fm. Доступно только с Last.fm Pro."""
     key = f"top:{user.strip().lower()}:{period}:{limit}"
     hit = _get_cache(key)
     if hit is not None:
@@ -502,8 +944,75 @@ async def top_artists(
             "user.gettopartists",
             user=user.strip(), period=period, limit=str(limit),
         )
-    except httpx.HTTPError as e:
-        raise HTTPException(status_code=502, detail=f"Last.fm unavailable: {e}")
+    except (httpx.HTTPError, ValueError) as e:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Last.fm unavailable (API requires Last.fm Pro since 01.12.2026): {_err_brief(e)}",
+        )
     artists = _artist_list(payload, "topartists")
     _set_cache(key, artists)
     return {"cached": False, "user": user, "period": period, "artists": artists}
+
+
+# --- Deezer: топ-треки и поиск ---
+
+@app.get("/api/bridge/top-tracks")
+async def top_tracks(
+    artist: str = Query(..., min_length=1, max_length=256),
+    limit: int = Query(10, ge=1, le=50),
+):
+    """Топ-треки артиста из Deezer."""
+    key = f"top-tracks:{artist.strip().lower()}:{limit}"
+    hit = _get_cache(key)
+    if hit is not None:
+        return {"cached": True, "artist": artist, "source": "deezer", "tracks": hit}
+    try:
+        tracks = await _dz_top_tracks(artist.strip(), limit)
+    except httpx.HTTPError as e:
+        raise HTTPException(status_code=502,
+                            detail=f"Deezer unavailable: {_err_brief(e)}")
+    if not tracks:
+        raise HTTPException(status_code=404, detail="artist not found in Deezer")
+    _set_cache(key, tracks)
+    return {"cached": False, "artist": artist, "source": "deezer", "tracks": tracks}
+
+
+@app.get("/api/bridge/search")
+async def search(
+    q: str = Query(..., min_length=1, max_length=256),
+    type: str = Query("artist", pattern="^(artist|track|album)$"),
+    limit: int = Query(10, ge=1, le=50),
+):
+    """Поиск в Deezer: type=artist|track|album."""
+    key = f"search:{type}:{q.strip().lower()}:{limit}"
+    hit = _get_cache(key)
+    if hit is not None:
+        return {"cached": True, "query": q, "type": type, "source": "deezer", "results": hit}
+    try:
+        if type == "artist":
+            payload = await _deezer_get("search/artist", q=q.strip(), limit=str(limit))
+            results: list[dict[str, Any]] = [
+                _dz_norm_artist(a) for a in (payload.get("data") or [])
+                if isinstance(a, dict) and a.get("name")
+            ]
+        elif type == "track":
+            payload = await _deezer_get("search/track", q=q.strip(), limit=str(limit))
+            results = [
+                _dz_norm_track(t) for t in (payload.get("data") or [])
+                if isinstance(t, dict) and t.get("title")
+            ]
+        else:
+            payload = await _deezer_get("search/album", q=q.strip(), limit=str(limit))
+            results = [{
+                "title": str(a.get("title") or ""),
+                "artist": str((a.get("artist") or {}).get("name") or ""),
+                "image_url": _dz_cover(a),
+                "nb_tracks": a.get("nb_tracks") or 0,
+                "release_date": str(a.get("release_date") or ""),
+                "url": str(a.get("link") or ""),
+                "deezer_id": str(a.get("id") or ""),
+            } for a in (payload.get("data") or []) if isinstance(a, dict) and a.get("title")]
+    except (httpx.HTTPError, ValueError) as e:
+        raise HTTPException(status_code=502, detail=f"Deezer unavailable: {_err_brief(e)}")
+    _set_cache(key, results)
+    return {"cached": False, "query": q, "type": type, "source": "deezer", "results": results}

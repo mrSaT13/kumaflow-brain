@@ -67,6 +67,7 @@ export const STATUS_LABELS: Record<string, string> = {
   running: "выполняется",
   success: "успех",
   failure: "ошибка",
+  partial: "частично",
 };
 
 export const STATUS_TONE: Record<string, "ok" | "warn" | "err" | "info" | "default"> = {
@@ -74,4 +75,5 @@ export const STATUS_TONE: Record<string, "ok" | "warn" | "err" | "info" | "defau
   running: "warn",
   success: "ok",
   failure: "err",
+  partial: "warn",
 };

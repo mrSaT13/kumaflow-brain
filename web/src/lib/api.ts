@@ -55,7 +55,7 @@ export type TrackDetail = Track & {
 export type ScanRun = {
   id: string;
   phase: string;
-  status: "queued" | "running" | "success" | "failure";
+  status: "queued" | "running" | "success" | "partial" | "failure";
   total_items: number;
   processed_items: number;
   started_at: string;
@@ -618,7 +618,7 @@ export const api = {
   sonarStatus: () =>
     http<{ ok: boolean; enabled: boolean; coverage: { tracks_total: number; fingerprinted: number; hashes_total: number; coverage_pct: number } }>(`/api/sonar/`),
   sonarEnroll: (limit = 0, force = false) =>
-    http<{ queued: boolean; run_id: string; limit?: number }>(`/api/sonar/enroll?limit=${limit}${force ? "&force=true" : ""}`, { method: "POST" }),
+    http<{ queued: boolean; run_id: string; limit?: number; rebuild?: boolean; cleared?: boolean }>(`/api/sonar/enroll?limit=${limit}${force ? "&force=true" : ""}`, { method: "POST" }),
   sonarDuplicates: (min_shared = 25) =>
     http<{ ok: boolean; groups: { track_a: string; track_b: string; shared: number }[] }>(`/api/sonar/duplicates?min_shared=${min_shared}`),
   sonarEnrich: () =>

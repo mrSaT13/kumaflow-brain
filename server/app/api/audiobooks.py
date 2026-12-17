@@ -184,7 +184,13 @@ def save_book_progress(book_id: str, payload: dict | None = None, db: Session = 
             dur = float(raw_dur)
         except (TypeError, ValueError):
             dur = None
-    is_fin = None if raw_fin is None else bool(raw_fin)
+    if raw_fin is None:
+        is_fin = None
+    elif isinstance(raw_fin, bool):
+        is_fin = raw_fin
+    else:
+        # bool("false") == True: строковые значения трактуем явно
+        is_fin = str(raw_fin).strip().lower() in ("1", "true", "yes", "on")
     try:
         prog = _abs.save_progress(
             db, book_id, current_sec=cur, duration_sec=dur,
@@ -245,9 +251,14 @@ async def book_cover(
         while len(_COVERS) > _COVER_MAX:
             _COVERS.popitem(last=False)
     etag = hashlib.sha1(data).hexdigest()[:16]
-    inm = (request.headers.get("if-none-match") or "").strip().strip('"')
-    if inm and inm == etag:
-        return Response(status_code=304, headers={"ETag": f'"{etag}"'})
+    inm_raw = (request.headers.get("if-none-match") or "").strip()
+    if inm_raw:
+        # Сравнение по правилам RFC: слабые валидаторы W/"…" и списки
+        # If-None-Match, "*" — иначе лишний 200 вместо 304.
+        cand = [c.strip().removeprefix("W/").strip('"')
+                for c in inm_raw.split(",")]
+        if etag in cand or "*" in cand:
+            return Response(status_code=304, headers={"ETag": f'"{etag}"'})
     return Response(
         content=data,
         media_type=ctype,

@@ -1003,8 +1003,8 @@ class AudioFingerprint(Base):
     """Локальный Shazam: спектральные пиковые хэши трека (Dejavu-принцип).
 
     Строка = один хэш (f1|f2|dt) с оффсетом. Матчинг — гистограммой дельт
-    оффсетов (см. services/shazam.py). Новая таблица — create_all создаёт сам.
-    Объём: ~500 хэшей на трек при ENROLL_SECONDS=90 (см. shazam.py).
+    оффсетов (см. services/sonar.py). Новая таблица — create_all создаёт сам.
+    Объём: ~500 хэшей на трек при ENROLL_SECONDS=90 (см. sonar.py).
     """
 
     __tablename__ = "audio_fingerprints"
@@ -1018,3 +1018,21 @@ class AudioFingerprint(Base):
     __table_args__ = (
         Index("ix_audiofp_hash", "h"),
     )
+
+
+class SonarFailure(Base):
+    """Трек, который не удалось отпечатать Сонаром.
+
+    После `max` попыток воркер перестаёт брать трек в пачки (чтобы битый
+    файл/недоступный источник не крутился вечно). Успешный enroll или
+    force-пересчёт удаляют запись. Новая таблица — create_all создаёт сам.
+    """
+
+    __tablename__ = "sonar_failures"
+
+    track_id: Mapped[str] = mapped_column(
+        ForeignKey("tracks.id", ondelete="CASCADE"), primary_key=True
+    )
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    last_failed_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)

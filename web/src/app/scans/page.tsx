@@ -110,7 +110,31 @@ export default function ScansPage() {
       else if (kind === "analysis") res = await api.startAnalysis();
       else if (kind === "lyrics") res = await api.startLyrics();
       else if (kind === "smart") res = await api.startSmart();
-      else if (kind === "sonar") res = await api.sonarEnroll(0, false);
+      else if (kind === "sonar") {
+        let fingerprinted = 0;
+        try {
+          const st = await api.sonarStatus();
+          fingerprinted = st.coverage?.fingerprinted ?? 0;
+        } catch {}
+        if (fingerprinted > 0) {
+          const ok = await confirm({
+            title: "Пересобрать отпечатки Сонара?",
+            message: `Будут удалены все старые отпечатки (${fingerprinted}) и библиотека просканируется заново. Пока идёт сканирование, распознавание треков работать не будет.`,
+            confirmText: "Удалить и пересобрать",
+            danger: true,
+          });
+          if (!ok) return;
+          const enr = await api.sonarEnroll(0, true);
+          res = enr;
+          if (enr.cleared === false) {
+            toast("Сонар: ВНИМАНИЕ — не удалось удалить старые отпечатки, пересборка может быть неполной.", "err");
+          } else {
+            toast("Сонар: старые отпечатки удалены, полная пересборка запущена.", "ok");
+          }
+        } else {
+          res = await api.sonarEnroll(0, false);
+        }
+      }
       else if (kind === "clap") res = await api.startClap();
       else if (kind === "clap-audio") res = await api.startClapAudio();
       else res = await api.startClusters();
@@ -317,7 +341,7 @@ export default function ScansPage() {
                             {cancelling === r.id ? "отмена…" : "отменить"}
                           </button>
                         )}
-                        {r.status === "failure" && isAdmin && (
+                        {(r.status === "failure" || r.status === "partial") && isAdmin && (
                           <button
                             className="kuma-pill hover:text-text ml-2"
                             onClick={() => retryRun(r.id)}

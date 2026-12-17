@@ -371,7 +371,7 @@ def cancel_run(run_id: str, db: Session = Depends(get_db)):
     r = db.get(ScanRun, run_id)
     if not r:
         raise HTTPException(404, "not found")
-    if r.status in ("success", "failure"):
+    if r.status in ("success", "failure", "partial"):
         return {"ok": False, "error": "already finished"}
     job_id = None
     try:
@@ -474,7 +474,7 @@ async def run_logs_stream(run_id: str, request: Request):
             for lid, level, message, created_at in batch:
                 yield f"data: {json.dumps({'id': lid, 'level': level, 'message': message, 'created_at': created_at.isoformat() if created_at else None}, ensure_ascii=False)}\n\n"
                 last_id = lid
-            if run_status in ("success", "failure"):
+            if run_status in ("success", "failure", "partial"):
                 yield f"event: done\ndata: {{\"status\":\"{run_status}\"}}\n\n"
                 break
 
@@ -486,7 +486,7 @@ def purge_runs(keep_last: int = 20, db: Session = Depends(get_db)):
     """Очистить историю задач и логи: удаляет завершённые runs + их логи, оставляет keep_last последних."""
     keep_last = max(0, min(200, int(keep_last or 20)))
     rows = db.query(ScanRun).order_by(ScanRun.started_at.desc()).all()
-    doomed = [r for r in rows if r.status in ("success", "failure")][keep_last:]
+    doomed = [r for r in rows if r.status in ("success", "failure", "partial")][keep_last:]
     n_runs = n_logs = 0
     for r in doomed:
         n_logs += db.query(ScanLog).filter(ScanLog.run_id == r.id).delete()
