@@ -34,6 +34,20 @@ import time
 KEY_PREFIX = "wave:warm:"
 TTL_SEC = 900
 MAX_CONCURRENCY = 2
+# Клиенты просят refill, когда очередь почти кончилась: mobile — при
+# current = served[-3] (порог 2, чанк 5), desktop — при current = served[-6]
+# (remaining <= 5, чанк 20). Один ключ «последний трек» почти всегда
+# промахивался; кладём один расчёт под последние 6 треков (_speculate_keys).
+SPECULATE_TAIL = 6
+
+
+def _speculate_keys(served_tracks: list[dict]) -> list[str]:
+    """id последних треков пачки (от последнего к более ранним, до 6)."""
+    ids = [str(t.get("track_id") or "") for t in (served_tracks or [])]
+    ids = [x for x in ids if x]
+    if not ids:
+        return []
+    return list(reversed(ids[-SPECULATE_TAIL:]))
 
 _FLAGS_KEY = "warm"
 _FLAGS_TTL_SEC = 30.0
@@ -187,16 +201,23 @@ def speculate(*, user_id: str, queue: list, served_tracks: list[dict],
     if _dry_run_unsupported or not served_tracks or not enabled(db):
         return
     try:
-        # Клиенты обычно просят refill, когда очередь почти кончилась, то есть
-        # current = последний трек пачки. Ключ под это состояние и считаем.
-        next_current = str(served_tracks[-1].get("track_id") or "")
-        if not next_current:
+        # Расчёт один — для состояния «вся пачка сыграна» (current = последний
+        # трек). Результат кладём под ключи для всех последних 6 треков: так
+        # его найдут и mobile (served[-3]), и desktop (served[-6]). Если
+        # реальная очередь разошлась, filter_for_request погасит пересечения.
+        keys = _speculate_keys(served_tracks)
+        if not keys:
             return
-        key = _key(user_id, next_current, settings, count, radio_session_id)
+        next_current = keys[0]
+        inflight_keys = [
+            _key(user_id, tid, settings, count, radio_session_id) for tid in keys
+        ]
+        key = inflight_keys[0]
         with _lock:
-            if key in _inflight:
+            if any(k in _inflight for k in inflight_keys):
                 return
-            _inflight.add(key)
+            for k in inflight_keys:
+                _inflight.add(k)
             _stats["speculate"] += 1
         served_ids = [str(t.get("track_id")) for t in served_tracks
                       if t.get("track_id")]
@@ -228,8 +249,9 @@ def speculate(*, user_id: str, queue: list, served_tracks: list[dict],
                         _dry_run_unsupported = True
                         return
                 if res and res.get("tracks"):
-                    put(user_id, next_current, settings, count, res,
-                        radio_session_id)
+                    for tid in keys:
+                        put(user_id, tid, settings, count, res,
+                            radio_session_id)
             except Exception:
                 with _lock:
                     _stats["errors"] += 1
@@ -243,7 +265,8 @@ def speculate(*, user_id: str, queue: list, served_tracks: list[dict],
                 if acquired:
                     _sem.release()
                 with _lock:
-                    _inflight.discard(key)
+                    for k in inflight_keys:
+                        _inflight.discard(k)
 
         threading.Thread(target=_run, daemon=True,
                          name=f"warm-wave-{str(user_id)[:8]}").start()

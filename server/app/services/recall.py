@@ -268,20 +268,29 @@ def _build_cooccur_sync():
                         PlayEvent.track_id, PlayEvent.created_at).filter(
             PlayEvent.action.in_(("play", "complete", "like", "replay"))
         ).order_by(PlayEvent.created_at.desc()).limit(_MAX_EVENTS).all()
-    # группировка по сессиям
+    # Группировка по сессиям. Без session_id сессии выводятся по разрывам
+    # >30 мин; текущий derived-ключ хранится на юзера, иначе события после
+    # разрыва склеились бы с событиями до разрыва (утро + вечер = ложные пары).
     sessions: dict = defaultdict(list)
     last_seen: dict = {}
+    derived: dict = {}
     for uid, sid, tid, when in reversed(rows):
         uid, tid = str(uid), str(tid)
-        key = (uid, str(sid)) if sid else (uid, "_derived")
-        if not sid:
+        if sid:
+            key = (uid, str(sid))
+        else:
             prev = last_seen.get(uid)
-            if prev is not None and when is not None:
+            new_session = prev is None
+            if not new_session and when is not None:
                 try:
-                    if (when - prev).total_seconds() > _SESSION_GAP_SEC:
-                        key = (uid, "_derived_%d" % int(when.timestamp()))
+                    new_session = (when - prev).total_seconds() > _SESSION_GAP_SEC
                 except Exception:
-                    pass
+                    new_session = False
+            if new_session or uid not in derived:
+                ts = int(when.timestamp()) if when is not None else 0
+                derived[uid] = (uid, "_d_%d" % ts)
+            key = derived[uid]
+        if when is not None:
             last_seen[uid] = when
         sessions[key].append(tid)
     pair_cnt: dict = defaultdict(int)
