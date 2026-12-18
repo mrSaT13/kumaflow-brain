@@ -490,12 +490,15 @@ export default function ResolvePage() {
                         <td>
                           {isEditing ? (
                             <Input
-                              defaultValue={editing.target}
+                              value={editing.target}
                               autoFocus
+                              onChange={(e) => {
+                                const value = e.target.value;
+                                setEditing((prev) => (prev ? { ...prev, target: value } : prev));
+                              }}
                               onKeyDown={(e) => {
                                 if (e.key === "Enter") {
-                                  const value = (e.target as HTMLInputElement).value;
-                                  saveAlias(editing.alias, value);
+                                  saveAlias(editing.alias, editing.target);
                                 }
                               }}
                             />

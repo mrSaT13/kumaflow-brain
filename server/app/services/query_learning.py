@@ -162,7 +162,7 @@ def auto_learn(db, limit: int = 200) -> dict[str, Any]:
         second = float(cands[1].get("score") or 0.0) if len(cands) > 1 else 0.0
         if score < AUTO_LEARN_MIN or (second and second >= score - 0.02):
             continue
-        if _upsert_alias(db, miss.query, str(best.get("name") or ""),
+        if _upsert_alias(db, miss.query, str(best.get("title") or best.get("name") or ""),
                          user_id=miss.user_id, kind=miss.kind,
                          external_id=best.get("external_id") or None,
                          score=score, source="auto"):
