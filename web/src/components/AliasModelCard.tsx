@@ -1,7 +1,7 @@
 "use client";
 
 import useSWR from "swr";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { BrainCircuit, RefreshCw, Sparkles } from "lucide-react";
 import { Badge, Button, Card, Input } from "@/components/ui";
 import { fmtErr, useToast } from "@/components/toasts";
@@ -24,6 +24,7 @@ export default function AliasModelCard({ onChanged }: { onChanged?: () => void }
   const [ruleDst, setRuleDst] = useState("");
   const [busy, setBusy] = useState(false);
   const [processing, setProcessing] = useState(false);
+  const autoTrained = useRef(false);
 
   async function run(action: () => Promise<unknown>, ok: string) {
     setBusy(true);
@@ -38,6 +39,50 @@ export default function AliasModelCard({ onChanged }: { onChanged?: () => void }
       setBusy(false);
     }
   }
+
+  async function runTrain() {
+    setBusy(true);
+    try {
+      const res = await api.resolveModelTrain(true);
+      if (!res.ok) {
+        toast(res.error || "Не удалось обучить модель", "err");
+        return;
+      }
+      if (res.skipped) {
+        toast("Обучение пропущено: пока мало новых пар", "info");
+      } else {
+        toast("Модель обучена", "ok");
+      }
+      await mutate();
+      onChanged?.();
+    } catch (e: unknown) {
+      toast(fmtErr(e), "err");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Первое обучение — автоматически, как только пар достаточно (>=4).
+  // Иначе на странице висело «Пар для обучения: 39 / Обучено на: 0»,
+  // пока админ не догадается нажать кнопку.
+  useEffect(() => {
+    if (!isAdmin || autoTrained.current || !data) return;
+    if ((data.trained_pairs ?? 0) === 0 && (data.confirmed_pairs ?? 0) >= 4) {
+      autoTrained.current = true;
+      void (async () => {
+        try {
+          const res = await api.resolveModelTrain(true);
+          if (res.ok && !res.skipped) {
+            toast("Модель обучена", "ok");
+            await mutate();
+            onChanged?.();
+          }
+        } catch {
+          /* тихо: ручная кнопка «Обучить» останется доступной */
+        }
+      })();
+    }
+  }, [isAdmin, data, mutate, onChanged, toast]);
 
   async function runClap() {
     setBusy(true);
@@ -106,7 +151,7 @@ export default function AliasModelCard({ onChanged }: { onChanged?: () => void }
           </Badge>
         </div>
         <div className="flex gap-2 flex-wrap">
-          <Button variant="ghost" onClick={() => run(() => api.resolveModelTrain(true), t("Модель обучена"))} disabled={busy || !isAdmin}>
+          <Button variant="ghost" onClick={runTrain} disabled={busy || !isAdmin}>
             <RefreshCw className="w-4 h-4" /> {t("Обучить")}
           </Button>
           <Button variant="ghost" onClick={runClap} disabled={busy || processing || !isAdmin}>
@@ -186,9 +231,9 @@ export default function AliasModelCard({ onChanged }: { onChanged?: () => void }
                   ).join(", ")}
                 </div>
               )}
-              {probe.clap_top.length > 0 && (
+              {probe.clap_top.length > 0 && (probe.candidates || []).length === 0 && (
                 <div className="mt-2 text-muted">
-                  {t("CLAP-имена")}: {probe.clap_top.map((x) => `${x.name} (${x.score.toFixed(2)})`).join(", ")}
+                  {t("CLAP-имена")} (шумно): {probe.clap_top.map((x) => `${x.name} (${x.score.toFixed(2)})`).join(", ")}
                 </div>
               )}
             </div>

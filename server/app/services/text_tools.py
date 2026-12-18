@@ -41,6 +41,10 @@ def translit_ru_en(s: str | None) -> str:
     """Кириллица → латиница (грубо, для поиска). Неизвестные символы — как есть."""
     try:
         t = unicodedata.normalize("NFKC", (s or "")).strip().lower()
+        # Русские диграфы, которые в английском звучат одной буквой:
+        # «дж» → j (Джереми → jeremi, а не dzheremi). Иначе ASR-имена
+        # вроде «джереми кэмп» не сходятся с Jeremy Camp.
+        t = t.replace("дж", "j")
         return t.translate(_RU_EN)
     except Exception:
         return (s or "").lower()
@@ -68,9 +72,17 @@ def phonetic_key(s: str | None) -> str:
 
     «Эминем» → «eminem» → «mnm»; «еминем» → то же; «eminem» → «mnm».
     Ловит cases, где транслита мало (выпадение согласного, перестановка).
+
+    Английская орфография нормализуется под звучание: c→k/s, ph→f,
+    ck→k, x→ks, w→v. Иначе «кэмп» (kemp) и Camp (camp) давали разные
+    ключи kmp/cmp и Jeremy Camp не находился по русскому ASR.
     """
     try:
         t = _LATIN_RE.sub("", translit_ru_en(s))
+        t = t.replace("ph", "f").replace("ck", "k").replace("dg", "j")
+        t = re.sub(r"c(?=[eiy])", "s", t)
+        t = t.replace("c", "k").replace("q", "k")
+        t = t.replace("x", "ks").replace("w", "v")
         out: list[str] = []
         for ch in t:
             if ch in _VOWELS:

@@ -330,6 +330,26 @@ def test_resolve_finds_track_by_title():
         db.close()
 
 
+def test_resolve_finds_english_artist_from_russian_asr():
+    """«джереми кэмп» / «джерими камп» → Jeremy Camp.
+
+    Русский ASR пишет «дж» (j), а английское написание — c/k, a/e:
+    без нормализации дж→j, c→k и w→v фонетика давала dzhrmkmp vs jrmkmp
+    и артист не находился. Проверяем все ходовые варианты записи.
+    """
+    _seed_artist("Jeremy Camp", "I Still Believe")
+    db = SessionLocal()
+    try:
+        for q in ("джереми кэмп", "джерими камп", "джереми камп", "джерими кэмп"):
+            res = qr.resolve(q, db, kind="artist", top_k=5)
+            best = res["best"]
+            assert best is not None, f"{q}: не понял"
+            assert best["name"] == "Jeremy Camp", f"{q}: {best}"
+            assert qr.is_confident(res), f"{q}: неуверенно ({best['score']})"
+    finally:
+        db.close()
+
+
 def test_resolve_finds_track_by_cyrillic_title():
     _seed_track(title="Какой-то Трек")
     db = SessionLocal()
