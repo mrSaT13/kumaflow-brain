@@ -10,6 +10,35 @@ from app.db.models import MediaServer, ScanRun, Track
 from app.services import scan_runs as sr
 
 
+def test_group_runs_collapses_chained_batches():
+    """Цепочка автопродолжения — одна строка истории с общим прогрессом."""
+    from datetime import datetime, timedelta
+
+    from app.api.scan import _group_runs
+
+    base = datetime(2026, 12, 18, 6, 0, 0)
+    r1 = ScanRun(id="11111111-1111-1111-1111-111111111111",
+                 phase="clap_audio", status="partial",
+                 total_items=86059, processed_items=100,
+                 started_at=base, finished_at=base + timedelta(minutes=5))
+    r2 = ScanRun(id="22222222-2222-2222-2222-222222222222",
+                 phase="clap_audio", status="running",
+                 total_items=86059, processed_items=300,
+                 started_at=base + timedelta(minutes=5),
+                 metadata_extra={"chained_from": str(r1.id)})
+    grouped = _group_runs([r2, r1])
+    assert len(grouped) == 1
+    row = grouped[0]
+    assert row["phase"] == "clap_audio"
+    assert row["status"] == "running"
+    assert row["processed_items"] == 300
+    assert row["total_items"] == 86059
+    assert row["batches"] == 2
+    assert row["id"] == str(r2.id)
+    assert row["started_at"] == base.isoformat()
+    assert row["finished_at"] is None
+
+
 def test_chain_run_sets_total_for_backfill(monkeypatch):
     # Очередь не трогаем: проверяем только созданную запись run.
     monkeypatch.setattr("app.services.queue.enqueue", lambda *a, **k: "job-test")

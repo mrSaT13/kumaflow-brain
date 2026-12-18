@@ -63,6 +63,10 @@ export type ScanRun = {
   error?: string | null;
   job_id?: string | null;
   cancellable?: boolean;
+  chained_from?: string | null;
+  /** Сколько пачек автопродолжения свёрнуто в эту строку истории. */
+  batches?: number;
+  chain_root?: string;
 };
 
 export type LogLine = {
@@ -628,7 +632,8 @@ export const api = {
   clearUserHistory: (id: string) => http<{ ok: boolean }>(`/api/users/${id}/history`, { method: "DELETE" }),
   listRuns: () => http<{ runs: ScanRun[] }>(`/api/scan/runs`),
   currentRun: () => http<{ current: ScanRun | null }>(`/api/scan/runs/current`),
-  runLogs: (id: string) => http<{ logs: LogLine[] }>(`/api/scan/runs/${id}/logs`),
+  runLogs: (id: string, chain = true) =>
+    http<{ logs: LogLine[] }>(`/api/scan/runs/${id}/logs${chain ? "?chain=true" : ""}`),
   cancelRun: (id: string) =>
     http<{ ok: boolean; error?: string }>(`/api/scan/runs/${id}/cancel`, { method: "POST" }),
 

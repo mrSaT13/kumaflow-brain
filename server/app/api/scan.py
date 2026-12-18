@@ -38,9 +38,12 @@ router = APIRouter(dependencies=[Depends(require_brain_auth)])
 
 def _run_to_dict(r: ScanRun) -> dict:
     job_id = None
+    meta = {}
     try:
-        job_id = (r.metadata_extra or {}).get("job_id")
+        meta = dict(r.metadata_extra or {})
+        job_id = meta.get("job_id")
     except Exception:
+        meta = {}
         job_id = None
     return {
         "id": str(r.id),
@@ -52,8 +55,138 @@ def _run_to_dict(r: ScanRun) -> dict:
         "finished_at": r.finished_at.isoformat() if r.finished_at else None,
         "error": r.error,
         "job_id": job_id,
+        "chained_from": meta.get("chained_from"),
         "cancellable": r.status in ("queued", "running"),
     }
+
+
+def _group_runs(rows: list[ScanRun]) -> list[dict]:
+    """Свернуть цепочки автопродолжения (CLAP/Сонар пачками) в одну строку.
+
+    Каждая пачка — отдельный RQ-job и отдельная запись ScanRun (иначе RQ
+    убивает джоб по таймауту и теряет прогресс), но в истории пользователь
+    должен видеть одну задачу «CLAP аудио» с общим прогрессом, а не сотни
+    строк «частично». Группируем по цепочке chained_from: берём последнюю
+    пачку для прогресса/статуса и самую раннюю — для времени старта.
+    """
+    by_id = {str(r.id): r for r in rows}
+
+    def root_of(r: ScanRun) -> str:
+        seen: set[str] = set()
+        cur = r
+        while True:
+            cid = str(cur.id)
+            if cid in seen:
+                break
+            seen.add(cid)
+            try:
+                pid = (cur.metadata_extra or {}).get("chained_from")
+            except Exception:
+                pid = None
+            pid = str(pid) if pid else None
+            if not pid or pid not in by_id:
+                break
+            cur = by_id[pid]
+        return str(cur.id)
+
+    groups: dict[str, list[ScanRun]] = {}
+    for r in rows:
+        groups.setdefault(root_of(r), []).append(r)
+    out: list[dict] = []
+    for root, items in groups.items():
+        items.sort(key=lambda x: (x.started_at or datetime.min))
+        latest = items[-1]
+        first = items[0]
+        active = [x for x in items if x.status in ("queued", "running")]
+        status = active[-1].status if active else latest.status
+        d = _run_to_dict(latest)
+        d["id"] = str(latest.id)
+        d["status"] = status
+        d["processed_items"] = max(int(x.processed_items or 0) for x in items)
+        d["total_items"] = max(int(x.total_items or 0) for x in items)
+        d["started_at"] = first.started_at.isoformat() if first.started_at else None
+        d["finished_at"] = (
+            None if active
+            else (latest.finished_at.isoformat() if latest.finished_at else None)
+        )
+        d["error"] = None if active else latest.error
+        d["batches"] = len(items)
+        d["chain_root"] = root
+        d["cancellable"] = bool(active)
+        out.append(d)
+    out.sort(key=lambda x: x.get("started_at") or "", reverse=True)
+    return out
+
+
+def _chain_run_ids(db: Session, run_id: str) -> list[str]:
+    """Все id пачек одной цепочки (для сводных логов в истории)."""
+    try:
+        row = db.get(ScanRun, run_id)
+    except Exception:
+        row = None
+    if row is None:
+        return [run_id]
+    # Находим корень, идя назад по chained_from.
+    cur = row
+    seen: set[str] = set()
+    while True:
+        cid = str(cur.id)
+        if cid in seen:
+            break
+        seen.add(cid)
+        try:
+            pid = (cur.metadata_extra or {}).get("chained_from")
+        except Exception:
+            pid = None
+        if not pid:
+            break
+        parent = db.get(ScanRun, str(pid))
+        if parent is None:
+            break
+        cur = parent
+    root = cur
+    # Собираем всех потомков корня по chained_from.
+    siblings = (
+        db.query(ScanRun)
+        .filter(ScanRun.phase == root.phase)
+        .order_by(ScanRun.started_at.asc())
+        .all()
+    )
+    children: dict[str, list[ScanRun]] = {}
+    for r in siblings:
+        try:
+            pid = (r.metadata_extra or {}).get("chained_from")
+        except Exception:
+            pid = None
+        if pid:
+            children.setdefault(str(pid), []).append(r)
+    ids: list[str] = []
+    stack = [root]
+    seen2: set[str] = set()
+    while stack:
+        r = stack.pop()
+        rid = str(r.id)
+        if rid in seen2:
+            continue
+        seen2.add(rid)
+        ids.append(rid)
+        stack.extend(children.get(rid, []))
+    # Плюс предки запрошенного run_id (если запросили не корень).
+    cur = row
+    while str(cur.id) not in seen2:
+        ids.append(str(cur.id))
+        seen2.add(str(cur.id))
+        try:
+            pid = (cur.metadata_extra or {}).get("chained_from")
+        except Exception:
+            pid = None
+        if not pid:
+            break
+        parent = db.get(ScanRun, str(pid))
+        if parent is None:
+            break
+        cur = parent
+    return ids
 
 
 def _start_run(phase: str, fn, db: Session, *, total: int = 0, job_kwargs: dict | None = None, job_timeout: int = 1800) -> ScanRun:
@@ -347,8 +480,10 @@ def retry_run(run_id: str, db: Session = Depends(get_db)):
 
 @router.get("/runs")
 def list_runs(db: Session = Depends(get_db)):
-    rows = db.query(ScanRun).order_by(ScanRun.started_at.desc()).limit(100).all()
-    return {"runs": [_run_to_dict(r) for r in rows]}
+    # Берём с запасом, чтобы длинная цепочка пачек (86k/200 ≈ 430 строк)
+    # целиком свернулась в одну запись истории с реальным стартом.
+    rows = db.query(ScanRun).order_by(ScanRun.started_at.desc()).limit(1000).all()
+    return {"runs": _group_runs(rows)}
 
 
 @router.get("/runs/current")
@@ -403,16 +538,17 @@ def cancel_run(run_id: str, db: Session = Depends(get_db)):
 
 
 @router.get("/runs/{run_id}/logs")
-def run_logs(run_id: str, db: Session = Depends(get_db)):
+def run_logs(run_id: str, chain: bool = False, db: Session = Depends(get_db)):
     try:
         uuid.UUID(run_id)
     except ValueError:
         raise HTTPException(400, "invalid run_id")
+    ids = _chain_run_ids(db, run_id) if chain else [run_id]
     rows = (
         db.query(ScanLog)
-        .filter(ScanLog.run_id == run_id)
+        .filter(ScanLog.run_id.in_(ids))
         .order_by(ScanLog.created_at.asc())
-        .limit(1000)
+        .limit(5000)
         .all()
     )
     return {

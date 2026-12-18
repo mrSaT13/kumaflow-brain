@@ -35,7 +35,9 @@ function LogView({ runId }: { runId: string | null }) {
     es.onmessage = (e) => {
       try {
         const line = JSON.parse(e.data) as LogLine;
-        setLogs((prev) => [...prev, line]);
+        // SSE присылает и начальный снапшот, который уже пришёл через
+        // runLogs(chain=true) — не дублируем строки.
+        setLogs((prev) => (prev.some((x) => x.id === line.id) ? prev : [...prev, line]));
       } catch {}
     };
     es.addEventListener("done", () => {
@@ -318,7 +320,14 @@ export default function ScansPage() {
                 <tbody>
                   {runs!.runs.map((r) => (
                     <tr key={r.id} className={selectedRun === r.id ? "bg-surface" : ""}>
-                      <td className="font-medium">{PHASE_LABELS[r.phase] ?? r.phase}</td>
+                      <td className="font-medium">
+                        {PHASE_LABELS[r.phase] ?? r.phase}
+                        {(r.batches ?? 0) > 1 && (
+                          <span className="ml-2 text-[11px] font-normal text-muted">
+                            пачек: {r.batches}
+                          </span>
+                        )}
+                      </td>
                       <td>
                         <Badge tone={STATUS_TONE[r.status]}>{STATUS_LABELS[r.status]}</Badge>
                       </td>

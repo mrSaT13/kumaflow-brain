@@ -11,7 +11,7 @@ export default function HistoryPage() {
   return (
     <>
       <PageHeader title="История" subtitle="Все запуски фоновых задач" />
-      <Section title={`Всего запусков: ${data?.runs.length ?? 0}`}>
+      <Section title={`Всего задач: ${data?.runs.length ?? 0}`}>
         {(data?.runs ?? []).length === 0 ? (
           <EmptyState message="История пуста." />
         ) : (
@@ -30,7 +30,14 @@ export default function HistoryPage() {
               <tbody>
                 {(data?.runs ?? []).map((r) => (
                   <tr key={r.id}>
-                    <td className="font-medium">{PHASE_LABELS[r.phase] ?? r.phase}</td>
+                    <td className="font-medium">
+                      {PHASE_LABELS[r.phase] ?? r.phase}
+                      {(r.batches ?? 0) > 1 && (
+                        <span className="ml-2 text-[11px] font-normal text-muted">
+                          пачек: {r.batches}
+                        </span>
+                      )}
+                    </td>
                     <td>
                       <Badge tone={STATUS_TONE[r.status]}>{STATUS_LABELS[r.status]}</Badge>
                     </td>
