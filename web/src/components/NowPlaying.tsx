@@ -78,7 +78,7 @@ export default function NowPlaying({ userId: propUserId }: { userId?: string }) 
         <Link href={"/wave" as never} className="kuma-pill hover:text-text transition-colors">
           <Radio className="w-3 h-3" /> Моя волна →
         </Link>
-        <span className="text-muted">открыть живую очередь мозга</span>
+        <span className="text-muted">открыть живую очередь KumaFlow Brain</span>
         <span className="flex-1" />
         {!propUserId && (usersList.length ?? 0) > 0 && (
           <select

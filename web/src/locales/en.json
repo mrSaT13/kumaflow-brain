@@ -101,7 +101,6 @@
   "Что нового": "What's new",
   "Чейнджлог недоступен (нет CHANGELOG.md на сервере).": "Changelog unavailable (no CHANGELOG.md on the server).",
   "GitHub недоступен — попробуй позже": "GitHub unavailable — try again later",
-  "Мозг проверяет обновления сам раз в день (крон check_updates) и пишет в колокольчик. Кнопка — та же проверка, но сразу.": "The brain checks for updates once a day (check_updates cron) and notifies you via the bell. The button runs the same check right now.",
   "Доступна версия {latest} (стоит {current}) — детали в колокольчике": "Version {latest} is available (installed {current}) — see the bell for details",
   "У тебя последняя версия ({current}) ✓": "You're on the latest version ({current}) ✓",
   "последняя ✓": "latest ✓",
@@ -151,5 +150,6 @@
   "Админы Navidrome получают полный доступ, остальные — свой.": "Navidrome admins get full access, everyone else gets their own.",
   "API-токен": "API token",
   "Использовать токен": "Use token",
-  "Токен создаётся в Настройки → Токены (нужен вход админа) или в плеере после логина.": "Create a token in Settings → Tokens (admin sign-in required) or in the player after login."
+  "Токен создаётся в Настройки → Токены (нужен вход админа) или в плеере после логина.": "Create a token in Settings → Tokens (admin sign-in required) or in the player after login.",
+  "KumaFlow Brain проверяет обновления сам раз в день (крон check_updates) и пишет в колокольчик. Кнопка — та же проверка, но сразу.": "KumaFlow Brain checks for updates once a day (check_updates cron) and notifies you via the bell. The button runs the same check right now."
 }

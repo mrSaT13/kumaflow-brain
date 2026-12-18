@@ -71,7 +71,7 @@ export default function YandexImport() {
   return (
     <Card>
       <div className="text-sm text-muted mb-3">
-        Лайки, история и чарты из Яндекс Музыки → во вкус мозга. Токен — OAuth из{" "}
+        Лайки, история и чарты из Яндекс Музыки → во вкус KumaFlow Brain. Токен — OAuth из{" "}
         <a className="kuma-link" href="https://ym.marshal.dev/token/" target="_blank" rel="noreferrer">
           ym.marshal.dev/token
         </a>
@@ -80,7 +80,7 @@ export default function YandexImport() {
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <label className="block">
-          <div className="text-xs text-muted mb-1">Пользователь мозга</div>
+          <div className="text-xs text-muted mb-1">Пользователь KumaFlow Brain</div>
           <select className="kuma-input" value={userId} onChange={(e) => setUserId(e.target.value)}>
             {users.map((u) => (
               <option key={u.id} value={u.id}>{u.username}</option>

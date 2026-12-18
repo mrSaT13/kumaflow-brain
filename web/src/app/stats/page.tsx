@@ -87,7 +87,7 @@ export default function StatsPage() {
     <>
       <PageHeader
         title="Статистика волны"
-        subtitle="Что мозг предлагал и что из этого вышло. Нужно, чтобы видеть, стали ли рекомендации точнее, а не гадать."
+        subtitle="Что KumaFlow Brain предлагал и что из этого вышло. Нужно, чтобы видеть, стали ли рекомендации точнее, а не гадать."
         actions={
           <div className="flex items-center gap-2 flex-wrap">
             {RANGES.map((r) => (
@@ -149,7 +149,7 @@ export default function StatsPage() {
         <Card>
           <div className="text-sm">Пока нет данных, по которым можно судить.</div>
           <div className="text-xs text-muted mt-1">
-            Метрика появляется, когда мозг что-то предлагает <b>и</b> клиент сообщает, что с этим
+            Метрика появляется, когда KumaFlow Brain что-то предлагает <b>и</b> клиент сообщает, что с этим
             треком произошло. Покажется после событий от плеера — позиция приходит из{" "}
             <code className="kuma-pill">position_sec</code>.
             {" "}Показано показов: {data?.served ?? 0}, из них с сигналом: {data?.decided ?? 0}.
@@ -264,7 +264,7 @@ export default function StatsPage() {
           <Section title="Какие причины работают">
             <Card>
               {data!.by_reason.length === 0 ? (
-                <div className="text-sm text-muted">Причины появятся, когда мозг начнёт объяснять выбор (поле reason).</div>
+                <div className="text-sm text-muted">Причины появятся, когда KumaFlow Brain начнёт объяснять выбор (поле reason).</div>
               ) : (
                 <div className="space-y-2">
                   {data!.by_reason.map((r) => (

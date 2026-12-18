@@ -110,7 +110,7 @@ export default function WavePage() {
   // Зеркало телефона: очередь пришла свежей публикацией с телефона —
   // показываем как есть, серверная докрутка её НЕ трогает (ни авто-рефилл,
   // ни перестройка по Navidrome). Любое локальное действие (Докрутить, клик
-  // по треку, смена юзера/настроения) возвращает управление мозгу.
+  // по треку, смена юзера/настроения) возвращает управление KumaFlow Brain.
   const [phoneMirror, setPhoneMirror] = useState(false);
   const [followNavidrome, setFollowNavidrome] = useState(true);
   const [followPhone, setFollowPhone] = useState(true);
@@ -148,7 +148,7 @@ export default function WavePage() {
   // два поллинга видели разные снапшоты и «Сейчас» спорил с «Продолжить»).
   const [liveMeta, setLiveMeta] = useState<{ position_sec?: number | null; device?: string | null; paused?: boolean }>({});
   // Плеер, за которым следим: null = авто (самый свежий слот), иначе device_id.
-  // Гонка «много устройств — мозг не знает что показать» решается именно тут:
+  // Гонка «много устройств — KumaFlow Brain не знает что показать» решается именно тут:
   // каждый плеер пишет в СВОЙ слот, веб зеркалит один выбранный.
   const [deviceSel, setDeviceSel] = useState<string | null>(null);
   const [devices, setDevices] = useState<{ device_id: string; device: string | null; age_sec: number; queue_len: number; paused: boolean }[]>([]);
@@ -316,7 +316,7 @@ export default function WavePage() {
       const tracks = (r.tracks ?? []) as WaveTrack[];
       setQueue((prev) => (reset ? tracks : appendFresh(prev, tracks)).slice(0, 100));
       touchLocal();
-      setPhoneMirror(false); // явная докрутка = управление у мозга, не у зеркала
+      setPhoneMirror(false); // явная докрутка = управление у KumaFlow Brain, не у зеркала
       setDrift(r.drift ?? null);
       setAdaptive(r.adaptive ?? null);
       setLastBatch(tracks.length || null);
@@ -400,7 +400,7 @@ export default function WavePage() {
       pendingEvents.current.push({ track_id: t.track_id, action: "play" });
     }
     setPlayingIdx(clamped);
-    setPhoneMirror(false); // ручной выбор = управление у мозга
+    setPhoneMirror(false); // ручной выбор = управление у KumaFlow Brain
     touchLocal();
   }
 
@@ -439,7 +439,7 @@ export default function WavePage() {
         if (stop) return;
         if (live?.devices) setDevices(live.devices);
         // Закреплённый плеер протух, а другой жив — уходим в авто,
-        // иначе веб вечно показывает мёртвый слот («мозг не знает что показать»).
+        // иначе веб вечно показывает мёртвый слот («KumaFlow Brain не знает что показать»).
         if (sel && (!live?.queue?.length) && (live?.devices?.length ?? 0) > 0) {
           const other = (live?.devices ?? []).find((d) => d.device_id !== sel && d.age_sec <= 300);
           if (other) {
@@ -546,7 +546,7 @@ export default function WavePage() {
     <>
       <PageHeader
         title="Моя волна"
-        subtitle="Что мозг поставит дальше и на чём выбор сделан — та же очередь, что уйдёт в плеер клиента"
+        subtitle="Что KumaFlow Brain поставит дальше и на чём выбор сделан — та же очередь, что уйдёт в плеер клиента"
         actions={
           <div className="flex items-center gap-2 flex-wrap">
             <select
@@ -615,7 +615,7 @@ export default function WavePage() {
                       #{playingIdx + 1} из {queue.length}
                       {phoneMirror
                         ? ` · ${devLabel(liveMeta.device || deviceSel).slice(0, 24)}${phoneAge != null ? ` · ${phoneAge} сек назад` : ""}`
-                        : " · мозг"}
+                        : " · KumaFlow Brain"}
                       {liveMeta.position_sec != null && phoneMirror
                         ? ` · с ${fmtSec(liveMeta.position_sec)}${liveMeta.device ? ` · ${devLabel(liveMeta.device)}` : ""}${liveMeta.paused ? " · пауза" : ""}`
                         : ""}
@@ -661,8 +661,8 @@ export default function WavePage() {
                     ? "держим вайб"
                     : `переход: ${cur.mood} → ${nxt.mood}`
                   : phoneMirror
-                    ? `очередь «${devLabel(liveMeta.device || deviceSel).slice(0, 24)}» — мозг не докручивает, пока не возьмёшь управление`
-                    : "мозг подбирает по аудио + вкусу + коллаборативке"}
+                    ? `очередь «${devLabel(liveMeta.device || deviceSel).slice(0, 24)}» — KumaFlow Brain не докручивает, пока не возьмёшь управление`
+                    : "KumaFlow Brain подбирает по аудио + вкусу + коллаборативке"}
               </span>
               {followPhone && phoneMirror && phoneAge != null && phoneAge > 60 && (
                 <span className="text-[11px] rounded-full border border-amber-300 px-2 py-0.5 text-amber-700 dark:text-amber-300" title="Плеер давно не публиковал очередь — текущий трек может уже смениться">
@@ -675,7 +675,7 @@ export default function WavePage() {
                 </span>
               )}
               {adaptive && (
-                <span className="text-[11px] rounded-full border border-sky-300 px-2 py-0.5 text-sky-700 dark:text-sky-300" title="Мозг урезал пачку, чтобы новый вайб был слышен быстрее">
+                <span className="text-[11px] rounded-full border border-sky-300 px-2 py-0.5 text-sky-700 dark:text-sky-300" title="KumaFlow Brain урезал пачку, чтобы новый вайб был слышен быстрее">
                   быстрая пачка{lastBatch ? ` · +${lastBatch}` : ""}: {adaptive}
                 </span>
               )}
@@ -716,7 +716,7 @@ export default function WavePage() {
                 <input type="checkbox" checked={followNavidrome} onChange={(e) => setFollowNavidrome(e.target.checked)} />
                 Navidrome
               </label>
-              {busy && <span className="inline-flex items-center gap-1"><Loader2 className="w-3 h-3 animate-spin" /> мозг докладывает…</span>}
+              {busy && <span className="inline-flex items-center gap-1"><Loader2 className="w-3 h-3 animate-spin" /> KumaFlow Brain докладывает…</span>}
             </div>
           </Card>
         </Section>
@@ -826,7 +826,7 @@ export default function WavePage() {
                         {t.like === false && (
                           <span
                             className="inline-flex items-center justify-center w-6 h-6 rounded-full bg-border text-muted shrink-0"
-                            title="Дизлайк — мозг учтёт в следующих докрутках"
+                            title="Дизлайк — KumaFlow Brain учтёт в следующих докрутках"
                           >
                             <ThumbsDown className="w-3.5 h-3.5" />
                           </span>

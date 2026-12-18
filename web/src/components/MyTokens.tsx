@@ -99,7 +99,7 @@ export default function MyTokens() {
             </Button>
             <button className="kuma-pill text-xs" onClick={() => setFresh(null)}>Скрыть</button>
           </div>
-          <div className="text-xs text-muted mt-1">Вставьте его в плеер (Настройки → ML → Мозг → Токен).</div>
+          <div className="text-xs text-muted mt-1">Вставьте его в плеер (Настройки → ML → KumaFlow Brain → Токен).</div>
         </Card>
       )}
 

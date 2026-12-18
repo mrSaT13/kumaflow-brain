@@ -13,7 +13,7 @@ type Probe = Awaited<ReturnType<typeof api.resolveModelProbe>>;
 
 /** Панель микромодели вариантов и CLAP+LLM комитета.
  *  Всё работает в фоне: онлайн-поиск не вызывается и не меняется. */
-export default function AliasModelCard() {
+export default function AliasModelCard({ onChanged }: { onChanged?: () => void } = {}) {
   const t = useT();
   const toast = useToast();
   const { isAdmin } = useIsAdmin();
@@ -23,6 +23,7 @@ export default function AliasModelCard() {
   const [ruleSrc, setRuleSrc] = useState("");
   const [ruleDst, setRuleDst] = useState("");
   const [busy, setBusy] = useState(false);
+  const [processing, setProcessing] = useState(false);
 
   async function run(action: () => Promise<unknown>, ok: string) {
     setBusy(true);
@@ -30,6 +31,61 @@ export default function AliasModelCard() {
       await action();
       toast(ok, "ok");
       await mutate();
+      onChanged?.();
+    } catch (e: unknown) {
+      toast(fmtErr(e), "err");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runClap() {
+    setBusy(true);
+    try {
+      const res = await api.resolveClapRun(12, true);
+      if (res.error) {
+        toast(res.error, "err");
+        return;
+      }
+      if (res.queued) {
+        toast("Разбор промахов запущен в фоне — результаты появятся ниже", "info");
+        setProcessing(true);
+        // Опрашиваем статус фоновой задачи: сам разбор может идти минуты
+        // (CLAP-индекс + LLM), поэтому HTTP-запрос больше не держим.
+        for (let i = 0; i < 90; i += 1) {
+          await new Promise((r) => setTimeout(r, 2000));
+          try {
+            const st = await api.resolveClapStatus();
+            if (!st.running) {
+              const last = (st.last || {}) as {
+                suggestions?: number; skipped?: number; agree?: number; misses?: number;
+              };
+              if (st.error) {
+                toast(`Разбор завершён с ошибкой: ${st.error}`, "err");
+              } else if (st.last) {
+                toast(
+                  `Разбор завершён: промахов ${last.misses ?? 0}, предложений ${last.suggestions ?? 0}` +
+                  `, пропущено ${last.skipped ?? 0}`,
+                  (last.suggestions ?? 0) > 0 ? "ok" : "info",
+                );
+              }
+              break;
+            }
+          } catch {
+            /* сеть моргнула — пробуем дальше */
+          }
+        }
+        setProcessing(false);
+        await mutate();
+        onChanged?.();
+      } else if (res.result) {
+        const r = res.result as { suggestions?: number; skipped?: number };
+        toast(`Пакет разобран: предложений ${r.suggestions ?? 0}, пропущено ${r.skipped ?? 0}`, "ok");
+        await mutate();
+        onChanged?.();
+      } else {
+        toast("Разбор уже идёт в фоне — подожди немного", "info");
+      }
     } catch (e: unknown) {
       toast(fmtErr(e), "err");
     } finally {
@@ -53,8 +109,9 @@ export default function AliasModelCard() {
           <Button variant="ghost" onClick={() => run(() => api.resolveModelTrain(true), t("Модель обучена"))} disabled={busy || !isAdmin}>
             <RefreshCw className="w-4 h-4" /> {t("Обучить")}
           </Button>
-          <Button variant="ghost" onClick={() => run(() => api.resolveClapRun(12, true), t("Пакет разобран"))} disabled={busy || !isAdmin}>
-            <Sparkles className="w-4 h-4" /> {t("Разобрать промахи")}
+          <Button variant="ghost" onClick={runClap} disabled={busy || processing || !isAdmin}>
+            <Sparkles className={`w-4 h-4 ${processing ? "animate-pulse" : ""}`} />{" "}
+            {processing ? "Разбираю в фоне…" : t("Разобрать промахи")}
           </Button>
         </div>
       </div>
@@ -65,7 +122,7 @@ export default function AliasModelCard() {
 
       {m && (
         <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-xs mb-4">
-          <div><span className="text-muted">{t("Подтверждено пар")}: </span>{m.confirmed_pairs}</div>
+          <div><span className="text-muted">Пар для обучения: </span>{m.confirmed_pairs}</div>
           <div><span className="text-muted">{t("Обучено на")}: </span>{m.trained_pairs}</div>
           <div><span className="text-muted">{t("Новых с обучения")}: </span>{m.new_pairs}</div>
           <div><span className="text-muted">{t("Точность holdout")}: </span>
@@ -121,6 +178,14 @@ export default function AliasModelCard() {
                   <span className="text-muted tabular-nums">{v.score.toFixed(2)}</span>
                 </div>
               ))}
+              {(probe.candidates || []).length > 0 && (
+                <div className="mt-2 text-muted">
+                  Кандидаты из библиотеки:{" "}
+                  {(probe.candidates || []).slice(0, 8).map((c) =>
+                    `${c.title || c.name}${c.sub ? ` — ${c.sub}` : ""} (${Math.round((c.score || 0) * 100)}%)`
+                  ).join(", ")}
+                </div>
+              )}
               {probe.clap_top.length > 0 && (
                 <div className="mt-2 text-muted">
                   {t("CLAP-имена")}: {probe.clap_top.map((x) => `${x.name} (${x.score.toFixed(2)})`).join(", ")}

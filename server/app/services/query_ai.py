@@ -76,6 +76,8 @@ def library_names(db, kind: str = "artist", limit: int = MAX_NAMES) -> list[str]
 
 
 def _prompt(query: str, names: list[str], kind: str) -> str:
+    from app.services.text_tools import translit_ru_en
+
     kind_ru = {
         "artist": "исполнителя",
         "track": "название трека",
@@ -84,16 +86,19 @@ def _prompt(query: str, names: list[str], kind: str) -> str:
     joined = "\n".join(f"- {name}" for name in names)
     return (
         "Ты — помощник музыкального поиска. Пользователь голосом или с ошибкой "
-        f"назвал {kind_ru}.\n"
-        f'Что он сказал: "{query}"\n'
+        f"назвал {kind_ru}. Русский ASR часто записывает английские имена "
+        "кириллицей фонетически: «скиндред» = Skindred, «джерими камп» = "
+        "Jeremy Camp. Сравнивай по звучанию, а не только по буквам.\n"
+        f'Что он сказал: "{query}" (транслит: "{translit_ru_en(query)}")\n'
         "Список названий из его библиотеки (выбирай ТОЛЬКО из него):\n"
         f"{joined}\n"
         "Верни СТРОГО JSON без markdown: "
         '{"suggestions": [{"name": "название из списка", "confidence": 0.0-1.0, '
         '"why": "почему это похоже"}]}.\n'
-        "Правила: до 3 вариантов, от лучшего к худшему; confidence — честная "
-        "уверенность; если ничего не подходит — пустой список []; не выдумывай "
-        "названий, которых нет в списке."
+        "Правила: до 3 вариантов, от лучшего к худшему; confidence >= 0.85 — "
+        "явное совпадение звучания/написания, 0.55-0.8 — разумная догадка; "
+        "если ничего не подходит — пустой список []; не выдумывай названий, "
+        "которых нет в списке."
     )
 
 
@@ -124,20 +129,34 @@ def suggest(db, query: str, *, kind: str = "artist", top_k: int = 3,
         return []
 
     data = _parse_json(answer)
+    allowed: dict[str, str] = {}
+    for nm in names:
+        allowed.setdefault(norm_key(nm), nm)
     out: list[dict[str, Any]] = []
+    seen: set[str] = set()
     for item in (data.get("suggestions") or [])[: max(1, min(5, int(top_k or 3)))]:
         if not isinstance(item, dict):
             continue
-        name = str(item.get("name") or "").strip()
+        raw_name = str(item.get("name") or "").strip()
+        # Не принимаем выдуманные имена: только реальные названия из
+        # переданного списка библиотеки (сравнение по нормализованному ключу).
+        name = allowed.get(norm_key(raw_name), "")
         if not name:
             continue
+        key = norm_key(name)
+        if key in seen:
+            continue
+        seen.add(key)
         try:
             confidence = float(item.get("confidence") or 0.0)
         except Exception:
             confidence = 0.0
+        confidence = max(0.0, min(1.0, confidence))
+        if confidence < 0.3:
+            continue
         out.append({
             "name": name,
-            "score": round(max(0.0, min(1.0, confidence)), 4),
+            "score": round(confidence, 4),
             "why": str(item.get("why") or "").strip()[:200],
             "kind": kind,
             "source": "ai",

@@ -532,7 +532,7 @@ export default function UserProfilePage() {
                 sync_sources?: { source: string; synced_at: string }[];
               };
               const SRC_RU: Record<string, string> = { mobile: "мобила", desktop: "десктоп" };
-              // Новый мозг отдаёт sync_sources (все клиенты); старый —
+              // Новый KumaFlow Brain отдаёт sync_sources (все клиенты); старый —
               // только две колонки (фолбек ниже).
               const list = (m.sync_sources ?? []).filter((s) => s?.synced_at);
               if (list.length > 0) {
@@ -542,7 +542,7 @@ export default function UserProfilePage() {
                   ))}
                 </>);
               }
-              // Back-compat: старый мозг отдаёт только synced_at (= мобила).
+              // Back-compat: старый KumaFlow Brain отдаёт только synced_at (= мобила).
               const mobAt = m.mobile_synced_at ?? m.synced_at;
               return (<>
                 {mobAt && (

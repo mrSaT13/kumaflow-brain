@@ -11,9 +11,9 @@ import { useIsAdmin } from "@/lib/useIsAdmin";
 import LocaleSelect from "@/components/LocaleSelect";
 import ThemeSelect from "@/components/ThemeSelect";
 
-/** Вкладка «Сервер» (раньше «О программе»): версия мозга, что нового,
+/** Вкладка «Сервер» (раньше «О программе»): версия KumaFlow Brain, что нового,
  *  проверка обновлений, язык сервера и тема оформления.
- *  Проверка — POST /api/updates/check (мозг сверяется с GitHub сам,
+ *  Проверка — POST /api/updates/check (KumaFlow Brain сверяется с GitHub сам,
  *  о новой версии пишет в колокольчик; повторных спам-уведомлений нет).
  *  Чейнджлог берётся с GitHub raw (как и версия), локальный файл — фолбек. */
 export default function About() {
@@ -72,7 +72,7 @@ export default function About() {
           )}
         </div>
         <div className="text-xs text-muted mb-3">
-          {t("Мозг проверяет обновления сам раз в день (крон check_updates) и пишет в колокольчик. Кнопка — та же проверка, но сразу.")}
+          {t("KumaFlow Brain проверяет обновления сам раз в день (крон check_updates) и пишет в колокольчик. Кнопка — та же проверка, но сразу.")}
         </div>
         <Button onClick={onCheck} disabled={busy}>
           <RefreshCw className="w-4 h-4" /> {busy ? t("Проверяю…") : t("Проверить обновления")}

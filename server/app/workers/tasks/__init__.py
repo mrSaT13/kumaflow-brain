@@ -2434,6 +2434,12 @@ def yandex_enrich(*args, **kwargs):
 
 CLAP_TEXT_CHUNK = 10000
 CLAP_AUDIO_CHUNK = 200
+# Аудио-эмбеддинг: трек, который не скачался/не закодировался, после
+# нескольких попыток уходит в карантин на сутки — иначе недоступный в
+# Navidrome id (code 70) вечно стоит в начале каждой пачки и каждая задача
+# навсегда остаётся «частично».
+CLAP_AUDIO_MAX_FAIL_ATTEMPTS = 3
+CLAP_AUDIO_FAIL_RETRY_HOURS = 24
 SONAR_CHUNK = 500
 # После стольких неудачных попыток трек больше не берём в пачки Сонара
 # (битый файл/недоступный источник не должен крутиться вечно).
@@ -2558,20 +2564,41 @@ def clap_embed_audio(*args, **kwargs):
         limit = _chunk_limit(kwargs, CLAP_AUDIO_CHUNK)
         with session_scope() as db:
             run = db.get(ScanRun, run_id) if run_id else None
+            try:
+                from app.db.models import ClapAudioFailure as _CAF
+                _CAF.__table__.create(bind=db.get_bind(), checkfirst=True)
+            except Exception:
+                _CAF = None
+            fail_cutoff = datetime.utcnow() - timedelta(hours=CLAP_AUDIO_FAIL_RETRY_HOURS)
+            blocked_q = None
+            if _CAF is not None:
+                blocked_q = db.query(_CAF.track_id).filter(
+                    _CAF.attempts >= CLAP_AUDIO_MAX_FAIL_ATTEMPTS,
+                    _CAF.last_failed_at >= fail_cutoff,
+                ).subquery()
             total = db.query(Track).filter(_music_only(Track)).count()
             have = db.query(TrackEmbedding.track_id).filter(
                 TrackEmbedding.model == "clap_audio").subquery()
             missing_q = db.query(Track).filter(~Track.id.in_(db.query(have.c.track_id))).filter(_music_only(Track))
+            if blocked_q is not None:
+                missing_q = missing_q.filter(~Track.id.in_(db.query(blocked_q.c.track_id)))
             missing_before = missing_q.count()
-            done_base = max(0, total - missing_before)
+            blocked_before = 0
+            if blocked_q is not None:
+                blocked_before = (db.query(Track)
+                                  .filter(_music_only(Track),
+                                          Track.id.in_(db.query(blocked_q.c.track_id)))
+                                  .count())
+            done_base = max(0, total - missing_before - blocked_before)
             ordered = missing_q.order_by(Track.id)
             chunk = ordered.limit(limit).all() if limit > 0 else ordered.all()
             if run:
                 run.total_items = total
                 run.processed_items = done_base
             _append_log(run_id, "info",
-                        f"Audio-emb: без эмбеддингов {missing_before}/{total}, "
-                        f"пачка {len(chunk)} (готово {done_base}, CPU, 1 поток)")
+                        f"Audio-emb: без эмбеддингов {missing_before}/{total}"
+                        + (f" (в карантине {blocked_before})" if blocked_before else "")
+                        + f", пачка {len(chunk)} (готово {done_base}, CPU, 1 поток)")
             try:
                 cfg = get_media_server_config(db)
             except Exception:
@@ -2627,6 +2654,13 @@ def clap_embed_audio(*args, **kwargs):
                                                   dim=len(vec),
                                                   vector=_np.array(vec, dtype=_np.float32).tobytes()))
                             ok += 1
+                        try:
+                            from app.db.models import ClapAudioFailure as _CAF
+                            fr = db.get(_CAF, str(t.id))
+                            if fr is not None:
+                                db.delete(fr)
+                        except Exception:
+                            pass
                     streak = 0
                 else:
                     fail += 1
@@ -2636,6 +2670,22 @@ def clap_embed_audio(*args, **kwargs):
                 err = f"{type(e).__name__}: {e}"
                 logger.warning("audio-emb skip {}: {}", t.id, e)
             if err:
+                # Учитываем попытку: после N трек уходит в карантин, чтобы
+                # битый/отсутствующий в Navidrome id не крутился вечно.
+                try:
+                    from app.db.models import ClapAudioFailure as _CAF
+                    with session_scope() as db:
+                        fr = db.get(_CAF, str(t.id))
+                        if fr is None:
+                            db.add(_CAF(track_id=str(t.id), attempts=1,
+                                        last_error=err[:1000],
+                                        last_failed_at=datetime.utcnow()))
+                        else:
+                            fr.attempts = int(fr.attempts or 0) + 1
+                            fr.last_error = err[:1000]
+                            fr.last_failed_at = datetime.utcnow()
+                except Exception as fe:
+                    logger.warning("clap_audio failure record failed: {}", fe)
                 # streak считает только ПОДРЯД идентичные ошибки: сломанная
                 # модель/декодер повторяет текст5 раз подряд (abort), а 5
                 # разных битых файлов подряд — не повод ронять весь бэкфилл.
@@ -2658,11 +2708,25 @@ def clap_embed_audio(*args, **kwargs):
                             f"Audio-emb {done_base + idx + 1}/{total} ok:{ok} fail:{fail}")
         with session_scope() as db:
             run = db.get(ScanRun, run_id) if run_id else None
-            if run:
-                run.processed_items = done_base + len(chunk)
             have2 = db.query(TrackEmbedding.track_id).filter(
                 TrackEmbedding.model == "clap_audio").subquery()
-            remaining = db.query(Track).filter(~Track.id.in_(db.query(have2.c.track_id))).filter(_music_only(Track)).count()
+            missing_all = (db.query(Track)
+                           .filter(~Track.id.in_(db.query(have2.c.track_id)))
+                           .filter(_music_only(Track)))
+            blocked_now = 0
+            try:
+                from app.db.models import ClapAudioFailure as _CAF2
+                fail_cutoff2 = datetime.utcnow() - timedelta(hours=CLAP_AUDIO_FAIL_RETRY_HOURS)
+                blocked2 = db.query(_CAF2.track_id).filter(
+                    _CAF2.attempts >= CLAP_AUDIO_MAX_FAIL_ATTEMPTS,
+                    _CAF2.last_failed_at >= fail_cutoff2,
+                ).subquery()
+                remaining = missing_all.filter(~Track.id.in_(db.query(blocked2.c.track_id))).count()
+                blocked_now = missing_all.filter(Track.id.in_(db.query(blocked2.c.track_id))).count()
+            except Exception:
+                remaining = missing_all.count()
+            if run:
+                run.processed_items = max(0, total - remaining)
         if abort_reason:
             status, err_msg = "failure", abort_reason
         elif stopped:
@@ -2683,6 +2747,7 @@ def clap_embed_audio(*args, **kwargs):
         _append_log(run_id, "info",
                     f"Audio-emb пачка готова ok:{ok}/{len(chunk)} fail:{fail} skip:{skipped}, "
                     f"осталось без эмбеддингов: {remaining}/{total}"
+                    + (f" · в карантине: {blocked_now}" if blocked_now else "")
                     + (f" · ошибка: {last_err[:200]}" if last_err and status != "success" else ""))
         _finish_run(run_id, status, err_msg)
         if status in ("success", "partial") and not stopped and remaining > 0 and remaining < missing_before and ok > 0:
@@ -2690,10 +2755,11 @@ def clap_embed_audio(*args, **kwargs):
 
             _sruns.chain_run(run_id, "clap_audio", clap_embed_audio,
                              job_timeout=7200, kwargs={"limit": limit},
-                             remaining=remaining)
+                             remaining=remaining, total=total)
         return {"status": status, "ok": ok, "failed": fail,
                 "skipped": skipped, "total": len(chunk),
-                "remaining": remaining, "error": err_msg}
+                "remaining": remaining, "blocked": blocked_now,
+                "error": err_msg}
     except Exception as e:  # noqa: BLE001
         logger.exception("clap_embed_audio failed: {}", e)
         if run_id:
@@ -3463,7 +3529,7 @@ def auto_tune(*args, **kwargs):
                     return {"status": "success", "users": 0, "tuned": 0,
                             "note": msg}
                 res = _at.tune_user(db, str(u.id))
-                summary = (f"Авто-мозг ({u.username}): "
+                summary = (f"Авто-настройка KumaFlow Brain ({u.username}): "
                            f"{'настроено' if res.get('tuned') else 'без изменений'}"
                            f"{' — ' + res['skip'] if res.get('skip') else ''}"
                            f"{' — ' + '; '.join(res.get('reasons') or []) if res.get('reasons') else ''}")
@@ -3472,7 +3538,7 @@ def auto_tune(*args, **kwargs):
                        "results": [res]}
             else:
                 out = {"status": "success", **_at.tune_all(db)}
-                summary = (f"Авто-мозг: настроено {out.get('tuned')} "
+                summary = (f"Авто-настройка KumaFlow Brain: настроено {out.get('tuned')} "
                            f"из {out.get('users')} (пользователей)")
         if run_id:
             with session_scope() as db:
@@ -3492,7 +3558,7 @@ def auto_tune(*args, **kwargs):
             from app.services import notify as _notify
 
             with session_scope() as db:
-                _notify.notify(db, "success", "Авто-мозг волны",
+                _notify.notify(db, "success", "Авто-настройка волны (KumaFlow Brain)",
                                summary, link="/settings")
                 _notify.prune(db)
         except Exception:

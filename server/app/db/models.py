@@ -970,6 +970,39 @@ class QueryMiss(Base):
     )
 
 
+class QueryLog(Base):
+    """Журнал всех запросов «спасателя»: и удачных, и промахов.
+
+    Удачные запросы раньше терялись: мозг учился только на промахах и
+    подтверждениях, а «скиндред» → Skindred, сработавший с первого раза,
+    нигде не оставался. Теперь каждый запрос виден в вебе, а уверенный
+    ответ дополнительно закрепляется алиасом (и попадает в обучение
+    микромодели). Новая таблица — create_all создаёт сам.
+    """
+
+    __tablename__ = "query_logs"
+
+    id: Mapped[str] = mapped_column(UUIDCol(), primary_key=True, default=_uuid)
+    user_id: Mapped[Optional[str]] = mapped_column(
+        ForeignKey("media_users.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    query: Mapped[str] = mapped_column(String(512), nullable=False)
+    norm: Mapped[str] = mapped_column(String(256), nullable=False, index=True)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False, default="artist")
+    source: Mapped[str] = mapped_column(String(16), nullable=False, default="voice")
+    # hit_library | hit_alias | learned | miss
+    outcome: Mapped[str] = mapped_column(String(16), nullable=False, default="miss", index=True)
+    target_name: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    target_external_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    score: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    confident: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+
+    __table_args__ = (
+        Index("ix_query_log_created", "created_at"),
+    )
+
+
 class YearSummary(Base):
     """Итоги года по пользователю: цифры + (если есть LLM) красивая история.
 
@@ -1029,6 +1062,26 @@ class SonarFailure(Base):
     """
 
     __tablename__ = "sonar_failures"
+
+    track_id: Mapped[str] = mapped_column(
+        ForeignKey("tracks.id", ondelete="CASCADE"), primary_key=True
+    )
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    last_failed_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class ClapAudioFailure(Base):
+    """Трек, который не удалось закодировать CLAP-аудио.
+
+    Аналог SonarFailure: недоступный в Navidrome трек (code 70) или битый
+    файл не должен навсегда крутиться в начале каждой пачки и вечно
+    оставлять задачи «частично». После нескольких попыток трек уходит
+    в карантин (повтор через сутки), а пачка идёт дальше. Успешный
+    эмбеддинг запись удаляет. Новая таблица — create_all создаёт сам.
+    """
+
+    __tablename__ = "clap_audio_failures"
 
     track_id: Mapped[str] = mapped_column(
         ForeignKey("tracks.id", ondelete="CASCADE"), primary_key=True

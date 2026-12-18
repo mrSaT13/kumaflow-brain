@@ -92,11 +92,17 @@ async def resolve_query(payload: dict, request: Request, db: Session = Depends(g
     confident = is_confident(res)
     res["confident"] = confident
 
-    # Промах — сырьё для самообучения: мозг сам попробует догадаться позже.
-    if not confident and learn:
-        try:
+    # Журналируем ЛЮБОЙ запрос: удачный тоже нужен (иначе «скиндред» →
+    # Skindred терялся и микромодель не училась). Уверенный ответ с другим
+    # написанием закрепляется алиасом; промах — сырьё для самообучения.
+    try:
+        _ql.note_hit(db, q, res, user_id=uid, kind=kind, source=source)
+        if not confident and learn:
             _ql.note_miss(db, q, user_id=uid, kind=kind, source=source)
-            db.commit()
+        db.commit()
+    except Exception:
+        try:
+            db.rollback()
         except Exception:
             pass
     return res
@@ -151,7 +157,12 @@ def resolve_suggest(payload: dict, request: Request, db: Session = Depends(get_d
 def resolve_suggestions(request: Request, db: Session = Depends(get_db),
                         user_id: str | None = None, limit: int = 50,
                         status: str = "open"):
-    """Предложения ИИ, ждущие твоего решения."""
+    """Предложения ИИ, ждущие твоего решения.
+
+    Старые мусорные записи (confidence=0, когда модель промолчала, а в имя
+    подставлялся случайный CLAP-сосед) отфильтровываются: показываем только
+    варианты с осмысленной уверенностью.
+    """
     from app.db.models import AiSuggestion
 
     uid = _owner(request, user_id)
@@ -162,17 +173,32 @@ def resolve_suggestions(request: Request, db: Session = Depends(get_db),
         if status and status != "all":
             q = q.filter(AiSuggestion.status == status)
         rows = (q.order_by(AiSuggestion.created_at.desc())
-               .limit(max(1, min(200, int(limit or 50)))).all())
+               .limit(max(1, min(400, int(limit or 50) * 4))).all())
     except Exception as e:
         return {"ok": False, "error": str(e)[:200], "suggestions": []}
-    return {"ok": True, "suggestions": [{
-        "id": r.id,
-        "query": r.query,
-        "kind": r.kind,
-        "suggestions": r.suggestions or [],
-        "status": r.status,
-        "created_at": r.created_at.isoformat() if r.created_at else None,
-    } for r in rows]}
+    out = []
+    for r in rows:
+        sugs = []
+        for s in (r.suggestions or []):
+            try:
+                if float(s.get("score") or 0.0) < 0.55 or not str(s.get("name") or "").strip():
+                    continue
+            except Exception:
+                continue
+            sugs.append(s)
+        if not sugs:
+            continue
+        out.append({
+            "id": r.id,
+            "query": r.query,
+            "kind": r.kind,
+            "suggestions": sugs,
+            "status": r.status,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        })
+        if len(out) >= max(1, min(200, int(limit or 50))):
+            break
+    return {"ok": True, "suggestions": out}
 
 
 @router.post("/decide")
@@ -230,7 +256,7 @@ def resolve_decide(payload: dict, request: Request, db: Session = Depends(get_db
 
 @router.get("/aliases")
 def resolve_aliases(request: Request, db: Session = Depends(get_db),
-                    user_id: str | None = None, limit: int = 100):
+                    user_id: str | None = None, limit: int = 1000):
     """Что мозг уже выучил (для UI/отладки)."""
     from app.services.query_learning import list_aliases
 
@@ -271,12 +297,25 @@ def resolve_import(payload: dict, request: Request, db: Session = Depends(get_db
 
 @router.get("/misses")
 def resolve_misses(request: Request, db: Session = Depends(get_db),
-                   user_id: str | None = None, limit: int = 50):
+                   user_id: str | None = None, limit: int = 500):
     """Нерасшифрованные промахи — видно, где мозг спотыкается."""
     from app.services.query_learning import open_misses
 
     uid = _owner(request, user_id)
     return {"ok": True, "misses": open_misses(db, limit=limit)}
+
+
+@router.get("/history")
+def resolve_history(request: Request, db: Session = Depends(get_db),
+                    user_id: str | None = None, limit: int = 100,
+                    offset: int = 0, only_hits: bool = False):
+    """Журнал запросов: удачные (включая голосовые) и промахи."""
+    from app.services.query_learning import list_history
+
+    uid = _owner(request, user_id)
+    data = list_history(db, user_id=uid, limit=limit, offset=offset,
+                        only_hits=only_hits)
+    return {"ok": True, **data}
 
 
 # --- CLAP + микромодель вариантов (только фон, онлайн-поиск не трогаем) ---
@@ -340,8 +379,43 @@ def model_enabled(payload: dict, db: Session = Depends(get_db)):
 
 @router.post("/clap/run", dependencies=[Depends(require_admin)])
 def clap_run(payload: dict | None = None, db: Session = Depends(get_db)):
-    """Один пакет разбора промахов CLAP+LLM вручную (тот же, что крон)."""
+    """Поставить пакет разбора промахов CLAP+LLM в фон.
+
+    Раньше эндпоинт делал всю работу синхронно (обучение + CLAP-индекс на
+    сотни имён + LLM) и не влезал в 30-секундный таймаут веба. Теперь
+    отвечаем сразу, а прогресс/результат отдаёт GET /clap/status.
+    """
     from app.services import query_clap
 
-    return query_clap.run(db, limit=int((payload or {}).get("limit") or 12),
-                          do_train=bool((payload or {}).get("train", True)))
+    body = payload or {}
+    limit = int(body.get("limit") or 12)
+    do_train = bool(body.get("train", True))
+    st = query_clap.run_state()
+    if st.get("running"):
+        return {"ok": True, "queued": False, "running": True,
+                "job_id": None, "state": st}
+    try:
+        from app.services.queue import enqueue_light
+        from app.workers.tasks import query_clap_job
+
+        job_id = enqueue_light(query_clap_job, limit=limit, train=do_train,
+                               job_timeout=1800)
+        return {"ok": True, "queued": True, "running": False,
+                "job_id": job_id}
+    except Exception as e:  # noqa: BLE001
+        # Очередь недоступна (например, в тестах/без Redis) — считаем сразу.
+        try:
+            out = query_clap.run(db, limit=limit, do_train=do_train)
+            return {"ok": True, "queued": False, "running": False,
+                    "job_id": None, "result": out}
+        except Exception as e2:  # noqa: BLE001
+            return {"ok": False, "error": f"{e}; {e2}"[:400]}
+
+
+@router.get("/clap/status")
+def clap_status():
+    """Статус фонового разбора промахов (для опроса из веба)."""
+    from app.services import query_clap
+
+    st = query_clap.run_state()
+    return {"ok": True, **st}

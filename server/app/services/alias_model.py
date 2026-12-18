@@ -25,9 +25,12 @@ logger = get_logger("alias_model")
 MODEL_KEY = "alias_model"
 SOURCES = ("alias", "table", "model")
 DEFAULT_WEIGHTS = {"alias": 0.45, "table": 0.35, "model": 0.20}
-# Переобучение только при накоплении новых подтверждённых пар и не чаще суток.
+# Переобучение только при накоплении новых пар и не чаще суток.
 MIN_NEW_PAIRS = 20
 RETRAIN_EVERY_HOURS = 24
+# Минимум пар, чтобы вообще пробовать обучение (раньше было 8, и при 7
+# подтверждённых парах кнопка «Обучить» молча ничего не делала).
+MIN_TRAIN_PAIRS = 4
 MAX_BEAM = 32
 MAX_EDITS = 2
 
@@ -104,17 +107,29 @@ def _learn_pair(model: dict[str, Any], src: str, dst: str) -> None:
 
 
 def _confirmed_pairs(db) -> list[tuple[str, str, Any]]:
+    """Все пары «как услышали → как правильно» для обучения.
+
+    Берём не только ручные подтверждения: авто-алиасы (из удачных голосовых
+    запросов) и вывод из поведения — тоже размеченные примеры. Раньше
+    фильтр source == 'confirmed' оставлял модель без данных, хотя алиасы
+    уже копились. Дубликаты схлопываем по паре, оставляя самый ранний.
+    """
     from app.db.models import QueryAlias
 
     rows = (db.query(QueryAlias)
-            .filter(QueryAlias.source == "confirmed")
             .order_by(QueryAlias.created_at.asc()).all())
-    out = []
+    out: list[tuple[str, str, Any]] = []
+    seen: set[tuple[str, str]] = set()
     for r in rows:
         src = translit_ru_en(norm_key(r.alias))
         dst = translit_ru_en(norm_key(r.target_name))
-        if src and dst:
-            out.append((src, dst, r.created_at))
+        if not src or not dst:
+            continue
+        key = (src, dst)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((src, dst, r.created_at))
     return out
 
 
@@ -201,7 +216,8 @@ def train(db, *, force: bool = False) -> dict[str, Any]:
             since = dt.fromisoformat(trained_at)
         except Exception:
             since = None
-    new_count = sum(1 for _, _, when in pairs if since and when and when > since)
+    new_count = sum(1 for _, _, when in pairs
+                    if (since is None and when) or (since and when and when > since))
     age_h = 999.0
     if trained_at:
         try:
@@ -212,8 +228,9 @@ def train(db, *, force: bool = False) -> dict[str, Any]:
         return {"ok": True, "skipped": True, "new_pairs": new_count,
                 "trained_pairs": model.get("trained_pairs", 0)}
 
-    if len(pairs) < 8:
-        return {"ok": False, "error": "мало подтверждённых алиасов (нужно ≥8)",
+    if len(pairs) < MIN_TRAIN_PAIRS:
+        return {"ok": False,
+                "error": f"мало пар для обучения (нужно ≥{MIN_TRAIN_PAIRS}, есть {len(pairs)})",
                 "pairs": len(pairs)}
 
     split = max(1, int(len(pairs) * 0.8))
@@ -269,11 +286,20 @@ def state(db) -> dict[str, Any]:
             since = dt.fromisoformat(str(m["trained_at"]))
         except Exception:
             pass
-    new_count = sum(1 for _, _, when in pairs if since and when and when > since)
+    new_count = sum(1 for _, _, when in pairs
+                    if (since is None and when) or (since and when and when > since))
+    try:
+        from app.db.models import QueryAlias
+
+        manual_pairs = int(db.query(QueryAlias).filter(
+            QueryAlias.source == "confirmed").count())
+    except Exception:
+        manual_pairs = 0
     return {
         "ok": True, "enabled": bool(m.get("enabled")),
         "trained_at": m.get("trained_at"), "trained_pairs": m.get("trained_pairs", 0),
-        "confirmed_pairs": len(pairs), "new_pairs": new_count,
+        "confirmed_pairs": len(pairs), "manual_pairs": manual_pairs,
+        "new_pairs": new_count,
         "weights": m.get("weights") or DEFAULT_WEIGHTS,
         "metrics": m.get("metrics") or {}, "wins": m.get("wins") or {},
         "rules": {

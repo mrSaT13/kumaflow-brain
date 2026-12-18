@@ -8,7 +8,7 @@ import { useToast, fmtErr } from "@/components/toasts";
 import { api, getBrowserToken, setBrowserToken, type ApiToken } from "@/lib/api";
 import { fmtDate } from "@/lib/format";
 
-/** Вкладка «Токены»: per-user API-токены плеер <-> мозг, без compose. */
+/** Вкладка «Токены»: per-user API-токены плеер <-> KumaFlow Brain, без compose. */
 export default function ApiTokens() {
   const { data: meta } = useSWR("/api/settings/tokens/meta", () => api.tokensMeta());
   const { data: users } = useSWR("/api/users", () => api.listUsers());
@@ -113,7 +113,7 @@ export default function ApiTokens() {
       <Card>
         <div className="flex items-center gap-2 flex-wrap text-sm">
           <KeyRound className="w-4 h-4" />
-          <span className="font-medium">Доступ плеера к мозгу</span>
+          <span className="font-medium">Доступ плеера к KumaFlow Brain</span>
           {meta?.env_token_configured && <Badge tone="warn">env-токен задан (legacy, полный доступ)</Badge>}
           <Badge tone={(meta?.count ?? 0) > 0 ? "ok" : "default"}>
             {(meta?.count ?? 0) > 0 ? `токенов: ${meta?.count}` : "без токенов — открытая LAN"}
@@ -121,7 +121,7 @@ export default function ApiTokens() {
         </div>
         <div className="text-xs text-muted mt-2">
           Пока токенов нет — всё работает как раньше по локальной сети. Создайте токен для каждого устройства:
-          вставьте его в плеер (Настройки → ML → Мозг → Токен). Токен при потере просто удалите и создайте новый —
+          вставьте его в плеер (Настройки → ML → KumaFlow Brain → Токен). Токен при потере просто удалите и создайте новый —
           в compose лезть не нужно.
         </div>
         <div className="flex items-center gap-2 mt-3 flex-wrap">

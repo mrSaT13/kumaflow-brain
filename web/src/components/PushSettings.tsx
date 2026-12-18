@@ -82,7 +82,7 @@ export default function PushSettings() {
       if (!r.ok) throw new Error(r.error || "не сохранилось");
       setServiceAccount("");
       await mutate();
-      setResult("Сохранено. Сервисный ключ зашифрован в мозге.");
+      setResult("Сохранено. Сервисный ключ зашифрован в KumaFlow Brain.");
     } catch (e) {
       setResult(`Ошибка: ${String(e)}`);
     } finally {
@@ -166,7 +166,7 @@ export default function PushSettings() {
                 key === "year"
                   ? "Открывает нативные «Итоги года»"
                   : key === "playlists"
-                    ? "Готовые плейлисты мозга"
+                    ? "Готовые плейлисты KumaFlow Brain"
                     : key === "system"
                       ? "Сканы, ошибки, обновления"
                       : undefined

@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.db import get_db, models
@@ -74,9 +74,39 @@ def list_tracks(
         query = query.filter(Track.external_id.like("demo-%"))
     if q:
         like = f"%{q.lower()}%"
-        query = query.filter(
-            (Track.title.ilike(like)) | (Track.artist_name.ilike(like)) | (Track.album_name.ilike(like))
-        )
+        conds = [Track.title.ilike(like), Track.artist_name.ilike(like),
+                 Track.album_name.ilike(like)]
+        # Выученные алиасы работают и в обычном поиске: сказал/набрал
+        # «скиндред» — находим Skindred, даже если клиент не зовёт /resolve.
+        try:
+            from app.db.models import QueryAlias
+            from app.services.query_resolver import ALIAS_FUZZY_MIN, score_pair
+            from app.services.text_tools import norm_key
+
+            qk = norm_key(q)
+            extra: list[str] = []
+            for alias, target in db.query(QueryAlias.alias, QueryAlias.target_name).all():
+                if not target:
+                    continue
+                if norm_key(alias) == qk:
+                    extra.append(str(target))
+                    continue
+                try:
+                    sc, _ = score_pair(q, alias)
+                except Exception:
+                    sc = 0.0
+                if sc >= ALIAS_FUZZY_MIN:
+                    extra.append(str(target))
+            for nm in dict.fromkeys(extra):
+                pat = f"%{nm.lower()}%"
+                conds.extend([
+                    Track.title.ilike(pat),
+                    Track.artist_name.ilike(pat),
+                    Track.album_name.ilike(pat),
+                ])
+        except Exception:
+            pass
+        query = query.filter(or_(*conds))
     if genre:
         query = query.filter(Track.genre == genre)
     if artist:

@@ -107,7 +107,7 @@ def check_and_notify(db) -> dict[str, Any]:
             if seen != str(res["latest"]):
                 _notify.notify(
                     db, "info",
-                    f"Доступно обновление мозга: {res['latest']}",
+                    f"Доступно обновление KumaFlow Brain: {res['latest']}",
                     f"Сейчас стоит {res['current']}. "
                     f"Что нового — Настройки → О программе.",
                     link="/settings",

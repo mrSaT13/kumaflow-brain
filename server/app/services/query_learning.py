@@ -27,7 +27,7 @@ from typing import Any
 from app.core.logging import get_logger
 from app.core.time import utcnow
 from app.services.text_tools import norm_key
-from app.services.query_resolver import GOOD_ENOUGH, resolve, score_pair
+from app.services.query_resolver import ALIAS_FUZZY_MIN, GOOD_ENOUGH, resolve, score_pair
 
 logger = get_logger("query_learning")
 
@@ -252,6 +252,114 @@ def learn_from_behavior(db, window_min: int = BEHAVIOR_WINDOW_MIN) -> dict[str, 
     return stats
 
 
+def note_hit(db, query: str, result: dict[str, Any], *, user_id: str | None = None,
+             kind: str = "artist", source: str = "voice") -> str:
+    """Запомнить удачный запрос (и, если нужно, закрепить его алиасом).
+
+    Раньше удачные голосовые запросы терялись: в журнал попадали только
+    промахи. Из-за этого «скиндред» → Skindred, сработавший с первого раза,
+    не видел ни веб, ни микромодель. Теперь каждый запрос пишется в
+    query_logs, а уверенный ответ с другим написанием сразу становится
+    алиасом (source='auto') и попадает в обучение.
+    """
+    key = norm_key(query)
+    best = (result or {}).get("best") or {}
+    try:
+        score = float(best.get("score") or 0.0)
+    except Exception:
+        score = 0.0
+    confident = bool(best) and score >= GOOD_ENOUGH
+    target = ""
+    outcome = "miss"
+    target_id = ""
+    best_kind = str(best.get("kind") or kind or "artist")
+    if confident:
+        target = str(best.get("title") or best.get("name") or "").strip()
+        target_id = str(best.get("external_id") or "")
+        if best.get("source") == "alias":
+            outcome = "hit_alias"
+            try:
+                from app.db.models import QueryAlias
+
+                q = db.query(QueryAlias).filter(QueryAlias.target_name == target)
+                if user_id:
+                    q = q.filter((QueryAlias.user_id == user_id)
+                                 | (QueryAlias.user_id.is_(None)))
+                rows = q.all()
+                row = None
+                for cand in rows:
+                    if norm_key(cand.alias) == key:
+                        row = cand
+                        break
+                if row is None:
+                    for cand in rows:
+                        sc, _ = score_pair(query, cand.alias)
+                        if sc >= ALIAS_FUZZY_MIN:
+                            row = cand
+                            break
+                if row is not None:
+                    row.hits = int(row.hits or 0) + 1
+                    row.updated_at = utcnow()
+            except Exception as e:
+                logger.warning("не удалось обновить hits алиаса {!r}: {}", query, e)
+        else:
+            outcome = "hit_library"
+            if target and key and key != norm_key(target):
+                if _upsert_alias(db, query, target, user_id=user_id,
+                                 kind=best_kind, external_id=target_id or None,
+                                 score=score, source="auto"):
+                    outcome = "learned"
+    try:
+        from app.db.models import QueryLog
+
+        db.add(QueryLog(
+            user_id=user_id or None,
+            query=(query or "")[:512],
+            norm=(key or "")[:256],
+            kind=(best_kind if confident else (kind or "artist"))[:16],
+            source=(source or "voice")[:16],
+            outcome=outcome,
+            target_name=(target or None),
+            target_external_id=(target_id or None),
+            score=score,
+            confident=confident,
+        ))
+        db.flush()
+    except Exception as e:
+        logger.warning("не удалось записать журнал запроса {!r}: {}", query, e)
+    return outcome
+
+
+def list_history(db, user_id: str | None = None, limit: int = 100,
+                 offset: int = 0, only_hits: bool = False) -> dict[str, Any]:
+    """Журнал запросов «спасателя»: удачные и промахи, с пагинацией."""
+    try:
+        from app.db.models import QueryLog
+
+        q = db.query(QueryLog)
+        if user_id:
+            q = q.filter((QueryLog.user_id == user_id) | (QueryLog.user_id.is_(None)))
+        if only_hits:
+            q = q.filter(QueryLog.confident.is_(True))
+        total = q.count()
+        rows = (q.order_by(QueryLog.created_at.desc())
+                .offset(max(0, int(offset or 0)))
+                .limit(max(1, min(500, int(limit or 100)))).all())
+        return {"total": total, "items": [{
+            "query": r.query,
+            "target": r.target_name or "",
+            "kind": r.kind,
+            "source": r.source,
+            "outcome": r.outcome,
+            "score": round(float(r.score or 0.0), 3),
+            "confident": bool(r.confident),
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        } for r in rows]}
+    except Exception as e:
+        logger.warning("не удалось прочитать журнал запросов: {}", e)
+        return {"total": 0, "items": []}
+
+
 def delete_alias(db, alias: str, *, user_id: str | None = None,
                  kind: str = "artist") -> bool:
     """Забыть соответствие (юзер решил, что мозг понял неверно)."""
@@ -326,23 +434,60 @@ def import_aliases(db, text: str, *, user_id: str | None = None,
 
 
 def list_aliases(db, user_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
-    """Список выученных соответствий (для UI и отладки)."""
+    """Список выученных соответствий (для UI и отладки).
+
+    scope: shared (общий алиас, user_id IS NULL) / personal (личный).
+    is_new: добавлен после последнего обучения микромодели — в вебе
+    список делится на «общие» и «новые», чтобы не листать простыню.
+    """
     try:
         from app.db.models import QueryAlias
+
+        trained_at = None
+        try:
+            from app.services import alias_model
+
+            trained_at = alias_model.get_model(db).get("trained_at")
+        except Exception:
+            trained_at = None
+        trained_dt = None
+        if trained_at:
+            try:
+                from datetime import datetime as _dt
+
+                trained_dt = _dt.fromisoformat(str(trained_at))
+            except Exception:
+                trained_dt = None
 
         q = db.query(QueryAlias)
         if user_id:
             q = q.filter((QueryAlias.user_id == user_id) | (QueryAlias.user_id.is_(None)))
         rows = q.order_by(QueryAlias.updated_at.desc()).limit(max(1, min(1000, int(limit or 100)))).all()
-        return [{
-            "alias": r.alias,
-            "target": r.target_name,
-            "kind": r.kind,
-            "source": r.source,
-            "score": round(float(r.score or 0.0), 3),
-            "hits": r.hits,
-            "created_at": r.created_at.isoformat() if r.created_at else None,
-        } for r in rows]
+        out = []
+        for r in rows:
+            created = r.created_at
+            is_new = False
+            if created is not None:
+                try:
+                    if trained_dt is None:
+                        is_new = True
+                    else:
+                        is_new = created.replace(tzinfo=None) > trained_dt.replace(tzinfo=None)
+                except Exception:
+                    is_new = False
+            out.append({
+                "alias": r.alias,
+                "target": r.target_name,
+                "kind": r.kind,
+                "source": r.source,
+                "scope": "shared" if r.user_id is None else "personal",
+                "is_new": is_new,
+                "score": round(float(r.score or 0.0), 3),
+                "hits": r.hits,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+                "updated_at": r.updated_at.isoformat() if r.updated_at else None,
+            })
+        return out
     except Exception as e:
         logger.warning("не удалось прочитать список алиасов: {}", e)
         return []

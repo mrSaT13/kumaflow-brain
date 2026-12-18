@@ -13,7 +13,7 @@ type WaveTrack = {
   cover_art_id?: string | null;
 };
 
-/** Пробник «живой волны клиента»: очередь живёт тут, мозг докладывает next-N. */
+/** Пробник «живой волны клиента»: очередь живёт тут, KumaFlow Brain докладывает next-N. */
 export default function LiveWave({ userId }: { userId: string }) {
   const [queue, setQueue] = useState<WaveTrack[]>([]);
   const [seeds, setSeeds] = useState<string[]>([]);
@@ -89,7 +89,7 @@ export default function LiveWave({ userId }: { userId: string }) {
             </span>
           )}
           {queue.length === 0
-            ? "Пусто — нажми «Запустить», мозг подберёт первые 10 от сидов вкуса."
+            ? "Пусто — нажми «Запустить», KumaFlow Brain подберёт первые 10 от сидов вкуса."
             : `Играет ${Math.min(playingIdx + 1, queue.length)} из ${queue.length}`}
         </span>
         <span className="flex-1" />

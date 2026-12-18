@@ -1266,11 +1266,14 @@ export const api = {
       { method: "POST", body: JSON.stringify({ code }) },
     ),
 
-  // --- «Спасатель запроса»: как мозг чинит голосовые запросы ---
+  // --- «Спасатель запроса»: как KumaFlow Brain чинит голосовые запросы ---
   resolveAliases: () =>
-    http<{ ok: boolean; aliases: ResolveAlias[] }>(`/api/resolve/aliases`),
+    http<{ ok: boolean; aliases: ResolveAlias[] }>(`/api/resolve/aliases?limit=1000`),
   resolveMisses: () =>
-    http<{ ok: boolean; misses: ResolveMiss[] }>(`/api/resolve/misses`),
+    http<{ ok: boolean; misses: ResolveMiss[] }>(`/api/resolve/misses?limit=500`),
+  resolveHistory: (limit = 100, offset = 0, onlyHits = false) =>
+    http<{ ok: boolean; total: number; items: ResolveHistoryItem[] }>(
+      `/api/resolve/history?limit=${limit}&offset=${offset}${onlyHits ? "&only_hits=true" : ""}`),
   resolveConfirm: (q: string, name: string, kind = "artist") =>
     http<{ ok: boolean; alias: string; target: string; source: string }>(
       `/api/resolve/confirm`, { method: "POST", body: JSON.stringify({ q, name, kind }) }),
@@ -1301,6 +1304,7 @@ export const api = {
   resolveModel: () => http<AliasModelState>("/api/resolve/model"),
   resolveModelProbe: (q: string, topK = 5) =>
     http<{ ok: boolean; query: string; variants: AliasVariant[];
+           candidates?: ResolveCandidate[];
            clap_top: { name: string; score: number }[]; clap_ready?: boolean }>(
       `/api/resolve/model/probe`, { method: "POST", body: JSON.stringify({ q, top_k: topK }) }),
   resolveModelTrain: (force = true) =>
@@ -1317,9 +1321,13 @@ export const api = {
     http<{ ok: boolean; enabled: boolean }>(
       `/api/resolve/model/enabled`, { method: "POST", body: JSON.stringify({ enabled }) }),
   resolveClapRun: (limit = 12, train = true) =>
-    http<{ ok: boolean; misses: number; suggestions: number; agree: number;
-           clap_ready: boolean; model?: Record<string, unknown> }>(
+    http<{ ok: boolean; queued?: boolean; running?: boolean; job_id?: string | null;
+           error?: string; result?: Record<string, unknown> }>(
       `/api/resolve/clap/run`, { method: "POST", body: JSON.stringify({ limit, train }) }),
+  resolveClapStatus: () =>
+    http<{ ok: boolean; running: boolean; started_at?: number | null;
+           finished_at?: number | null; last?: Record<string, unknown> | null;
+           error?: string | null }>(`/api/resolve/clap/status`),
 
   // --- Итоги года ---
   yearSummary: (year?: number) =>
@@ -1334,7 +1342,8 @@ export type AliasVariant = { text: string; source: string; score: number };
 
 export type AliasModelState = {
   ok: boolean; enabled: boolean; trained_at: string | null;
-  trained_pairs: number; confirmed_pairs: number; new_pairs: number;
+  trained_pairs: number; confirmed_pairs: number; manual_pairs?: number;
+  new_pairs: number;
   weights: Record<string, number>; metrics: Record<string, number>;
   wins: Record<string, number>;
   rules: { sub: number; ins: number; del: number };
@@ -1377,11 +1386,18 @@ export type AiSuggestion = {
 
 export type ResolveAlias = {
   alias: string; target: string; kind: string; source: string;
-  score: number; hits: number; created_at?: string | null;
+  scope?: "shared" | "personal"; is_new?: boolean;
+  score: number; hits: number; created_at?: string | null; updated_at?: string | null;
 };
 
 export type ResolveMiss = {
   query: string; kind: string; source: string; created_at?: string | null;
+};
+
+export type ResolveHistoryItem = {
+  query: string; target: string; kind: string; source: string;
+  outcome: string; score: number; confident: boolean;
+  created_at?: string | null;
 };
 
 export type ResolveCandidate = {

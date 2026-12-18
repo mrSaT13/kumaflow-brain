@@ -222,6 +222,35 @@ def test_api_resolve_miss_is_recorded():
     assert any(m["query"] == "квквкв несуществующий артист" for m in misses)
 
 
+def test_api_resolve_success_is_recorded_and_learned():
+    """Удачный голосовой запрос больше не теряется: он в журнале, а
+    отличающееся написание закрепляется алиасом и считается в hits."""
+    _seed_artist("Skindred", "Nobody")
+    r = client.post("/api/resolve/query", json={"q": "скиндред", "kind": "artist",
+                                                 "source": "voice"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["confident"] is True
+    assert body["best"]["name"] == "Skindred"
+
+    hist = client.get("/api/resolve/history").json()
+    assert hist["total"] >= 1
+    assert any(h["query"] == "скиндред" and h["target"] == "Skindred"
+               and h["confident"] for h in hist["items"])
+
+    aliases = client.get("/api/resolve/aliases").json()["aliases"]
+    row = next(a for a in aliases if a["alias"] == "скиндред")
+    assert row["target"] == "Skindred"
+    assert row["scope"] in ("shared", "personal")
+
+    r2 = client.post("/api/resolve/query", json={"q": "скиндред", "kind": "artist",
+                                                  "source": "voice"})
+    assert r2.json()["best"]["source"] == "alias"
+    aliases2 = client.get("/api/resolve/aliases").json()["aliases"]
+    row2 = next(a for a in aliases2 if a["alias"] == "скиндред")
+    assert row2["hits"] >= 1
+
+
 # --- треки и альбомы --------------------------------------------------------
 
 def _seed_track(title="Lose Yourself", artist="Eminem", album="The Eminem Show"):
@@ -479,6 +508,16 @@ def test_resolve_any_kind_searches_everything():
 
 
 # --- ИИ-предложения ---------------------------------------------------------
+
+def test_regular_search_uses_learned_alias():
+    """Обычный поиск в библиотеке тоже понимает выученный алиас."""
+    _seed_artist("Skindred", "Nobody")
+    client.post("/api/resolve/confirm", json={"q": "скиндред", "name": "Skindred"})
+    r = client.get("/api/tracks/", params={"q": "скиндред"})
+    assert r.status_code == 200
+    items = r.json()["items"]
+    assert any(t.get("artist_name") == "Skindred" for t in items)
+
 
 def test_ai_suggest_uses_model_and_parses_json(monkeypatch):
     from app.services import query_ai
