@@ -274,6 +274,63 @@ def _release_wave_slot(limiter) -> None:
             pass
 
 
+# 0.5.11: single-flight на пользователя. Раньше два uvicorn-воркера (pid 8 и 9)
+# одновременно считали /api/wave/continue одному и тому же пользователю: CPU/БД
+# умножались, оба запроса шли 30-130 с и падали в 500. Персональность не
+# страдает: блокируется только ПАРАЛЛЕЛЬНЫЙ дубль того же user_id; другой
+# пользователь считается параллельно, следующий запрос после завершения — тоже.
+_USER_WAVE_LOCK_TTL_SEC = 240
+_USER_WAVE_LOCKS: set[str] = set()
+_USER_WAVE_LOCKS_GUARD = threading.Lock()
+
+
+def _user_lock_key(user_id: str) -> str:
+    return f"wave:lock:{user_id}"
+
+
+def _acquire_user_wave_lock(user_id: str) -> str | None:
+    """Redis SET NX (между воркерами); без Redis — in-process set."""
+    token = uuid.uuid4().hex
+    try:
+        from app.services import queue as _q
+
+        r = getattr(_q, "_redis_client", None)
+        if r is not None:
+            if r.set(_user_lock_key(user_id), token, nx=True, ex=_USER_WAVE_LOCK_TTL_SEC):
+                return f"redis:{token}"
+            return None
+    except Exception:
+        pass
+    with _USER_WAVE_LOCKS_GUARD:
+        if user_id in _USER_WAVE_LOCKS:
+            return None
+        _USER_WAVE_LOCKS.add(user_id)
+    return f"mem:{token}"
+
+
+def _release_user_wave_lock(user_id: str, lock: str | None) -> None:
+    if not lock:
+        return
+    kind, _, token = lock.partition(":")
+    if kind == "redis":
+        try:
+            from app.services import queue as _q
+
+            r = getattr(_q, "_redis_client", None)
+            if r is not None:
+                # compare-and-delete: не снимаем чужой лок, если наш уже истёк по TTL
+                r.eval(
+                    "if redis.call('get', KEYS[1]) == ARGV[1] then "
+                    "return redis.call('del', KEYS[1]) else return 0 end",
+                    1, _user_lock_key(user_id), token,
+                )
+        except Exception:
+            pass
+        return
+    with _USER_WAVE_LOCKS_GUARD:
+        _USER_WAVE_LOCKS.discard(user_id)
+
+
 @router.post('/continue')
 def wave_continue(payload: dict, request: Request, db: Session = Depends(get_db)):
     """Аддитивная волна: клиент шлёт что уже есть + дельту, сервер докладывает.
@@ -293,8 +350,16 @@ def wave_continue(payload: dict, request: Request, db: Session = Depends(get_db)
     # принимающее устройство не понимает, что продолжает Мою волну, а не
     # пользовательский плейлист.
     dev = _norm_device((payload or {}).get('device'))
-    _slot = _acquire_wave_slot()
+    _ulock = _acquire_user_wave_lock(str(u.id))
+    if _ulock is None:
+        raise HTTPException(
+            429,
+            "wave is already computing for this user, retry in a few seconds",
+            headers={"Retry-After": "3"},
+        )
+    _slot = None
     try:
+        _slot = _acquire_wave_slot()
         # Общие пилюли волны: чего запрос не прислал — доберём из stored
         # (настроил на мобильном — ПК подхватит). Явный ключ запроса
         # побеждает даже пустым («авто» здесь — значит «авто»).
@@ -496,6 +561,7 @@ def wave_continue(payload: dict, request: Request, db: Session = Depends(get_db)
         raise HTTPException(500, f'wave failed: {str(e)[:300]}')
     finally:
         _release_wave_slot(_slot)
+        _release_user_wave_lock(str(u.id), _ulock)
         try:
             _wtimer = db.info.pop("wave_timer", None)
             if _wtimer is not None:

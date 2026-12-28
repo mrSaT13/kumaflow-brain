@@ -2,6 +2,29 @@
 
 Живой список изменений по версиям. Полный текст — в коммитах `main`.
 
+## 0.5.11
+
+- **`sync_to_mobile` больше не валит транзакцию.** `DELETE` старых
+  `taste_tombstones` убран из HTTP-sync (он ловил `statement_timeout`, а
+  `except: pass` без `rollback()` оставлял транзакцию aborted — отсюда
+  `InFailedSqlTransaction` и 500 на `/api/users/{id}/sync-to-mobile`).
+  Чистка перенесена в `scheduler` → `taste.purge_tombstones_batch()`:
+  батчами по 2000, отдельный `commit`/`rollback` на батч, like — старше
+  30 дней, dislike/ban — старше года.
+- **`sync_to_mobile` без полной таблицы `tracks`.** `likedSongs` /
+  `dislikedSongs` / `trackStats` собираются JOIN'ом с `tracks`, а не
+  загрузкой всех треков в `id2ext` на каждый запрос (было 20–68 с).
+  `removed` читается под savepoint — ошибка не ломает внешнюю транзакцию.
+- **Single-flight на пользователя для `POST /api/wave/continue`.** Redis
+  лок `wave:lock:{user_id}` (fallback — in-process): два uvicorn-воркера
+  больше не считают одну и ту же волну параллельно; дубль получает 429
+  `Retry-After: 3`. Другие пользователи считаются параллельно, персонализация
+  не меняется — после завершения первого запроса следующий идёт как обычно.
+- **Кэш профиля вкуса (`user_profile`) на 90 с** (Redis + память) с
+  инвалидацией при оценках/событиях/синке: `select_seeds` в `wave_continue`
+  больше не пересчитывает PlayHistory/PlayEvent/Favorite всех треков на
+  каждый запрос (фаза `seeds` в логах — 14–35 с).
+
 ## 0.5.10
 
 - **Warm-пачки: ключи под реальные refill-триггеры клиентов.** Раньше

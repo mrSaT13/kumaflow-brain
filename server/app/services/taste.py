@@ -25,7 +25,10 @@
 """
 from __future__ import annotations
 
+import json
 import re
+import threading
+import time
 from collections import Counter, defaultdict
 from datetime import datetime
 from typing import Any
@@ -173,6 +176,99 @@ def _req_store(db, bucket: str) -> dict:
         return db.info.setdefault(_REQ_CACHE_KEY, {}).setdefault(bucket, {})
     except Exception:
         return {}
+
+
+# 0.5.11: кросс-запросный кэш профиля вкуса (user_profile). В wave_continue
+# select_seeds зовёт user_profile(top_n=200), и каждый запрос заново читал
+# PlayHistory/PlayEvent/Favorite/TrackFeatures всех треков пользователя —
+# по логам это основная часть фазы seeds (14-35 с). TTL 90 с; сбрасывается при
+# изменениях вкуса (оценки/события/синк). Храним JSON-строку, чтобы разные
+# вызывающие не делили один мутабельный dict.
+_PROFILE_CACHE_TTL_SEC = 90.0
+_PROFILE_CACHE_MEM: dict[str, tuple[float, str]] = {}
+_PROFILE_CACHE_LOCK = threading.Lock()
+
+
+def _profile_cache_key(user_id: str) -> str:
+    return f"taste:profile:v1:{user_id}"
+
+
+def invalidate_profile_cache(user_id: str | None = None) -> None:
+    uid = str(user_id) if user_id else None
+    with _PROFILE_CACHE_LOCK:
+        if uid is None:
+            _PROFILE_CACHE_MEM.clear()
+        else:
+            _PROFILE_CACHE_MEM.pop(uid, None)
+    try:
+        from app.services import queue as _q
+
+        r = getattr(_q, "_redis_client", None)
+        if r is not None:
+            if uid is None:
+                keys = list(r.scan_iter("taste:profile:v1:*", count=100))
+                if keys:
+                    r.delete(*keys)
+            else:
+                r.delete(_profile_cache_key(uid))
+    except Exception:
+        pass
+
+
+def _profile_cache_get(user_id: str) -> dict | None:
+    uid = str(user_id)
+    now = time.time()
+    raw: str | None = None
+    with _PROFILE_CACHE_LOCK:
+        item = _PROFILE_CACHE_MEM.get(uid)
+        if item and now - float(item[0] or 0) < _PROFILE_CACHE_TTL_SEC:
+            raw = item[1]
+        elif item:
+            _PROFILE_CACHE_MEM.pop(uid, None)
+    if raw is None:
+        try:
+            from app.services import queue as _q
+
+            r = getattr(_q, "_redis_client", None)
+            if r is not None:
+                v = r.get(_profile_cache_key(uid))
+                if v:
+                    raw = v.decode("utf-8", "replace") if isinstance(v, (bytes, bytearray)) else str(v)
+                    with _PROFILE_CACHE_LOCK:
+                        _PROFILE_CACHE_MEM[uid] = (now, raw)
+        except Exception:
+            raw = None
+    if not raw:
+        return None
+    try:
+        d = json.loads(raw)
+        return d if isinstance(d, dict) else None
+    except Exception:
+        return None
+
+
+def _profile_cache_put(user_id: str, full: dict) -> None:
+    if not isinstance(full, dict) or not full.get("ok"):
+        return
+    uid = str(user_id)
+    try:
+        raw = json.dumps(full, ensure_ascii=False, default=str)
+    except Exception:
+        return
+    now = time.time()
+    with _PROFILE_CACHE_LOCK:
+        _PROFILE_CACHE_MEM[uid] = (now, raw)
+        if len(_PROFILE_CACHE_MEM) > 64:
+            for k, _ in sorted(_PROFILE_CACHE_MEM.items(), key=lambda kv: kv[1][0])[:16]:
+                _PROFILE_CACHE_MEM.pop(k, None)
+    try:
+        from app.services import queue as _q
+
+        r = getattr(_q, "_redis_client", None)
+        if r is not None:
+            r.setex(_profile_cache_key(uid), int(_PROFILE_CACHE_TTL_SEC), raw)
+    except Exception:
+        pass
 
 
 def _ensure_sync_cols(db) -> bool:
@@ -423,6 +519,7 @@ def _write_tombstone(db, user_id: str, kind: str, key: str,
             return
         db.add(_TT(user_id=user_id, kind=str(kind),
                    key=k[:512], aux=(str(aux or "").strip()[:512] or None)))
+        invalidate_profile_cache(user_id)
     except Exception:
         pass
 
@@ -614,6 +711,7 @@ def record_rate(db, user_id: str, track_id: str, like: bool | None) -> dict:
     t = db.get(Track, track_id)
     if not t:
         return {"ok": False, "error": "track not found"}
+    invalidate_profile_cache(user_id)
     auto_banned = None
     _ext = str(t.external_id or "")
     if like is True:
@@ -662,6 +760,8 @@ def record_events(db, user_id: str, events: list[dict], limit: int = 500) -> dic
     limit: защита от гигантских пакетов (мобила шлёт историю страницами).
     """
     from app.services.track_resolve import get_track as _gt
+
+    invalidate_profile_cache(user_id)
 
     # Час/день недели — по «домашнему» времени сервера (иначе ночные скипы
     # падали не в те паттерны при APP_TIMEZONE != UTC).
@@ -1046,6 +1146,10 @@ def user_profile(db, user_id: str, top_n: int = 50) -> dict[str, Any]:
     _full = _req_store(db, "profile").get(str(user_id))
     if _full is not None:
         return _slice_top(_full, top_n)
+    _cached = _profile_cache_get(str(user_id))
+    if _cached is not None:
+        _req_store(db, "profile")[str(user_id)] = _cached
+        return _slice_top(_cached, top_n)
     from app.db.models import MediaUser, TrackFeatures
 
     u = db.get(MediaUser, user_id)
@@ -1268,6 +1372,7 @@ def user_profile(db, user_id: str, top_n: int = 50) -> dict[str, Any]:
                    "plays": _count_of("plays", PlayHistory)},
     }
     _req_store(db, "profile")[str(user_id)] = full
+    _profile_cache_put(str(user_id), full)
     return _slice_top(full, top_n)
 
 
@@ -1381,6 +1486,7 @@ def sync_from_mobile(db, user_id: str, payload: dict) -> dict:
     u = db.get(_MU, user_id)
     if not u:
         return {"ok": False, "error": "not found"}
+    invalidate_profile_cache(user_id)
     payload = payload or {}
     # Источник синка: mobile | desktop | своё имя клиента. Без поля = mobile
     # (старые сборки). Своё имя нормализуем, мусор — в mobile (как раньше).
@@ -1758,39 +1864,35 @@ def sync_to_mobile(db, user_id: str, since: str | None = None) -> dict:
     if not u:
         return {"ok": False, "error": "not found"}
     now = datetime.utcnow()
-    try:
-        # Плеер/мобила держат свои списки локально и гонят их в синк без
-        # курсора чистки: надгробия dislike/ban — единственная защита от
-        # воскрешения стёртого крестиком дизлайка и разбаненного артиста,
-        # поэтому живём год. Краткосрочный "like" (анлайк быстро
-        # подтверждается устройствами) чистим через месяц, как раньше.
-        db.query(_TT).filter(
-            _TT.user_id == user_id,
-            _TT.deleted_at < now - timedelta(days=30),
-            _TT.kind == "like").delete(
-            synchronize_session=False)
-        db.flush()
-    except Exception:
-        pass
+    # 28.12.2026 (0.5.11): чистка taste_tombstones вынесена из sync_to_mobile в
+    # фоновый scheduler (taste.purge_tombstones_batch). DELETE по большой таблице
+    # на каждом sync ловил statement_timeout, а необработанный rollback оставлял
+    # транзакцию aborted и валил весь sync_to_mobile (InFailedSqlTransaction -> 500).
     cursor = _parse_since(since)
     removed: list[dict] = []
     if cursor is not None:
         try:
-            rows = (db.query(_TT).filter(
-                _TT.user_id == user_id,
-                _TT.deleted_at > cursor)
-                .order_by(_TT.id.asc()).limit(5000).all())
+            # savepoint: ошибка SELECT не переводит внешнюю транзакцию в aborted
+            with db.begin_nested():
+                rows = (db.query(_TT).filter(
+                    _TT.user_id == user_id,
+                    _TT.deleted_at > cursor)
+                    .order_by(_TT.id.asc()).limit(5000).all())
             removed = [{"kind": str(r.kind), "key": str(r.key),
                         "aux": str(r.aux or ""),
                         "deleted_at": r.deleted_at.isoformat() + "Z"}
                        for r in rows or []]
         except Exception:
+            logger.warning("sync_to_mobile: removed query failed user={}", user_id, exc_info=True)
             removed = []
-    id2ext = {str(t.id): str(t.external_id) for t in db.query(Track.id, Track.external_id).all()}
-    liked = [id2ext[tid] for (tid,) in db.query(_Fav.track_id).filter(_Fav.user_id == user_id).all()
-             if str(tid) in id2ext]
-    disliked = [id2ext[tid] for (tid,) in db.query(_TD.track_id).filter(_TD.user_id == user_id).all()
-                if str(tid) in id2ext]
+    # 28.12.2026 (0.5.11): не тянем всю таблицу tracks в память на каждый sync —
+    # external_id берём сразу join'ом с favorites/dislikes/track_stats.
+    liked = [str(ext) for (ext,) in db.query(Track.external_id)
+             .join(_Fav, _Fav.track_id == Track.id)
+             .filter(_Fav.user_id == user_id).all() if ext is not None]
+    disliked = [str(ext) for (ext,) in db.query(Track.external_id)
+                .join(_TD, _TD.track_id == Track.id)
+                .filter(_TD.user_id == user_id).all() if ext is not None]
     banned = [str(r.artist_name) for r in db.query(_AB).filter_by(user_id=user_id).all()]
     # Детально для десктопа (подтяжка банов при старте): имена + Navidrome-ID
     # + причина/дата (веб показывает значки «авто/вручную/с устройства»).
@@ -1807,12 +1909,15 @@ def sync_to_mobile(db, user_id: str, since: str | None = None) -> dict:
     except Exception:
         banned_detailed = [{"name": b, "external_id": ""} for b in banned]
     stats = {}
-    for st in db.query(_TS).filter(_TS.user_id == user_id).all():
-        ext = id2ext.get(str(st.track_id))
-        if ext:
-            stats[ext] = {"plays": st.plays, "skips": st.skips, "replays": st.replays,
-                          "seek_backs": st.seek_backs, "abandons": st.abandons,
-                          "completes": st.completes}
+    st_rows = (db.query(Track.external_id, _TS.plays, _TS.skips, _TS.replays,
+                        _TS.seek_backs, _TS.abandons, _TS.completes)
+               .join(_TS, _TS.track_id == Track.id)
+               .filter(_TS.user_id == user_id).all())
+    for ext, plays, skips, replays, seek_backs, abandons, completes in st_rows:
+        if ext is not None:
+            stats[str(ext)] = {"plays": plays, "skips": skips, "replays": replays,
+                               "seek_backs": seek_backs, "abandons": abandons,
+                               "completes": completes}
     prof = user_profile(db, user_id, top_n=0)
     return {"ok": True, "user_id": user_id, "username": u.username,
             "server_now": now.isoformat() + "Z",
@@ -1823,3 +1928,47 @@ def sync_to_mobile(db, user_id: str, since: str | None = None) -> dict:
             "preferredArtists": prof.get("preferredArtists", {}),
             "trackStats": stats,
             "counts": prof.get("counts", {})}
+
+
+def purge_tombstones_batch(db, *, batch_size: int = 2000, max_batches: int = 10) -> int:
+    """Батчевая чистка taste_tombstones (вызывается из scheduler, не из HTTP).
+
+    Правила те же, что были в sync_to_mobile: like-надгробия старше 30 дней;
+    dislike/ban — старше года (надгробия dislike/ban защищают от воскрешения
+    стёртого крестиком дизлайка и разбаненного артиста). Каждый батч — отдельный
+    commit; при ошибке rollback и выход, чтобы не держать блокировки и не
+    оставлять транзакцию aborted.
+    """
+    from datetime import timedelta
+
+    from sqlalchemy import and_, or_
+
+    from app.db.models import TasteTombstone as _TT
+
+    now = datetime.utcnow()
+    cond = or_(
+        and_(_TT.kind == "like", _TT.deleted_at < now - timedelta(days=30)),
+        and_(_TT.kind != "like", _TT.deleted_at < now - timedelta(days=365)),
+    )
+    total = 0
+    bs = max(100, int(batch_size))
+    for _ in range(max(1, int(max_batches))):
+        try:
+            ids = [r[0] for r in (db.query(_TT.id).filter(cond)
+                                  .order_by(_TT.id.asc()).limit(bs).all())]
+            if not ids:
+                break
+            deleted = (db.query(_TT).filter(_TT.id.in_(ids))
+                       .delete(synchronize_session=False))
+            db.commit()
+            total += int(deleted or 0)
+            if len(ids) < bs:
+                break
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            logger.warning("purge_tombstones_batch failed after {} rows", total, exc_info=True)
+            break
+    return total

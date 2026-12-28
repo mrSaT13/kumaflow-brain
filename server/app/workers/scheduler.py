@@ -626,9 +626,38 @@ def _run_tick() -> None:
         err = f"{type(e).__name__}: {e}"
         logger.warning("cron tick failed: {}", e)
     try:
+        _maybe_purge_tombstones()
+    except Exception:
+        pass
+    try:
         _write_heartbeat(err)
     except Exception:
         pass
+
+
+# 0.5.11: батчевая чистка taste_tombstones вынесена из sync_to_mobile в фон.
+# DELETE по большой таблице на каждом sync ловил statement_timeout и оставлял
+# транзакцию aborted (500). Здесь — маленькими батчами, с commit/rollback на батч.
+_LAST_TOMB_PURGE = 0.0
+_TOMB_PURGE_EVERY_S = 300.0
+
+
+def _maybe_purge_tombstones() -> None:
+    global _LAST_TOMB_PURGE
+    now = time.time()
+    if now - _LAST_TOMB_PURGE < _TOMB_PURGE_EVERY_S:
+        return
+    _LAST_TOMB_PURGE = now
+    try:
+        from app.db.database import session_scope
+        from app.services import taste as _taste
+
+        with session_scope() as db:
+            n = _taste.purge_tombstones_batch(db, batch_size=2000, max_batches=10)
+        if n:
+            logger.info("taste_tombstones purged: {} rows", n)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("taste_tombstones purge failed: {}", e)
 
 
 if __name__ == "__main__":

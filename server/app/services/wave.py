@@ -694,6 +694,11 @@ def apply_delta(db, user_id: str, ratings_delta: list[dict] | None,
     """Применить дельту от клиента: оценки + события. Отдельный синк не нужен."""
     from app.services import taste as _taste
 
+    if ratings_delta or recent_events:
+        try:
+            _taste.invalidate_profile_cache(user_id)
+        except Exception:
+            pass
     recent_events = _scope_recent_events(recent_events, radio_session_id)
     applied_r = applied_e = 0
     if ratings_delta:

@@ -106,9 +106,34 @@ def test_old_tombstones_pruned():
         db.add(TasteTombstone(user_id=UID, kind="like", key="ancient",
                               deleted_at=datetime.utcnow() - timedelta(days=31)))
         db.commit()
+        # 0.5.11: чистка вынесена из sync_to_mobile в фоновый батчевый purge
+        # (scheduler -> taste.purge_tombstones_batch), сам sync больше не удаляет.
         _taste.sync_to_mobile(db, UID)
         left = db.query(TasteTombstone).filter_by(
             user_id=UID, kind="like", key="ancient").count()
+        assert left == 1
+        n = _taste.purge_tombstones_batch(db, batch_size=100, max_batches=5)
+        assert n >= 1
+        left = db.query(TasteTombstone).filter_by(
+            user_id=UID, kind="like", key="ancient").count()
         assert left == 0
+    finally:
+        db.close()
+
+
+def test_purge_keeps_fresh_and_respects_other_kinds():
+    db = SessionLocal()
+    try:
+        now = datetime.utcnow()
+        db.add(TasteTombstone(user_id=UID, kind="like", key="fresh-like",
+                              deleted_at=now - timedelta(days=5)))
+        db.add(TasteTombstone(user_id=UID, kind="ban", key="old-ban",
+                              deleted_at=now - timedelta(days=200)))
+        db.commit()
+        _taste.purge_tombstones_batch(db, batch_size=100, max_batches=5)
+        assert db.query(TasteTombstone).filter_by(
+            user_id=UID, kind="like", key="fresh-like").count() == 1
+        assert db.query(TasteTombstone).filter_by(
+            user_id=UID, kind="ban", key="old-ban").count() == 1
     finally:
         db.close()
