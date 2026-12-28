@@ -3755,6 +3755,46 @@ def _smooth_flow_order(items: list[dict], tun: dict | None = None,
 RADIO_SEED_TTL_H = 12
 
 
+def _session_positive_ids(db, recent_events: list[dict] | None,
+                          limit: int = 5) -> list[str]:
+    """0.5.12: id треков, которые в текущей сессии реально дослушаны/лайкнуты/
+    переслушаны (complete/like/replay/seek_back). Скипнутые/брошенные/дизлайкнутые
+    не попадают; свежие — первыми. Возвращает внутренние id Track."""
+    if not recent_events:
+        return []
+    neg_raw: set[str] = set()
+    pos_raw: list[str] = []
+    for e in recent_events:
+        if not isinstance(e, dict):
+            continue
+        act = str(e.get("action") or "").strip().lower()
+        raw = str(e.get("track_id") or "").strip()
+        if not raw:
+            continue
+        if act in ("skip", "abandon", "dislike"):
+            neg_raw.add(raw)
+        elif act in ("complete", "like", "replay", "seek_back"):
+            pos_raw.append(raw)
+    if not pos_raw:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in pos_raw:
+        if raw in neg_raw:
+            continue
+        try:
+            resolved = _resolve_ids(db, [raw])
+        except Exception:
+            resolved = []
+        for tid in resolved:
+            if tid not in seen:
+                seen.add(tid)
+                out.append(tid)
+            if len(out) >= max(1, int(limit)):
+                return out
+    return out
+
+
 def _radio_seed_anchor(db, user_id: str) -> str | None:
     """Внутренний id трека-якоря радио (`wave_seeds`) или None.
 
@@ -3931,7 +3971,8 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                   base_seed: str | None = None,
                   dry_run: bool = False,
                   decade: int | None = None,
-                  card_id: str | None = None) -> dict:
+                  card_id: str | None = None,
+                  adaptive_override: bool | None = None) -> dict:
     """Главная функция: дельта -> сиды -> кандидаты -> скоринг -> следующие N.
 
     `decade` (например 2010) — жёсткая волна по десятилетию: пул и сиды только
@@ -4032,6 +4073,7 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     seeds = select_seeds(db, user_id,
                          characteristic=settings.get('characteristic'),
                          limit=_seed_limit)
+    _taste_seeds_orig = list(seeds)
     # Радио-якорь: сохранённый сид радио («волна по треку/артисту») держит
     # стиль. Раньше он в волне не участвовал вообще — очередь радио
     # доигрывалась, и волна возвращалась к сидам вкуса («быстро и мощно»
@@ -4126,6 +4168,93 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     except Exception:
         ban_names, ban_ids = set(), set()
 
+    # 0.5.12: adaptive session seeds + скользящий якорь. По умолчанию выключено
+    # (seed_session_adaptive=0 -> поведение 0.5.11 без изменений). Включается
+    # тюнингом (rec-tuning) для всех или per-user, обратимо одним флагом.
+    _adaptive_on = False
+    try:
+        _tun_w = _tun_all(db, user_id)
+        _adaptive_on = bool(int(_tun_float(_tun_w, 'playlists', 'seed_session_adaptive', 0.0)))
+        if adaptive_override is not None:
+            _adaptive_on = bool(adaptive_override)
+    except Exception:
+        _tun_w = {}
+        _adaptive_on = bool(adaptive_override) if adaptive_override is not None else False
+    _extra_anchors: list[str] = []
+    if _adaptive_on:
+        _changed_norm = [str(k) for k in (changed_settings or [])]
+        _capsule_changed = (bool(_changed_norm) and any(
+            k in ('mood', 'activity', 'characteristic', 'language', 'country', 'base_seed')
+            for k in _changed_norm)) or (rebuild_reason == 'settings_change')
+        _sess_pos: list[str] = [] if _capsule_changed else _session_positive_ids(db, recent_events, limit=5)
+        _sess_pos = [t for t in _sess_pos if t not in dis]
+        if _sess_pos and (ban_names or ban_ids):
+            try:
+                from app.services.artist_names import is_banned_either as _isb_ad
+                _meta_rows = (db.query(Track.id, Track.artist_name, Track.artist_external_id)
+                              .filter(Track.id.in_(_sess_pos)).all())
+                _meta_map = {str(r[0]): ((r[1] or ''), (r[2] or '')) for r in _meta_rows}
+                _sess_pos = [t for t in _sess_pos
+                             if not _isb_ad(*_meta_map.get(t, ('', '')), ban_names, ban_ids)]
+            except Exception:
+                pass
+        # сессия — tie-breaker, а не замена вкуса: 0-1 (до 2 для «незнакомого»)
+        _sess_max = max(0, min(3, int(_tun_float(_tun_w, 'playlists', 'seed_session_max', 1.0))))
+        if str(settings.get('characteristic') or '').strip().lower() == 'unfamiliar':
+            _sess_max = min(3, _sess_max + 1)
+        _sess_add = [t for t in _sess_pos if t not in cur_ids][:_sess_max]
+        _decayed = False
+        if _radio_anchor:
+            if _capsule_changed or _radio_anchor in dis:
+                # явная смена капсулы/пилюль = сильный триггер переякорения
+                _radio_anchor = None
+            elif _sess_pos:
+                _age_min = 0.0
+                try:
+                    from datetime import datetime as _dtm
+                    from app.db.models import WaveSeed as _WS_ad
+                    _ws_ad = db.get(_WS_ad, str(user_id))
+                    _stamp = getattr(_ws_ad, 'updated_at', None) or getattr(_ws_ad, 'created_at', None)
+                    if _stamp is not None:
+                        _age_min = max(0.0, (_dtm.utcnow() - _stamp).total_seconds() / 60.0)
+                except Exception:
+                    _age_min = 0.0
+                _dec_min = _tun_float(_tun_w, 'playlists', 'seed_anchor_decay_min', 45.0)
+                _dec_tracks = int(_tun_float(_tun_w, 'playlists', 'seed_anchor_decay_tracks', 8.0))
+                _pos_cnt = 0
+                for _e_ad in (recent_events or []):
+                    if isinstance(_e_ad, dict) and str(_e_ad.get('action') or '').lower() in (
+                            'complete', 'like', 'replay', 'seek_back'):
+                        _pos_cnt += 1
+                if _age_min >= _dec_min or _pos_cnt >= _dec_tracks or len(_sess_pos) >= 3:
+                    _window_ad = [t for t in _sess_pos if t != _radio_anchor][:3]
+                    if _window_ad:
+                        _decayed = True
+                        _extra_anchors = list(_window_ad)
+                        _radio_anchor = _window_ad[0]
+        # сиды adaptive: вкус остаётся базой; сессия/якорь — tie-breaker'ы
+        _taste_orig = [s for s in (_taste_seeds_orig or []) if s not in cur_ids]
+        if _extra_anchors:
+            _taste_orig = [s for s in _taste_orig if s not in _extra_anchors]
+            seeds = (list(cur_ids) + list(_extra_anchors) + _taste_orig)[:_seed_limit]
+        elif _radio_anchor and _radio_anchor not in played:
+            seeds = (list(cur_ids) + [_radio_anchor] + _sess_add + _taste_orig)[:_seed_limit]
+        else:
+            seeds = (list(cur_ids) + _sess_add + _taste_orig)[:_seed_limit]
+        _seen_ad: set[str] = set()
+        seeds = [x for x in seeds if not (x in _seen_ad or _seen_ad.add(x))]
+        try:
+            from app.core.logging import get_logger as _gl_ad
+            _gl_ad("wave").info(
+                "adaptive seeds: session_pos={} added={} anchors={} decayed={}",
+                len(_sess_pos), len(_sess_add), 1 + len(_extra_anchors), _decayed)
+        except Exception:
+            pass
+    _radio_anchors: list[str] = []
+    if _radio_anchor:
+        _radio_anchors = list(dict.fromkeys([_radio_anchor] + list(_extra_anchors or [])))
+        _radio_anchor = _radio_anchors[0]
+
     # collab-подмес: кто у похожих в топе — тем выше collabScore.
     # Считаем ДО формирования пула кандидатов: раньше это было ниже, и
     # коллаборативные треки часто просто не попадали в первые 2000 строк
@@ -4182,17 +4311,20 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     # было невозможно даже с якорем в сидах. Кап radio_cluster_pool — волна
     # не должна схлопнуться в один кластер.
     _radio_pool: list[str] = []
-    if _radio_anchor:
-        try:
-            _radio_pool = [t for t in _radio_cluster_pool(
-                db, _radio_anchor, _lim["radio_cluster_pool"])
-                if t not in played and t not in dis and t != _radio_anchor]
-        except Exception:
-            _radio_pool = []
+    if _radio_anchors:
+        _per_anchor = max(40, int(_lim["radio_cluster_pool"]) // max(1, len(_radio_anchors)))
+        for _aid in _radio_anchors:
+            try:
+                for t in _radio_cluster_pool(db, _aid, _per_anchor):
+                    if (t not in played and t not in dis and t not in _radio_anchors
+                            and t not in _radio_pool):
+                        _radio_pool.append(t)
+            except Exception:
+                continue
     # Векторные соседи якоря — вторым слоем после кластерных: тот же звук
     # (9-D + тембр), даже если кластеризация грубая или анализ свежий.
     _vec_pool: list[str] = []
-    if _radio_anchor:
+    if _radio_anchors:
         try:
             _n_vec = int(_lim.get("radio_vector", 60) or 0)
         except Exception:
@@ -4200,10 +4332,10 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
         if _n_vec > 0:
             try:
                 from app.services.seed_radio import _vector_neighbor_pool as _vpool
-                _vexcl = set(played) | set(dis) | set(_radio_pool) | {_radio_anchor}
+                _vexcl = set(played) | set(dis) | set(_radio_pool) | set(_radio_anchors)
                 _vec_pool = [t for t in _vpool(
-                    db, [_radio_anchor], limit=_n_vec, exclude=_vexcl)
-                    if t not in played and t not in dis and t != _radio_anchor]
+                    db, list(_radio_anchors), limit=_n_vec, exclude=_vexcl)
+                    if t not in played and t not in dis and t not in _radio_anchors]
             except Exception:
                 _vec_pool = []
     # Треки артиста якоря — третьим слоем. Без них «В стиле: Drowning Pool»

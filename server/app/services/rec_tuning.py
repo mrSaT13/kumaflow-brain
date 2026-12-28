@@ -166,6 +166,14 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "seed_recent_popular": 0.3,
         "seed_top_default": 0.5,
         "seed_recent_default": 0.25,
+        # 0.5.12: adaptive session seeds + скользящий якорь (0 = legacy 0.5.11).
+        # seed_session_max — сколько позитивных треков сессии добавлять tie-breaker'ом.
+        # seed_anchor_decay_min / _tracks — когда якорь «Волны по треку» плавно
+        # уступает окну последних дослушанных треков.
+        "seed_session_adaptive": 0,
+        "seed_session_max": 1,
+        "seed_anchor_decay_min": 45,
+        "seed_anchor_decay_tracks": 8,
         # радио по артисту: похожих артистов / треков с каждого / серверных
         "radio_similar": 6,
         "radio_per_similar": 15,
@@ -272,7 +280,10 @@ for _k, _lo, _hi in (
         ("seed_recent_favorite", 0.0, 1.0), ("seed_top_unfamiliar", 0.0, 1.0),
         ("seed_recent_unfamiliar", 0.0, 1.0), ("seed_top_popular", 0.0, 1.0),
         ("seed_recent_popular", 0.0, 1.0), ("seed_top_default", 0.0, 1.0),
-        ("seed_recent_default", 0.0, 1.0)):
+        ("seed_recent_default", 0.0, 1.0),
+        ("seed_session_adaptive", 0.0, 1.0), ("seed_session_max", 0.0, 3.0),
+        ("seed_anchor_decay_min", 5.0, 720.0),
+        ("seed_anchor_decay_tracks", 2.0, 50.0)):
     if _k in ("bonus_like", "bonus_replay", "bonus_complete",
               "bonus_play_long", "penalty_abandon", "penalty_skip_early",
               "penalty_skip_late", "genre_ban_skips", "bonus_like_artist",
