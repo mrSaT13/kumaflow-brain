@@ -91,6 +91,10 @@ def test_dedup_dry_run_reports_stages_and_honours_stop():
 
 def test_overview_cached_and_invalidated():
     session = SessionLocal()
+    # другие тесты в этом же процессе могли оставить закоммиченные строки
+    session.query(Track).delete(synchronize_session=False)
+    session.query(AppSetting).filter(AppSetting.key.like("lib_snapshot:%")).delete(synchronize_session=False)
+    session.commit()
     sid = "srv-overview-cache"
     session.add(MediaServer(id=sid, type="navidrome", name="N", url="http://music.invalid", enabled=True))
     session.add(Track(id="tr-cache-0000000000000000000000001", server_id=sid, external_id="cache-1",

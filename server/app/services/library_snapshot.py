@@ -329,4 +329,16 @@ async def snapshot_loop() -> None:
             await _asyncio.to_thread(refresh_due)
         except Exception as e:  # noqa: BLE001
             logger.warning("snapshot loop: {}", e)
+        try:
+            # 0.5.20: авто-эксперимент adaptive-сидов (внутри свой throttle 5 мин).
+            from app.db.database import session_scope as _ss
+            from app.services import wave_experiment as _wexp
+
+            def _exp_tick() -> None:
+                with _ss() as _db:
+                    _wexp.auto_tick(_db)
+
+            await _asyncio.to_thread(_exp_tick)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("experiment tick: {}", e)
         await _asyncio.sleep(5.0)

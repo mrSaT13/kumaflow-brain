@@ -89,8 +89,24 @@ def sonar_status(db: Session = Depends(get_db)):
     # 0.5.20: покрытие — из фонового снимка (count по 3.6M+ хэшей раньше
     # занимал ~9 с на каждый GET /api/sonar).
     cov = _ls.snapshot_get(db, "sonar", lambda: _ls.compute_sonar_coverage(db))
-    return {"ok": True, "enabled": bool(_auto.sonar_enabled(db)),
-            "coverage": cov}
+    fpv = ""
+    try:
+        from app.db.models import AppSetting as _AS
+
+        _row = db.get(_AS, "sonar_fingerprint_version")
+        if _row is not None and isinstance(_row.value, dict):
+            fpv = str(_row.value.get("v") or "")
+    except Exception:
+        fpv = ""
+    return {
+        "ok": True, "enabled": bool(_auto.sonar_enabled(db)),
+        "coverage": cov,
+        "fingerprint_version": _sonar.FINGERPRINT_VERSION,
+        "stored_fingerprint_version": fpv or None,
+        # 0.5.20: новая формула отпечатков несовместима со старой — после
+        # обновления нужна пересборка «Начать поиск» с force (см. /api/sonar/enroll?force=true).
+        "needs_rebuild": bool(cov.get("fingerprinted")) and fpv != _sonar.FINGERPRINT_VERSION,
+    }
 
 
 @router.post("/enroll", dependencies=[Depends(require_admin)])
@@ -151,6 +167,22 @@ def sonar_enroll(limit: int = 0, force: bool = False,
         "job_id": job_id,
         "job_kwargs": {"limit": chunk, "force": False},
     }
+    try:
+        from app.db.models import AppSetting as _AS, AudioFingerprint as _AF0
+
+        _had_old = db.query(_AF0.track_id).first() is not None
+        # Версию помечаем только для чистой пересборки (force) или первого
+        # enroll: если в базе старые отпечатки без force — они несовместимы,
+        # и status должен продолжать показывать needs_rebuild=true.
+        if force or not _had_old:
+            _vrow = db.get(_AS, "sonar_fingerprint_version")
+            if _vrow is None:
+                db.add(_AS(key="sonar_fingerprint_version",
+                           value={"v": _sonar.FINGERPRINT_VERSION}))
+            else:
+                _vrow.value = {"v": _sonar.FINGERPRINT_VERSION}
+    except Exception:
+        pass
     db.add(ScanLog(
         id=str(_uuid.uuid4()), run_id=run.id, level="info",
         message=(

@@ -958,6 +958,8 @@ export const api = {
         cover_art_id?: string | null; mood?: string | null;
         /** 0.5.16: какой канал вытянул трек + топ-3 канала (для чипов «почему»). */
         channel?: string; top_channels?: string[];
+        /** 0.5.20: «Почему этот трек» — человеческие причины выбора. */
+        reasons?: { code: string; text: string }[]; why?: string;
         score_breakdown?: Record<string, string | number>;
       }[];
       seeds: string[]; applied: Record<string, number>;

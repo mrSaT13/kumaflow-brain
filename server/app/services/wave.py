@@ -4661,15 +4661,29 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     # 0.5.12: adaptive session seeds + скользящий якорь. По умолчанию выключено
     # (seed_session_adaptive=0 -> поведение 0.5.11 без изменений). Включается
     # тюнингом (rec-tuning) для всех или per-user, обратимо одним флагом.
+    # 0.5.20: плюс авто-эксперимент (wave_experiment: off/shadow/active,
+    # force-ручной override, kill-switch). Вариант пишется в settings_snapshot
+    # фидбека (ключи _adaptive/_adaptive_variant/_experiment) — по нему
+    # auto_tick считает онлайн-метрики и сам решает, включать ли adaptive.
     _adaptive_on = False
+    _adaptive_variant = 0
+    _adaptive_source = "off"
     try:
         _tun_w = _tun_all(db, user_id)
-        _adaptive_on = bool(int(_tun_float(_tun_w, 'playlists', 'seed_session_adaptive', 0.0)))
-        if adaptive_override is not None:
-            _adaptive_on = bool(adaptive_override)
+        _manual_adaptive = bool(int(_tun_float(_tun_w, 'playlists', 'seed_session_adaptive', 0.0)))
+        from app.services import wave_experiment as _wexp
+        _choice_ad = _wexp.choose(
+            db, str(user_id),
+            str(radio_session_id or session_id or batch_id or ""),
+            override=adaptive_override, manual=_manual_adaptive)
+        _adaptive_on = bool(_choice_ad.get('adaptive_on'))
+        _adaptive_variant = int(_choice_ad.get('variant') or 0)
+        _adaptive_source = str(_choice_ad.get('source') or 'off')
     except Exception:
         _tun_w = {}
         _adaptive_on = bool(adaptive_override) if adaptive_override is not None else False
+        _adaptive_variant = 1 if _adaptive_on else 0
+        _adaptive_source = "override" if adaptive_override is not None else "off"
     _extra_anchors: list[str] = []
     if _adaptive_on:
         _changed_norm = [str(k) for k in (changed_settings or [])]
@@ -5817,6 +5831,15 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                 r["cover_art_id"] = _cover_map.get(tid)
             except Exception:
                 r["cover_art_id"] = None
+            # 0.5.20: «Почему этот трек» — человеческие причины выбора (API/веб/плееры).
+            try:
+                from app.services.wave_why import explain_reasons as _explain_w
+
+                r["reasons"] = _explain_w(r, settings_eff)
+                r["why"] = r["reasons"][0]["text"] if r["reasons"] else ""
+            except Exception:
+                r["reasons"] = []
+                r["why"] = ""
             # Длительность трека — клиент умножает её на 1000 в duration_ms;
             # без поля станция получала 0 и рисовала мусорный прогресс
             # (MPRIS/дисплей). _tm уже загружен для cover — поле бесплатно.
@@ -6041,7 +6064,12 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                 event_id=event_id,
                 play_id=play_id,
                 rendered_position=rendered_position,
-                settings_snapshot=dict(settings or {}),
+                settings_snapshot={
+                    **dict(settings or {}),
+                    "_adaptive": 1 if _adaptive_on else 0,
+                    "_adaptive_variant": int(_adaptive_variant),
+                    "_experiment": _adaptive_source,
+                },
                 rebuild_reason=rebuild_reason,
                 change_reason=change_reason,
                 id_for_from=id_for_from,

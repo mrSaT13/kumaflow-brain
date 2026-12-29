@@ -87,7 +87,10 @@ def test_settings_change_wins_over_morph_and_is_recorded():
         row = db.query(RecommendationFeedback).filter_by(user_id=uid).first()
         assert row is not None
         assert row.rebuild_reason == "settings_change"
-        assert row.settings_snapshot == {"mood": "calm", "language": "foreign"}
+        # 0.5.20: в snapshot добавлены служебные ключи эксперимента (_adaptive…)
+        snap = row.settings_snapshot or {}
+        assert snap.get("mood") == "calm" and snap.get("language") == "foreign"
+        assert snap.get("_adaptive") in (0, 1)
     finally:
         db.close()
 

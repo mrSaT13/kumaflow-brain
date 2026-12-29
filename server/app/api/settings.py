@@ -1470,6 +1470,46 @@ def heavy_wave_eval_baseline(payload: dict | None = None,
     return {"ok": True, "status": st}
 
 
+@router.get("/heavy/wave-experiment")
+def heavy_wave_experiment_status(db: Session = Depends(get_db)):
+    """0.5.20: авто-эксперимент adaptive-сидов (off/shadow/active, force, winner) + метрики."""
+    from app.services import wave_experiment as _we
+
+    return _we.status(db)
+
+
+@router.post("/heavy/wave-experiment")
+def heavy_wave_experiment_set(payload: dict | None = None, db: Session = Depends(get_db)):
+    """Управление авто-экспериментом: ``{mode, force, winner, p}``.
+
+    mode=off — kill-switch (legacy), force=0|1 — ручной override поверх auto,
+    force=null — вернуть авто. Ручной seed_session_adaptive=1 всегда главнее.
+    """
+    from app.services import wave_experiment as _we
+
+    try:
+        _we.set_config(db, payload or {})
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return _we.status(db)
+
+
+@router.post("/heavy/wave-experiment/eval")
+def heavy_wave_experiment_eval(payload: dict | None = None, db: Session = Depends(get_db)):
+    """Принудительно посчитать метрики по вариантам и принять авто-решение (shadow/active)."""
+    from app.db.database import allow_long_statements
+    from app.services import wave_experiment as _we
+
+    body = payload or {}
+    try:
+        days = int(body.get("days") or 14)
+    except (TypeError, ValueError):
+        days = 14
+    allow_long_statements(db, 120000)
+    res = _we.auto_tick(db, force=True, days=days)
+    return {"ok": True, "tick": res, "status": _we.status(db)}
+
+
 @router.get("/heavy/verify")
 def heavy_verify(db: Session = Depends(get_db)):
     """Лёгкая read-only проверка готовности — без загрузки матрицы и обучения.

@@ -29,6 +29,8 @@ type WaveTrack = {
   score_breakdown?: Record<string, string | number>;
   /** 0.5.17: CLAP-теги для чипов «почему». */
   tags?: WaveTag[];
+  /** 0.5.20: «Почему этот трек» — человеческие причины выбора. */
+  reasons?: { code: string; text: string }[]; why?: string;
   /** 0.5.18: канонический код настроения — для ручек вкуса. */
   mood_code?: string | null;
 };
@@ -1283,6 +1285,19 @@ export default function WavePage() {
                               <span className="text-[10px] tabular-nums text-muted">{t.score?.toFixed(2)}</span>
                             </div>
                           </div>
+                          {(t.reasons?.length ?? 0) > 0 && (
+                            <div className="mt-1 flex flex-wrap gap-1">
+                              {(t.reasons ?? []).slice(0, active ? 3 : 1).map((rs, ri) => (
+                                <span
+                                  key={`why-${t.track_id}-${ri}`}
+                                  className="rounded-full border border-border bg-surface px-1.5 py-0.5 text-[10px] font-medium text-text/80"
+                                  title={rs.text}
+                                >
+                                  почему: {rs.text}
+                                </span>
+                              ))}
+                            </div>
+                          )}
                           {(t.tags?.length ?? 0) > 0 && (
                             <div className="mt-1 flex flex-wrap gap-1">
                               {(t.tags ?? []).slice(0, active ? 5 : 3).map((tg) => (

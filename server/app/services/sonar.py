@@ -20,23 +20,30 @@ from typing import Any
 SR = 11025          # моно, даунсэмпл — пикам хватает
 N_FFT = 1024
 HOP = 256           # 23 мс: устойчивее к сдвигу сетки кадров
-FREQ_MIN = 40.0     # Гц
-FREQ_MAX = 4500.0   # Гц
-PEAKS_PER_FRAME = 2
-PEAK_NEIGHBORHOOD = 2
-PEAK_AMP_FACTOR = 1.15
-PEAK_MIN_SEP_SEC = 0.40   # мин. расстояние между якорями: ~2.5 якоря/с
+FREQ_MIN = 60.0     # Гц
+FREQ_MAX = 4200.0   # Гц
+PEAK_NEIGHBORHOOD = 3       # локальный максимум по частоте ±3 бина (~32 Гц)
+PEAK_TIME_NEIGHBORHOOD = 2  # ...и по времени ±2 кадра (~46 мс)
+PEAK_AMP_FACTOR = 1.25      # порог над средним уровнем кадра
+PEAK_MIN_SEP_SEC = 0.22     # мин. расстояние между якорями: ~4.5 якоря/с
 PEAK_LOG_SCALE = 20.0
-FANOUT = 4          # пар на один якорный пик (target-zone)
-DT_MIN = 0.20       # c — минимальная дельта пары
-DT_MAX = 2.00       # c — максимальная дельта пары
-MAX_HASHES_PER_SEC = 12   # верхняя граница плотности (контракт теста)
-ENROLL_SECONDS = 600.0    # печатаем весь трек (до 10 минут)
-QUERY_SECONDS = 20.0      # сколько секунд записи разбираем
-MIN_HITS = 6        # минимум совпадений дельты для матча
-CONFIRM_RATIO = 1.4  # лучший должен обойти второго в столько раз...
-CONFIRM_STRONG = 12  # ...либо набрать столько хитов и так
+FANOUT = 3          # пар на один якорный пик (target-zone)
+DT_MIN = 0.10       # c — минимальная дельта пары
+DT_MAX = 1.00       # c — максимальная дельта пары
+MAX_HASHES_PER_SEC = 18   # верхняя граница плотности (контракт теста)
+ENROLL_SECONDS = 240.0    # печатаем трек (до 4 минут; 600с — слишком много строк)
+QUERY_SECONDS = 15.0      # сколько секунд записи разбираем
+# 0.5.20 (Shazam-style): 0.10→8 бит частоты (бин // 2), 8 бит dt (шаг 50 мс).
+# Квантование частоты в 2 бина (~21.5 Гц) + допуск ±1 бин в матчинге делают
+# отпечаток устойчивее к эквалайзеру/динамику телефона.
+FREQ_QUANT = 2
+DT_QUANT_SEC = 0.05
+MATCH_TOL_FRAMES = 2       # гистограмма дельт: окно ±2 кадра (~±46 мс)
+MIN_HITS = 8        # минимум согласованных хитов для матча
+CONFIRM_RATIO = 1.35  # лучший должен обойти второго в столько раз...
+CONFIRM_STRONG = 20   # ...либо набрать столько хитов и так
 DUP_MIN_SHARED = 25  # общих хэшей для пары-дубля
+FINGERPRINT_VERSION = "0.5.20"  # несовместим с прежними отпечатками → force-пересборка
 
 
 # ---------- DSP (чистый numpy) ----------
@@ -61,14 +68,15 @@ def find_peaks(S, df: float, dt: float) -> list[tuple[int, float]]:
     return [(b, round(fi * dt, 3)) for b, fi in _select_peaks(S, df, dt)]
 
 
-def _pack_hash(f1: int, f2: int, dt_ms: int) -> str:
-    h = ((f1 & 0x1FF) << 15) | ((f2 & 0x1FF) << 6) | (dt_ms & 0x3F)
+def _pack_hash(f1: int, f2: int, dt_u: int) -> str:
+    """24-битный хэш: 8 бит f1 (квант.) | 8 бит f2 | 8 бит dt (50 мс)."""
+    h = ((int(f1) & 0xFF) << 16) | ((int(f2) & 0xFF) << 8) | (int(dt_u) & 0xFF)
     return "%06x" % h
 
 
 def gen_hashes(peaks: list[tuple[int, float]],
                fanout: int = FANOUT) -> list[tuple[str, float]]:
-    """Пары пиков -> [(hash_hex, t_sec я (якорь))]."""
+    """Пары пиков -> [(hash_hex, t_sec якоря)] (совместимая обёртка)."""
     out: list[tuple[str, float]] = []
     n = len(peaks)
     for i in range(n):
@@ -78,7 +86,9 @@ def gen_hashes(peaks: list[tuple[int, float]],
             d = t2 - t1
             if d < DT_MIN or d > DT_MAX:
                 continue
-            out.append((_pack_hash(f1, f2, int(d * 1000) // 50), t1))
+            u = int(round(d / DT_QUANT_SEC))
+            if 1 <= u <= 255:
+                out.append((_pack_hash(f1 // FREQ_QUANT, f2 // FREQ_QUANT, u), t1))
     return out
 
 
@@ -101,12 +111,15 @@ def budget_hashes(hashes: list[tuple[str, float]],
 
 
 def _select_peaks(S, df: float, dt: float):
-    """Устойчивые пики: log-спектр, локальный максимум, жадный отбор по силе.
+    """Пики-«созвездие» как у Shazam: 2D-локальный максимум + жадный отбор.
 
-    Возвращает [(bin, frame)] по возрастанию времени. Жадный отбор с
-    минимальным расстоянием во времени не зависит от абсолютной сетки кадров:
-    запрос и enroll выбирают одни и те же сильные пики, а не случайную
-    подвыборку по секундам (старый budget_hashes терял совпадения).
+    Раньше брались 2 сильнейших пика на кадр, а затем глобальный жадный отбор
+    с шагом 0.4 с оставлял ~2.5 якоря/с — телефонная запись выбирала другие
+    «сильнейшие» пики и почти не совпадала с enroll. Теперь пик — локальный
+    максимум в окне ±PEAK_NEIGHBORHOOD бинов по частоте и ±PEAK_TIME_NEIGHBORHOOD
+    кадров по времени; отбор по заметности (уровень − средний уровень кадра)
+    с шагом PEAK_MIN_SEP_SEC (~4.5 якоря/с), детерминированный.
+    Возвращает [(bin, frame)] по возрастанию времени.
     """
     import numpy as _np
     S = _np.asarray(S, dtype=float)
@@ -124,29 +137,39 @@ def _select_peaks(S, df: float, dt: float):
         if sh < B.shape[0]:
             mx[sh:, :] = _np.maximum(mx[sh:, :], B[:-sh, :])
             mx[:-sh, :] = _np.maximum(mx[:-sh, :], B[sh:, :])
-    thr = B.mean(axis=0, keepdims=True) * PEAK_AMP_FACTOR
-    vals = _np.where((B >= mx) & (B > thr), B, -_np.inf)
-    cands: list[tuple[float, int, int]] = []
-    for fi in range(nfr):
-        col = vals[:, fi]
-        idx = _np.argpartition(col, -PEAKS_PER_FRAME)[-PEAKS_PER_FRAME:]
-        for i in idx:
-            if _np.isfinite(col[i]):
-                cands.append((float(col[i]), int(lo + i), fi))
-    cands.sort(key=lambda x: -x[0])
+    for sh in range(1, PEAK_TIME_NEIGHBORHOOD + 1):
+        if sh < B.shape[1]:
+            mx[:, sh:] = _np.maximum(mx[:, sh:], B[:, :-sh])
+            mx[:, :-sh] = _np.maximum(mx[:, :-sh], B[:, sh:])
+    col_mean = B.mean(axis=0, keepdims=True)
+    thr = col_mean * PEAK_AMP_FACTOR
+    mask = (B >= mx) & (B > thr)
+    bi_idx, fi_idx = _np.nonzero(mask)
+    if fi_idx.size == 0:
+        return []
+    vals = B[bi_idx, fi_idx]
+    sal = vals - col_mean[0][fi_idx]
+    # Сортировка по заметности ↓, затем по времени/бину — полностью
+    # детерминированная (когда пиков больше лимита, порядок не случайный).
+    order = _np.lexsort((bi_idx, fi_idx, -sal))
     sep = max(1, int(round(PEAK_MIN_SEP_SEC / max(dt, 1e-6))))
+    taken = _np.zeros(nfr, dtype=bool)
     sel: list[tuple[int, int]] = []
-    times: list[int] = []
-    for _v, b, fi in cands:
-        if all(abs(fi - tj) >= sep for tj in times):
-            sel.append((b, fi))
-            times.append(fi)
+    for k in order:
+        fi = int(fi_idx[k])
+        a = max(0, fi - sep + 1)
+        z = min(nfr, fi + sep)
+        if taken[a:z].any():
+            continue
+        b = int(bi_idx[k]) + lo
+        taken[fi] = True
+        sel.append((b, fi))
     sel.sort(key=lambda x: x[1])
     return sel
 
 
 def _gen_hashes_new(peaks: list[tuple[int, int]], dt: float):
-    """Target-zone pairs: анкер -> до FANOUT пиков на 0.2..2.0 с вперёд."""
+    """Target-zone пары: якорь → до FANOUT пиков через 0.10–1.10 с вперёд."""
     out: list[tuple[str, float]] = []
     n = len(peaks)
     if n < 2:
@@ -161,17 +184,17 @@ def _gen_hashes_new(peaks: list[tuple[int, int]], dt: float):
             j += 1
         if not cands:
             continue
-        if len(cands) > FANOUT:
-            import numpy as _np
-            sel = [cands[int(round(k))]
-                   for k in _np.linspace(0, len(cands) - 1, FANOUT)]
-        else:
-            sel = cands
+        # 0.5.20: ближайшие FANOUT пиков по времени (а не равномерная выборка
+        # по всему окну): пары короче → ошибка скользящей сетки кадров
+        # накапливается меньше, совпадений с записью телефона больше.
+        sel = cands[:FANOUT]
+        f1q = int(f1) // FREQ_QUANT
         for j in sel:
             f2, t2 = peaks[j]
-            u = int((t2 - t1) * dt * 1000.0) // 50
-            if 1 <= u <= 63:
-                out.append((_pack_hash(f1, f2, u), t1 * dt))
+            dta = (t2 - t1) * dt
+            u = int(round(dta / DT_QUANT_SEC))
+            if 1 <= u <= 255:
+                out.append((_pack_hash(f1q, int(f2) // FREQ_QUANT, u), t1 * dt))
     return out
 
 
@@ -195,7 +218,7 @@ def fingerprint_samples(y, sr: int = SR,
         return []
     S, df, dt = stft_mag(y, SR)
     peaks = _select_peaks(S, df, dt)
-    return _gen_hashes_new(peaks, dt)
+    return budget_hashes(_gen_hashes_new(peaks, dt), MAX_HASHES_PER_SEC)
 
 
 def load_mono(path, sr: int = SR, duration: float | None = None):
@@ -294,24 +317,43 @@ def coverage(db) -> dict:
 # ---------- матчинг ----------
 
 def _expand_query_hash(h: str) -> list[str]:
-    """±1 корзина dt: сдвиг сетки кадров меняет dt на ±1 шаг (50 мс)."""
+    """Допуск на запись с телефона: ±1 бин частоты (f1 и f2) и ±1 шаг dt.
+
+    Раньше раскрывался только dt, а f1/f2 должны были совпасть точно — шум
+    и эквалайзер микрофона сдвигали пик на соседний бин, и совпадение терялось.
+    """
     try:
         v = int(h, 16)
     except (TypeError, ValueError):
         return [h]
-    f1 = (v >> 15) & 0x1FF
-    f2 = (v >> 6) & 0x1FF
-    dt_u = v & 0x3F
-    out = []
-    for d in (dt_u - 1, dt_u, dt_u + 1):
-        if 1 <= d <= 63:
-            out.append("%06x" % (((f1 & 0x1FF) << 15) | ((f2 & 0x1FF) << 6) | (d & 0x3F)))
+    f1 = (v >> 16) & 0xFF
+    f2 = (v >> 8) & 0xFF
+    dt_u = v & 0xFF
+    out: list[str] = []
+    for d1 in (-1, 0, 1):
+        n1 = f1 + d1
+        if not (0 <= n1 <= 255):
+            continue
+        for d2 in (-1, 0, 1):
+            n2 = f2 + d2
+            if not (0 <= n2 <= 255):
+                continue
+            for dd in (-2, -1, 0, 1, 2):
+                nd = dt_u + dd
+                if 1 <= nd <= 255:
+                    out.append("%06x" % ((n1 << 16) | (n2 << 8) | nd))
     return out
 
 
 def match(db, qhashes: list[tuple[str, float]],
           limit_tracks: int = 5) -> list[dict]:
-    """Гистограмма дельт оффсетов. Возвращает топ-кандидатов."""
+    """Гистограмма дельт оффсетов (в кадрах, с окном ±MATCH_TOL_FRAMES).
+
+    Раньше дельта округлялась до 0.1 с (`round(...,1)`) — верные попадания у
+    границы округления размазывались по двум корзинам и терялись. Теперь
+    дельта считается в целых кадрах (шаг HOP/SR ≈ 23 мс), а хиты суммируются
+    окном ±2 кадра: сдвиг сетки кадров/джиттер микрофона не рвёт гистограмму.
+    """
     from app.db.models import AudioFingerprint as _AF
     if not qhashes:
         return []
@@ -320,6 +362,7 @@ def match(db, qhashes: list[tuple[str, float]],
         for h2 in _expand_query_hash(h):
             qmap[h2].append(float(t))
     keys = list(qmap.keys())
+    frame_sec = float(HOP) / float(SR)
     per_track: dict[str, Counter] = defaultdict(Counter)
     per_track_total: Counter = Counter()
     try:
@@ -333,18 +376,25 @@ def match(db, qhashes: list[tuple[str, float]],
             for tid, h, toff in rows:
                 tid = str(tid)
                 for qt in qmap[h]:
-                    per_track[tid][round(float(toff) - qt, 1)] += 1
+                    fr = int(round((float(toff) - qt) / frame_sec))
+                    per_track[tid][fr] += 1
                     per_track_total[tid] += 1
     except Exception:
         return []
+    tol = max(0, int(MATCH_TOL_FRAMES))
     scored = []
     for tid, hist in per_track.items():
         if not hist:
             continue
-        best_delta, hits = hist.most_common(1)[0]
-        scored.append({"track_id": tid, "hits": hits,
-                       "delta": best_delta,
-                       "total": per_track_total[tid],
+        best_frame = 0
+        hits = 0
+        for fr, hc in hist.items():
+            s = sum(hist.get(fr + d, 0) for d in range(-tol, tol + 1))
+            if s > hits or (s == hits and hc > hist.get(best_frame, 0)):
+                best_frame, hits = fr, s
+        scored.append({"track_id": tid, "hits": int(hits),
+                       "delta": round(best_frame * frame_sec, 3),
+                       "total": int(per_track_total[tid]),
                        "coherence": round(hits / max(per_track_total[tid], 1), 3)})
     scored.sort(key=lambda d: (d["hits"], d["coherence"]), reverse=True)
     return scored[:max(1, int(limit_tracks or 5))]
@@ -479,7 +529,11 @@ def _duplicates_raw(db, min_shared: int = DUP_MIN_SHARED,
     if len(tids) < 2:
         return [], info
     counts: dict[str, int] = {}
-    h2t: dict[str, set[str]] = defaultdict(set)
+    # 0.5.20: учитываем кратность хэша, а не только уникальные значения:
+    # у повторяющихся/стационарных сигналов один и тот же хэш встречается в
+    # треке десятки раз, и «дубль» — это много общих попаданий, а не 10
+    # разных строк. h2c: hash -> {track_id: сколько раз встретился}.
+    h2c: dict[str, dict[str, int]] = defaultdict(dict)
     try:
         for i in range(0, len(tids), 200):
             chunk = tids[i:i + 200]
@@ -487,28 +541,31 @@ def _duplicates_raw(db, min_shared: int = DUP_MIN_SHARED,
                     _AF.track_id.in_(chunk)).all():
                 tid_s = str(tid)
                 counts[tid_s] = counts.get(tid_s, 0) + 1
-                h2t[h].add(tid_s)
+                slot = h2c[h]
+                slot[tid_s] = slot.get(tid_s, 0) + 1
     except Exception:
         return [], info
     pair_shared: Counter = Counter()
     capped = False
-    for tracks in h2t.values():
-        if len(tracks) < 2:
+    for per_track in h2c.values():
+        if len(per_track) < 2:
             continue
-        if len(tracks) > max_posting:
+        if len(per_track) > max_posting:
             # Общий «мусорный» хэш (тишина/одинаковый сэмпл) иначе рождает
             # квадратичное число пар. Такой хэш не помогает отличить дубль.
             info["skipped_common_hashes"] += 1
             continue
-        lst = sorted(tracks)
+        lst = sorted(per_track)
         for a in range(len(lst)):
             ta = lst[a]
+            ca = int(per_track[ta])
             for b in range(a + 1, len(lst)):
-                key = (ta, lst[b])
+                tb = lst[b]
+                key = (ta, tb)
                 if key not in pair_shared and len(pair_shared) >= DUP_MAX_PAIR_CANDIDATES:
                     capped = True
                     continue
-                pair_shared[key] += 1
+                pair_shared[key] += min(ca, int(per_track[tb]))
     info["candidates_capped"] = capped
     groups = []
     for (a, b), c in pair_shared.items():
