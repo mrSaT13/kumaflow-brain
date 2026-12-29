@@ -104,6 +104,17 @@ def set_flags(db, patch: dict) -> dict:
     for k, v in (patch or {}).items():
         if k in DEFAULT_FLAGS:
             cur[k] = v
+    # 0.5.17.2: нельзя включить ранкер без обученной модели. Иначе первый же
+    # запрос волны запускал обучение в фоне (CPU/БД) и мобильный клиент с
+    # коротким таймаутом молча уходил в локальную волну.
+    _want_enable = bool(cur.get("enabled"))
+    _was_enabled = False
+    if row is not None and isinstance(row.value, dict):
+        _was_enabled = bool(row.value.get("enabled"))
+    if _want_enable and not _was_enabled and not _model_ready(db):
+        raise ValueError(
+            "ranker model is not trained yet — нажмите «Переобучить сейчас» "
+            "и дождитесь готовности модели")
     if row is None:
         db.add(AppSetting(key="ranker", value=cur))
     else:
@@ -261,6 +272,74 @@ def _save_metrics(db, metrics: dict) -> None:
             pass
 
 
+MODEL_BLOB_KEY = "ranker_model_blob"
+
+
+def _blob_row(db):
+    from app.db.models import AppSetting
+    return db.query(AppSetting).filter(
+        AppSetting.key == MODEL_BLOB_KEY).first()
+
+
+def _save_model_blob(db, pipe) -> bool:
+    """0.5.17.2: сериализованная модель в AppSetting — общая для всех
+    uvicorn-воркеров и переживает рестарт (иначе каждый воркер обучался
+    заново при первом запросе и грузил CPU)."""
+    try:
+        import base64
+        import pickle
+        raw = base64.b64encode(pickle.dumps(pipe, protocol=4)).decode("ascii")
+        row = _blob_row(db)
+        val = {"blob": raw, "updated_at": time.time()}
+        if row is None:
+            from app.db.models import AppSetting
+            db.add(AppSetting(key=MODEL_BLOB_KEY, value=val))
+        else:
+            row.value = val
+        db.commit()
+        return True
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return False
+
+
+def _load_model_blob(db):
+    try:
+        row = _blob_row(db)
+        if row is None or not isinstance(row.value, dict):
+            return None
+        raw = str(row.value.get("blob") or "")
+        if not raw:
+            return None
+        import base64
+        import pickle
+        return pickle.loads(base64.b64decode(raw.encode("ascii")))
+    except Exception:
+        return None
+
+
+def _has_model_blob(db) -> bool:
+    try:
+        row = _blob_row(db)
+        return bool(row is not None and isinstance(row.value, dict)
+                    and str(row.value.get("blob") or ""))
+    except Exception:
+        return False
+
+
+def _model_ready(db) -> bool:
+    with _cache_lock:
+        if _cache["pipe"] is not None:
+            return True
+    try:
+        return _has_model_blob(db)
+    except Exception:
+        return False
+
+
 def _train_bg() -> None:
     """Фоновое обучение: один скан → фит → запись метрик. Не держит коннект
     БД во время sklearn-фита (иначе DB_IDLE_IN_TX_TIMEOUT может убить сессию)."""
@@ -301,6 +380,7 @@ def _train_bg() -> None:
                 _save_metrics(db, {
                     "active": True, "n": res["n"], "pos": res["pos"],
                     "auc_holdout": res["auc_holdout"]})
+                _save_model_blob(db, res["pipe"])
     except Exception:
         with _cache_lock:
             _cache["training"] = False
@@ -317,26 +397,45 @@ def _start_training() -> bool:
     return True
 
 
-def get_model(db=None, force: bool = False):
-    """Модель или None. Никогда не блокирует запрос обучением.
+def get_model(db=None, force: bool = False, allow_train: bool = True):
+    """Модель или None. В request-пути (allow_train=False) НИКОГДА не
+    запускает обучение: только память/общий blob из БД.
 
-    Если модель есть — отдаём её до истечения TTL. Иначе запускаем фоновое
-    обучение и возвращаем старую модель (или None). Отрицательный кэш не даёт
-    спамить обучением, когда данных мало.
+    Модель хранится в AppSetting `ranker_model_blob` (pickle+base64), поэтому
+    все воркеры видят одну обученную модель, а рестарт не требует переобучения.
     """
     now = time.monotonic()
     with _cache_lock:
         pipe = _cache["pipe"]
-        if not force:
-            if pipe is not None and now - _cache["at"] < MODEL_TTL_SEC:
-                return pipe
-            if pipe is None and now - _cache["none_at"] < NEG_TTL_SEC:
-                return None
+        if not force and pipe is not None and now - _cache["at"] < MODEL_TTL_SEC:
+            return pipe
         if _cache["training"]:
             return pipe
+    loaded = None
+    try:
+        if db is not None:
+            loaded = _load_model_blob(db)
+        else:
+            from app.db.database import session_scope
+            with session_scope() as s:
+                loaded = _load_model_blob(s)
+    except Exception:
+        loaded = None
+    if loaded is not None:
+        with _cache_lock:
+            _cache["pipe"] = loaded
+            _cache["at"] = now
+            _cache["none_at"] = 0.0
+        return loaded
+    with _cache_lock:
+        if _cache["training"]:
+            return _cache["pipe"]
+        if not allow_train:
+            return _cache["pipe"]
+        if _cache["pipe"] is None and now - _cache["none_at"] < NEG_TTL_SEC:
+            return None
     _start_training()
-    return pipe
-
+    return None
 
 def train_now() -> bool:
     """Ручной запуск переобучения из веб-панели/крона. Не блокирует."""
@@ -360,7 +459,8 @@ def apply(db, user_id: str, ranked: list[dict]) -> list[dict]:
             return ranked
         if not ranked:
             return ranked
-        pipe = get_model(db)
+        # 0.5.17.2: запрос волны не запускает обучение (только память/blob).
+        pipe = get_model(db, allow_train=False)
         if pipe is None:
             return ranked
         import numpy as np
@@ -402,7 +502,9 @@ def status(db) -> dict:
         return {"flags": get_flags(db),
                 "metrics": row.value if row is not None else None,
                 "training": training,
-                "model_in_memory": has_model}
+                "model_in_memory": has_model,
+                "model_trained": bool(has_model or _model_ready(db))}
     except Exception:
         return {"flags": get_flags(db), "metrics": None,
-                "training": False, "model_in_memory": False}
+                "training": False, "model_in_memory": False,
+                "model_trained": False}

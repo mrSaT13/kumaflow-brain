@@ -181,6 +181,8 @@ export type HeavyFeatureGroup = {
   metrics?: Record<string, unknown> | null;
   training?: boolean;
   model_in_memory?: boolean;
+  /** 0.5.17.2: модель обучена (в памяти или сохранена в БД) — можно включать. */
+  model_trained?: boolean;
   matrix_rows?: number;
   matrix_ram_mb?: number;
   matrix_load_ms?: number | null;

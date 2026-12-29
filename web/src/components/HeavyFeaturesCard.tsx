@@ -51,6 +51,7 @@ function GroupHeader({
   group,
   busy,
   running,
+  toggleDisabled,
   onToggle,
 }: {
   title: string;
@@ -58,6 +59,7 @@ function GroupHeader({
   group: HeavyFeatureGroup;
   busy: boolean;
   running?: boolean;
+  toggleDisabled?: boolean;
   onToggle: (value: boolean) => void;
 }) {
   return (
@@ -83,7 +85,7 @@ function GroupHeader({
       </div>
       <Toggle
         checked={!!group.enabled}
-        disabled={!group.available || busy}
+        disabled={!group.available || busy || !!toggleDisabled}
         onChange={onToggle}
       />
     </div>
@@ -637,16 +639,27 @@ export default function HeavyFeaturesCard() {
       <Card>
         <GroupHeader
           title="Ranker — GBDT на rec_feedback"
-          hint="Учит порядок внутри пула по вашим ранним скипам. Включать только когда данных ≥1500 показов / ≥150 скипов; обучение идёт в фоне."
+          hint="Учит порядок внутри пула по вашим ранним скипам. Сначала «Переобучить сейчас», затем включать: без обученной модели тумблер заблокирован."
           group={ranker}
           busy={busy === "ranker" || busy === "ranker-train"}
+          toggleDisabled={!ranker.model_trained && !ranker.training}
           onToggle={(v) => save("ranker", { enabled: v })}
         />
+        {!ranker.model_trained && !ranker.training ? (
+          <div className="text-[11px] text-amber-600 mt-2">
+            Модель ещё не обучена (или не сохранена после рестарта). Нажми
+            «Переобучить сейчас» и дождись `AUC holdout` / `active`, потом включай.
+          </div>
+        ) : null}
         <div className="grid grid-cols-2 md:grid-cols-4 gap-2 mt-3">
           <Meta label="active" value={rankerMetrics.active == null ? "—" : String(rankerMetrics.active)} />
           <Meta label="AUC holdout" value={rankerMetrics.auc_holdout == null ? "—" : String(rankerMetrics.auc_holdout)} />
           <Meta label="строк" value={rankerMetrics.n == null ? "—" : String(rankerMetrics.n)} />
           <Meta label="скипов" value={rankerMetrics.pos == null ? "—" : String(rankerMetrics.pos)} />
+          <Meta
+            label="модель"
+            value={ranker.training ? "обучается…" : ranker.model_trained ? "готова" : "не обучена"}
+          />
         </div>
         {rankerMetrics.reason ? (
           <div className="text-[11px] text-muted mt-2">{String(rankerMetrics.reason)}</div>
