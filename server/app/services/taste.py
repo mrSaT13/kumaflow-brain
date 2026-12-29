@@ -1679,11 +1679,27 @@ def sync_from_mobile(db, user_id: str, payload: dict) -> dict:
                 # Имени нет — пробуем взять его у треков по ID, иначе сам ID
                 # (матч по ID всё равно сработает, имя подтянется бэкфиллом).
                 try:
-                    _hit = db.query(Track.artist_name).filter(
-                        Track.artist_external_id == _bid).first()
-                    _bname = str((_hit[0] if _hit else "") or "").strip() or _bid
+                    from app.services.artist_names import resolve_artist_name_by_id as _rn
+                    _bname = (_rn(db, _bid) or "").strip() or _bid
                 except Exception:
                     _bname = _bid
+            # 30.12: старые клиенты шлют name = сырой Navidrome-ID (иногда
+            # «name:<ID>» или id=name). Резолвим настоящее имя, иначе бан
+            # сохраняется под ID и не ловит составные треки по имени.
+            if _bname:
+                if _bname.lower().startswith("name:"):
+                    _bname = _bname[5:].strip()
+                _was_id = bool(_bname) and (
+                    _bname == _bid or bool(re.match(r"^[A-Za-z0-9_-]{16,}$", _bname)))
+                if _was_id:
+                    try:
+                        from app.services.artist_names import resolve_artist_name_by_id as _rn2
+                        _real = (_rn2(db, _bid or _bname) or "").strip()
+                        if _real:
+                            _bid = _bid or _bname
+                            _bname = _real
+                    except Exception:
+                        pass
             if not _bname:
                 continue
             _bkey = _bname[:512]

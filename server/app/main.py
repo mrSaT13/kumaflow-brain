@@ -168,6 +168,32 @@ async def lifespan(app: FastAPI):
                           name="wave-cache-warm").start()
     except Exception:
         pass
+    # 0.5.20.1: старые плееры/мобила сохраняли баны под сырыми Navidrome-ID
+    # (artist_name = ID). Такой бан не ловил составные треки по имени —
+    # например Elvis Presley был «забанен» с 25.09, но попадал в волну.
+    # Один раз в фоне чиним все такие строки у всех пользователей.
+    try:
+        import threading as _threading2
+
+        def _repair_id_bans():
+            try:
+                import logging as _logging2
+
+                from app.db.database import session_scope as _scope2
+                from app.services.artist_names import repair_all_id_named_bans as _repair
+
+                with _scope2() as _db2:
+                    n = _repair(_db2)
+                if n:
+                    _logging2.getLogger("kumaflow").info(
+                        "artist_bans: исправлено строк-«сырых ID»: %s", n)
+            except Exception:
+                pass
+
+        _threading2.Thread(target=_repair_id_bans, daemon=True,
+                           name="ban-id-repair").start()
+    except Exception:
+        pass
     try:
         yield
     finally:

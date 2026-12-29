@@ -470,6 +470,25 @@ def ban_artist(user_id: str, payload: BanIn, db: Session = Depends(get_db)):
     u = _require_user(db, user_id)
     name = (payload.artist_name or "").strip()
     aid = (payload.artist_id or "").strip()
+    # 30.12: старые клиенты присылали вместо имени сырой Navidrome-ID
+    # (иногда и в artist_id, и в artist_name). Резолвим настоящее имя по
+    # трекам, чтобы бан ловил и сольные, и составные треки артиста.
+    try:
+        from app.services.artist_names import (
+            looks_like_artist_id as _looks_id,
+            resolve_artist_name_by_id as _resolve_name,
+        )
+        if aid and (not name or name == aid or _looks_id(name)):
+            _real = _resolve_name(db, aid)
+            if _real:
+                name = _real
+        elif name and _looks_id(name):
+            _real = _resolve_name(db, name)
+            if _real:
+                aid = aid or name
+                name = _real
+    except Exception:
+        pass
     if not name and aid:
         try:
             hit = db.query(_T.artist_name).filter(
