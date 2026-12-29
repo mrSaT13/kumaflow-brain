@@ -413,12 +413,16 @@ def backfill(db, *, limit: int = 0, batch: int = 1000, force: bool = False,
     error = ""
     try:
         while True:
+            # keyset-пагинация: на Postgres track_id — нативный UUID, и
+            # сравнение с пустой строкой ('') падает с invalid input syntax
+            # for type uuid. Первый батч идёт без фильтра, дальше keyset —
+            # уже настоящий UUID из последней строки предыдущего батча.
             q = db.query(TrackEmbedding.track_id, TrackEmbedding.vector,
                          TrackEmbedding.dim).filter(
-                TrackEmbedding.model == MODEL,
-                TrackEmbedding.track_id > keyset,
-            ).order_by(TrackEmbedding.track_id.asc())
-            rows = q.limit(batch).all()
+                TrackEmbedding.model == MODEL)
+            if keyset:
+                q = q.filter(TrackEmbedding.track_id > keyset)
+            rows = q.order_by(TrackEmbedding.track_id.asc()).limit(batch).all()
             if not rows:
                 break
             keyset = str(rows[-1][0])
