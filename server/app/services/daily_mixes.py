@@ -215,7 +215,16 @@ def build_daily_mixes(db, user_id: str, *, n: int = 30, mixes: int = 4,
         dis, bans = _smart._exclusions(db, uid)
     except Exception:
         dis, bans = set(), set()
-    ban_norm = {str(b or "").strip().lower() for b in bans if b}
+    try:
+        from app.services.artist_names import is_banned as _is_banned_tok
+
+        def _is_banned_artist(nm) -> bool:
+            return _is_banned_tok(nm, bans)
+    except Exception:
+        _ban_norm = {str(b or "").strip().lower() for b in bans if b}
+
+        def _is_banned_artist(nm) -> bool:
+            return bool(str(nm or "").strip().lower() in _ban_norm)
     try:
         from app.services import playable as _pl
         has_nav = bool(_pl.has_navidrome(db))
@@ -248,8 +257,7 @@ def build_daily_mixes(db, user_id: str, *, n: int = 30, mixes: int = 4,
             t = meta.get(tid)
             if t is None:
                 continue
-            an = str(t.artist_name or "").strip().lower()
-            if an and an in ban_norm:
+            if _is_banned_artist(t.artist_name):
                 continue
             if has_nav and _pl is not None and not _pl.is_playable(t.external_id):
                 continue

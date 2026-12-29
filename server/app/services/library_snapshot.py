@@ -26,11 +26,15 @@ logger = get_logger("library_snapshot")
 PREFIX = "lib_snapshot:"
 # TTL снимков (сек): чем тяжелее отчёт — тем реже.
 TTL = {
-    "overview": 12.0,
-    "health": 60.0,
-    "source_report": 60.0,
-    "duplicates": 60.0,
-    "sonar": 120.0,
+    "overview": 15.0,
+    # 0.5.20.1: health/source_report/duplicates/покрытие Сонара — тяжёлые
+    # проходы по 88k+ трекам. На i3 при TTL 60 с они конкурировали с
+    # /api/wave/continue (старт волны уходил в ReadTimeout/429). Теперь
+    # 10 минут, а до первого запроса они вообще не греются (см. refresh_due).
+    "health": 600.0,
+    "source_report": 600.0,
+    "duplicates": 600.0,
+    "sonar": 600.0,
 }
 # Порядок обновления: сначала лёгкие/частые.
 _ORDER = ("overview", "health", "source_report", "duplicates", "sonar")
@@ -305,8 +309,14 @@ def refresh_due(force: bool = False) -> list[str]:
                 with session_scope() as db:
                     row = _load_row(db, name)
                     ttl = float(TTL.get(name, 30.0))
-                    if not force and row is not None and (now - float(row.get("at") or 0.0)) < ttl:
-                        continue
+                    if not force:
+                        if row is None and name != "overview":
+                            # Тяжёлые отчёты не считаем на старте/вхолостую:
+                            # первый запрос к эндпоинту посчитает и сохранит
+                            # снимок, дальше его обновляет фоновый поток по TTL.
+                            continue
+                        if row is not None and (now - float(row.get("at") or 0.0)) < ttl:
+                            continue
                 with session_scope() as db:
                     data = _COMPUTE[name](db)
                 if isinstance(data, dict):

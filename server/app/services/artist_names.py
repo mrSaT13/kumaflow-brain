@@ -44,13 +44,34 @@ def split_artists(artist_name: str | None) -> list[str]:
     return out
 
 
+def ban_token_set(bans) -> set[str]:
+    """Нормализованные баны + их токены (симметрично split_artists).
+
+    29.12: раньше баны НЕ разбивались на токены, только имя трека. Из-за этого
+    старый бан составного артиста («Elvis Presley/Johnny Cash/Jerry Lee
+    Lewis/Carl Perkins» из mobile) не ловил ни «Elvis Presley», ни
+    «Elvis Presley/Frank Sinatra» — артист «был забанен», но попадал в волну
+    и подборки. Теперь «A/B» в бане банит и A, и B (токены короче 3 букв не
+    добавляем, чтобы «AC/DC» не банил случайных «AC»/«DC»).
+    """
+    out: set[str] = set()
+    for b in bans or ():
+        s = norm_name(str(b or ""))
+        if not s:
+            continue
+        out.add(s)
+        for tok in split_artists(s):
+            if len(tok) >= 3:
+                out.add(tok)
+    return out
+
+
 def is_banned(artist_name: str | None, bans: set[str] | frozenset | list[str]) -> bool:
-    """True, если артист (или любой его токен) в банах."""
+    """True, если артист (или любой его токен) пересекается с банами/их токенами."""
     if not artist_name or not bans:
         return False
     full = norm_name(artist_name)
-    normed = {norm_name(b) for b in bans}
-    normed.discard("")
+    normed = ban_token_set(bans)
     if not normed:
         return False
     if full in normed:

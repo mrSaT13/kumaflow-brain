@@ -140,7 +140,14 @@ def weekly_discovery(db, user_id: str, n: int = 30) -> dict:
     # мета для explanation + банов
     meta = {str(t.id): t for t in db.query(Track).filter(Track.id.in_(cand_ids[:3000])).all()} if cand_ids else {}
     if bans and cand_ids:
-        cand_ids = [c for c in cand_ids if not (meta.get(c) and meta[c].artist_name in bans)]
+        # 29.12: симметричный матч (составные баны/токены), а не точное имя
+        try:
+            from app.services.artist_names import is_banned as _is_banned_d
+
+            cand_ids = [c for c in cand_ids
+                        if not (meta.get(c) and _is_banned_d(meta[c].artist_name, bans))]
+        except Exception:
+            cand_ids = [c for c in cand_ids if not (meta.get(c) and meta[c].artist_name in bans)]
     liked_meta = {str(t.id): t for t in db.query(Track).filter(
         Track.id.in_(list(liked_vecs.keys())[:500])).all()} if liked_vecs else {}
     feat_map = {}

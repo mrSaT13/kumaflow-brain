@@ -5745,9 +5745,9 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                 _rc['fallback'] = 1.0
     # Финальная страховка на ответе: id + баны артистов + «та же песня».
     # Ловит всё, что просочилось через срез пула (cand[:_score_win]/топ).
-    if top and (dis or ban_names):
+    if top and (dis or ban_names or ban_ids):
         try:
-            from app.services.artist_names import is_banned as _is_banned2
+            from app.services.artist_names import is_banned_either as _is_banned2
             from app.services.dedup import norm_text as _norm_text2
 
             def _sk2(artist: Any, title: Any) -> tuple | None:
@@ -5759,7 +5759,10 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                 tid = str(r.get("track_id") or "")
                 if tid in played or tid in dis:
                     continue
-                if _is_banned2(r.get("artist_name"), ban_names):
+                _tmeta = meta.get(tid)
+                _aid = (getattr(_tmeta, "artist_external_id", None)
+                        if _tmeta is not None else r.get("artist_external_id"))
+                if _is_banned2(r.get("artist_name"), _aid, ban_names, ban_ids):
                     continue
                 if _sk2(r.get("artist_name"), r.get("title")) in excluded_keys:
                     continue
