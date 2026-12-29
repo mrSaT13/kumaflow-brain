@@ -268,6 +268,20 @@ export type HeavyVerify = {
   warnings: string[];
 };
 
+export type ClapMultiwinStatus = {
+  ok: boolean;
+  total?: number;
+  windowed?: number;
+  pending?: number;
+  coverage_pct?: number;
+  windows?: number;
+  running?: boolean;
+  started_at?: string | null;
+  finished_at?: string | null;
+  error?: string;
+  last?: Record<string, unknown> | null;
+};
+
 export type WaveReplayChannelMetrics = Record<string, number>;
 
 export type WaveReplayResult = {
@@ -1274,6 +1288,11 @@ export const api = {
     http<{ ok: boolean; started: boolean; result?: Record<string, unknown>; status?: Record<string, unknown> }>(
       `/api/settings/heavy/tags/backfill`,
       { method: "POST", body: JSON.stringify(body) },
+    ),
+  clapMultiwinStatus: () => http<ClapMultiwinStatus>(`/api/settings/heavy/clap-mw`),
+  runClapMultiwin: (body: { limit?: number; batch?: number; sync?: boolean } = {}) =>
+    http<{ ok: boolean; started?: boolean; already_running?: boolean; result?: Record<string, unknown>; status?: ClapMultiwinStatus }>(
+      `/api/settings/heavy/clap-mw`, { method: "POST", body: JSON.stringify(body) },
     ),
   heavyReplayStatus: () => http<WaveReplayStatus>(`/api/settings/heavy/replay`),
   runReplay: (body: {

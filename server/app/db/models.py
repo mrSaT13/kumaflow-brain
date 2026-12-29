@@ -149,6 +149,8 @@ class TrackEmbedding(Base):
     model: Mapped[str] = mapped_column(String(64), primary_key=True)
     dim: Mapped[int] = mapped_column(Integer, nullable=False)
     vector: Mapped[bytes] = mapped_column(BlobCol(), nullable=False)
+    # 0.5.19: эмбеддинг пересчитан multi-window CLAP (2–3 окна -> один вектор).
+    windowed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 

@@ -1233,6 +1233,12 @@ def _heavy_status(db: Session) -> dict:
     except Exception as e:  # noqa: BLE001
         out["tags"] = {"available": False, "enabled": False,
                        "error": str(e)[:240]}
+    try:
+        from app.services import clap_multi as _cm
+        mst = _cm.status(db)
+        out["multiwin"] = {"available": True, **mst}
+    except Exception as e:  # noqa: BLE001
+        out["multiwin"] = {"available": False, "error": str(e)[:240]}
     return out
 
 
@@ -1321,6 +1327,40 @@ def heavy_tags_backfill(payload: dict | None = None, db: Session = Depends(get_d
         raise HTTPException(400, f"tags: {str(e)[:200]}")
     return {"ok": True, "started": started,
             "status": _ct.status(db)}
+
+
+@router.get("/heavy/clap-mw")
+def heavy_clap_mw_status(db: Session = Depends(get_db)):
+    """0.5.19: прогресс multi-window CLAP (2–3 окна → один вектор)."""
+    from app.services import clap_multi as _cm
+    return _cm.status(db)
+
+
+@router.post("/heavy/clap-mw")
+def heavy_clap_mw_run(payload: dict | None = None,
+                      db: Session = Depends(get_db)):
+    """Запустить пересчёт multi-window CLAP (тяжёлый по CPU, фоном).
+
+    `{limit, batch, sync}`: limit=0 — все pending; sync=true — дождаться
+    (для тестов/небольшой пачки). Прогресс/итог видны в GET /heavy/clap-mw.
+    """
+    from app.services import clap_multi as _cm
+    body = payload or {}
+    try:
+        limit = max(0, int(body.get("limit") or 0))
+    except (TypeError, ValueError):
+        limit = 0
+    try:
+        batch = max(1, min(int(body.get("batch") or 25), 200))
+    except (TypeError, ValueError):
+        batch = 25
+    if bool(body.get("sync")):
+        res = _cm.backfill_sync(db, limit=limit, batch=batch)
+        return {"ok": bool(res.get("ok")), "started": False,
+                "result": res, "status": _cm.status(db)}
+    started = _cm.start_background(db, limit=limit, batch=batch)
+    return {"ok": True, "started": started,
+            "already_running": not started, "status": _cm.status(db)}
 
 
 @router.get("/heavy/replay")
@@ -1451,6 +1491,19 @@ def heavy_verify(db: Session = Depends(get_db)):
         tags_st = _ct_v.status(db)
     except Exception as e:  # noqa: BLE001
         tags_st = {"error": str(e)[:200]}
+    mw_st: dict = {}
+    try:
+        from app.services import clap_multi as _cm_v
+        mw_st = _cm_v.status(db)
+    except Exception as e:  # noqa: BLE001
+        mw_st = {"error": str(e)[:200]}
+    if clap_n and int(mw_st.get("windowed") or 0) < clap_n:
+        _mw_pct = float(mw_st.get("coverage_pct") or 0.0)
+        warnings.append(
+            f"Multi-window CLAP: {mw_st.get('windowed', 0)}/{clap_n} "
+            f"({_mw_pct:.1f}%) — можно пересчитать в «Тяжёлых функциях» "
+            "или `python -m app.backfill_clap_multi` (пока используется "
+            "старый single-window вектор).")
     if clap_n and int(tags_st.get("tagged") or 0) == 0:
         warnings.append(
             "CLAP-теги не собраны — запустите «Собрать теги» в «Тяжёлых "
@@ -1504,6 +1557,7 @@ def heavy_verify(db: Session = Depends(get_db)):
             "model", "prompt_count", "prompt_ready", "prompt_error",
             "embeddings", "tagged", "coverage_pct", "avg_tags",
             "running", "last", "error", "categories")},
+        "multiwin": mw_st,
         "redis": redis_res,
         "warnings": warnings,
     }

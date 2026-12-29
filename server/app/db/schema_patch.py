@@ -51,6 +51,9 @@ COLUMNS: list[tuple[str, str, str]] = [
     # Постоянный пропуск sonic-анализа (слишком длинный/большой/нет файла и т.п.):
     # без этого трек вечно остаётся "непроанализированным" и воркер крутит его по кругу.
     ("track_features", "skip_reason", "VARCHAR(64)"),
+    # 0.5.19: multi-window CLAP — отметка, что clap_audio уже пересчитан по
+    # 2–3 окнам (старые строки получают FALSE и попадают в backfill).
+    ("track_embeddings", "windowed", "BOOLEAN NOT NULL DEFAULT FALSE"),
     # Point 1: additive event logging. Nullable columns preserve old rows/clients.
     ("play_events", "event_id", "VARCHAR(128)"),
     ("play_events", "play_id", "VARCHAR(128)"),
@@ -170,6 +173,8 @@ INDEXES: list[tuple[str, str]] = [
      "CREATE INDEX IF NOT EXISTS ix_track_tags_model ON track_tags (model)"),
     ("ix_track_embeddings_model",
      "CREATE INDEX IF NOT EXISTS ix_track_embeddings_model ON track_embeddings (model)"),
+    ("ix_track_embeddings_model_windowed",
+     "CREATE INDEX IF NOT EXISTS ix_track_embeddings_model_windowed ON track_embeddings (model, windowed)"),
 ]
 
 

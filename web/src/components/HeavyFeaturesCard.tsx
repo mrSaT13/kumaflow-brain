@@ -4,7 +4,7 @@ import useSWR from "swr";
 import { useEffect, useState } from "react";
 import { Badge, Button, Card, Input } from "@/components/ui";
 import { api } from "@/lib/api";
-import type { ClapSelftest, HeavyFeatureGroup, HeavyFeatures, HeavyTagsGroup, HeavyVerify, WaveReplayStatus } from "@/lib/api";
+import type { ClapMultiwinStatus, ClapSelftest, HeavyFeatureGroup, HeavyFeatures, HeavyTagsGroup, HeavyVerify, WaveReplayStatus } from "@/lib/api";
 import { fmtErr, useToast } from "@/components/toasts";
 
 function Toggle({
@@ -114,6 +114,14 @@ export default function HeavyFeaturesCard() {
   const [tagsBusy, setTagsBusy] = useState(false);
   // 0.5.17.1: replay-бенчмарк из веба (baseline + Δ по каналам).
   const [replayBusy, setReplayBusy] = useState(false);
+  // 0.5.19: multi-window CLAP backfill.
+  const [mwBusy, setMwBusy] = useState(false);
+  const [mwLimit, setMwLimit] = useState("0");
+  const { data: mw, mutate: mutateMw } = useSWR<ClapMultiwinStatus>(
+    "/api/settings/heavy/clap-mw",
+    () => api.clapMultiwinStatus(),
+    { refreshInterval: 10000, shouldRetryOnError: false },
+  );
   const [replayMaxEvents, setReplayMaxEvents] = useState("120000");
   const [replayTopK, setReplayTopK] = useState("50");
   const [replayUserId, setReplayUserId] = useState("");
@@ -186,6 +194,27 @@ export default function HeavyFeaturesCard() {
       toast(fmtErr(e), "err");
     } finally {
       setTagsBusy(false);
+    }
+  }
+
+  async function runClapMw() {
+    setMwBusy(true);
+    try {
+      const r = await api.runClapMultiwin({
+        limit: Math.max(0, Number(mwLimit) || 0),
+        batch: 25,
+      });
+      toast(
+        r.started
+          ? "Multi-window CLAP запущен в фоне (тяжело по CPU)"
+          : "Multi-window CLAP уже идёт",
+        "ok",
+      );
+      mutateMw();
+    } catch (e: unknown) {
+      toast(fmtErr(e), "err");
+    } finally {
+      setMwBusy(false);
     }
   }
 
@@ -473,6 +502,55 @@ export default function HeavyFeaturesCard() {
           </Button>
           <span className="text-[11px] text-muted pb-2">
             Только чтение готовых эмбеддингов → {tags.prompt_count ?? 0} промптов; аудио не декодируется.
+          </span>
+        </div>
+      </Card>
+
+      <Card>
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <div className="text-sm font-semibold">Multi-window CLAP (2–3 окна на трек)</div>
+              {mw?.running ? (
+                <Badge tone="info">идёт</Badge>
+              ) : (mw?.pending ?? 0) === 0 && (mw?.total ?? 0) > 0 ? (
+                <Badge tone="ok">готово</Badge>
+              ) : (
+                <Badge>не пересчитано</Badge>
+              )}
+            </div>
+            <div className="text-xs text-muted mt-1">
+              Пересчитывает существующий <code>clap_audio</code> по 3 окнам (начало/середина/конец)
+              в один усреднённый 512-мерный вектор — RAM матрицы не растёт. Тяжело по CPU:
+              лучше небольшими лимитами или ночью; можно прерывать и продолжать.
+            </div>
+          </div>
+        </div>
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-2 mt-3">
+          <Meta label="clap_audio всего" value={mw?.total ?? 0} />
+          <Meta label="multi-window" value={mw?.windowed ?? 0} />
+          <Meta label="покрытие" value={`${mw?.coverage_pct ?? 0}%`} />
+          <Meta label="в очереди" value={mw?.pending ?? 0} />
+        </div>
+        {mw?.error ? (
+          <div className="text-[11px] text-rose-500 mt-2 break-all">{mw.error}</div>
+        ) : null}
+        <div className="flex flex-wrap items-end gap-3 mt-3">
+          <label className="block w-36">
+            <div className="text-xs text-muted mb-1">Лимит (0 = все)</div>
+            <Input
+              type="number"
+              min={0}
+              value={mwLimit}
+              onChange={(e) => setMwLimit(e.target.value)}
+              disabled={!!mw?.running || mwBusy}
+            />
+          </label>
+          <Button onClick={runClapMw} disabled={!!mw?.running || mwBusy}>
+            {mw?.running ? "Считаю…" : "Пересчитать multi-window"}
+          </Button>
+          <span className="text-[11px] text-muted pb-2">
+            1 трек ≈ 2–3 окна × 10с аудио; сначала можно 200–500 для проверки.
           </span>
         </div>
       </Card>

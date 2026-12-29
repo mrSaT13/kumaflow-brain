@@ -229,7 +229,8 @@ def _get_audio_session():
         return None
 
 
-def _clap_log_mel(path: Path) -> np.ndarray | None:
+def _clap_log_mel(path: Path, offset: float = 0.0,
+                  duration: float = 10.0) -> np.ndarray | None:
     """10с моно 48кГц -> log-mel [T, 64] как в ClapFeatureExtractor (rand_trunc).
 
     Xenova/clap-htsat-unfused обучен на 48кГц, n_fft=1024, hop=480,
@@ -239,11 +240,12 @@ def _clap_log_mel(path: Path) -> np.ndarray | None:
     """
     from app.services.audio_analysis import load_audio_mono as _load
 
-    y, _ = _load(str(path), sr=48000, offset=0.0, duration=10.0)
+    y, _ = _load(str(path), sr=48000, offset=float(offset),
+                 duration=float(duration))
     if y is None or len(y) == 0:
         return None
     y = np.asarray(y, dtype=np.float32).ravel()
-    max_len = 48000 * 10
+    max_len = int(48000 * max(1.0, float(duration)))
     if y.size < max_len:
         # padding="repeatpad": повторяем короткий фрагмент, потом нули
         reps = int(np.ceil(max_len / max(1, y.size)))
@@ -295,39 +297,14 @@ def _fit_audio_input(mel: np.ndarray, dims: list[int]) -> tuple[np.ndarray, str]
     return None
 
 
-def get_audio_embedding(path: str | Path, dim: int = 512) -> list[float] | None:
-    """Аудио -> нормализованный эмбеддинг CPU ONNX. None = фолбек на librosa.
-
-    Динозавр-friendly: opt-in флагом, 1 поток, 10с моно 48кГц в формате
-    ClapFeatureExtractor. Без модели/флага — тихо None.
-    """
+def _embed_mel(mel: np.ndarray, sess, dim: int = 512) -> list[float] | None:
+    """log-mel окно -> нормализованный CLAP-вектор. Общий код для 1/мульти-окон."""
     global _last_audio_error
-    _last_audio_error = ""
-    if not is_audio_available():
-        _last_audio_error = "clap audio недоступен (флаг/модель)"
-        return None
-    p = Path(path)
-    if not p.exists() or p.stat().st_size == 0:
-        _last_audio_error = f"файл не найден/пуст: {p}"
-        return None
     try:
-        sess = _get_audio_session()
-        if sess is None:
-            if not _last_audio_error:
-                _last_audio_error = "audio session не загрузилась"
-            return None
-        mel = _clap_log_mel(p)
-        if mel is None:
-            _last_audio_error = "не удалось декодировать аудио"
-            return None
-        try:
-            inputs = list(sess.get_inputs())
-            first = inputs[0]
-            dims = [int(d) if isinstance(d, int) else -1
-                    for d in (first.shape or [])]
-        except Exception as e:  # noqa: BLE001
-            _last_audio_error = f"inputs: {type(e).__name__}: {e}"
-            return None
+        inputs = list(sess.get_inputs())
+        first = inputs[0]
+        dims = [int(d) if isinstance(d, int) else -1
+                for d in (first.shape or [])]
         fitted = _fit_audio_input(mel, dims)
         if fitted is None:
             _last_audio_error = f"неподдерживаемая форма входа {dims}"
@@ -345,7 +322,6 @@ def get_audio_embedding(path: str | Path, dim: int = 512) -> list[float] | None:
                 else:
                     ort_inputs[inp.name] = np.zeros((1, 1), dtype=np.int64)
             else:
-                # прочие входы: нулевой тензор нужной формы (если есть)
                 try:
                     shp = [int(d) if isinstance(d, int) and d > 0 else 1
                            for d in (inp.shape or [1])]
@@ -372,4 +348,107 @@ def get_audio_embedding(path: str | Path, dim: int = 512) -> list[float] | None:
     except Exception as e:  # noqa: BLE001
         _last_audio_error = f"{type(e).__name__}: {e}"
         logger.warning("clap audio embedding failed: {}", e)
+        return None
+
+
+def get_audio_embedding(path: str | Path, dim: int = 512) -> list[float] | None:
+    """Аудио -> нормализованный эмбеддинг CPU ONNX (одно 10с-окно). None = фолбек."""
+    global _last_audio_error
+    _last_audio_error = ""
+    if not is_audio_available():
+        _last_audio_error = "clap audio недоступен (флаг/модель)"
+        return None
+    p = Path(path)
+    if not p.exists() or p.stat().st_size == 0:
+        _last_audio_error = f"файл не найден/пуст: {p}"
+        return None
+    try:
+        sess = _get_audio_session()
+        if sess is None:
+            if not _last_audio_error:
+                _last_audio_error = "audio session не загрузилась"
+            return None
+        mel = _clap_log_mel(p)
+        if mel is None:
+            _last_audio_error = "не удалось декодировать аудио"
+            return None
+        return _embed_mel(mel, sess, dim)
+    except Exception as e:  # noqa: BLE001
+        _last_audio_error = f"{type(e).__name__}: {e}"
+        logger.warning("clap audio embedding failed: {}", e)
+        return None
+
+
+def get_audio_embedding_multi(path: str | Path, duration_sec: float | None = None,
+                              dim: int = 512, windows: int = 3
+                              ) -> list[float] | None:
+    """0.5.19: multi-window CLAP — 2–3 окна (начало/середина/конец) -> один
+    512-мерный вектор (среднее нормализованных окон).
+
+    RAM не растёт: в матрицу/БД пишется один усреднённый вектор на трек.
+    Короткие треки (<=12с) — одно окно; 12–25с — два; длиннее — три.
+    """
+    global _last_audio_error
+    _last_audio_error = ""
+    if not is_audio_available():
+        _last_audio_error = "clap audio недоступен (флаг/модель)"
+        return None
+    p = Path(path)
+    if not p.exists() or p.stat().st_size == 0:
+        _last_audio_error = f"файл не найден/пуст: {p}"
+        return None
+    try:
+        sess = _get_audio_session()
+        if sess is None:
+            if not _last_audio_error:
+                _last_audio_error = "audio session не загрузилась"
+            return None
+        dur = 0.0
+        try:
+            dur = float(duration_sec or 0.0)
+        except (TypeError, ValueError):
+            dur = 0.0
+        if dur <= 0:
+            try:
+                from app.services.audio_analysis import get_audio_duration
+                dur = float(get_audio_duration(p) or 0.0)
+            except Exception:
+                dur = 0.0
+        try:
+            nwin = max(1, min(int(windows or 3), 3))
+        except (TypeError, ValueError):
+            nwin = 3
+        if dur >= 25.0 and nwin >= 3:
+            offs = [0.0, max(0.0, (dur - 10.0) / 2.0), max(0.0, dur - 10.0)]
+        elif dur >= 12.0 and nwin >= 2:
+            offs = [0.0, max(0.0, dur - 10.0)][:nwin]
+        else:
+            offs = [0.0]
+        vecs: list[np.ndarray] = []
+        for off in offs:
+            try:
+                mel = _clap_log_mel(p, offset=float(off), duration=10.0)
+            except Exception:
+                mel = None
+            if mel is None:
+                continue
+            v = _embed_mel(mel, sess, dim)
+            if v:
+                arr = np.asarray(v, dtype=np.float32)
+                nv = float(np.linalg.norm(arr))
+                if nv > 0:
+                    vecs.append(arr / nv)
+        if not vecs:
+            _last_audio_error = _last_audio_error or "не удалось декодировать аудио"
+            return None
+        mean = np.mean(np.vstack(vecs), axis=0).astype(np.float32)
+        n = float(np.linalg.norm(mean))
+        if n <= 0:
+            _last_audio_error = "нулевой multi-window эмбеддинг"
+            return None
+        _last_audio_error = ""
+        return (mean / n).tolist()
+    except Exception as e:  # noqa: BLE001
+        _last_audio_error = f"{type(e).__name__}: {e}"
+        logger.warning("clap multi-window embedding failed: {}", e)
         return None
