@@ -765,6 +765,11 @@ MOOD_PROMPTS: dict[str, str] = {
     "relaxed": "relaxed soft chill gentle music",
     "uplifting": "uplifting inspiring hopeful music",
     "tense": "tense nervous urgent suspense music",
+    # Все пилюли настроения из /api/wave/options (0.5.17): без «дыр» в
+    # семантическом пуле — иначе часть режимов осталась бы на старом фильтре.
+    "chill": "chill laid back relaxing groove music with soft beats",
+    "melancholic": "sad emotional melancholic music",
+    "dance": "dance music energetic club four on the floor beat",
 }
 
 ACTIVITY_PROMPTS: dict[str, str] = {
@@ -804,9 +809,25 @@ _ACTIVITY_TAGS: dict[str, list[str]] = {
 _MOOD_TAG_EXPAND: dict[str, list[str]] = {
     "calm": ["mood:calm", "mood:relaxing", "mood:peaceful", "energy:soft",
              "energy:quiet", "instrument:acoustic", "instrument:guitar"],
-    "relaxed": ["mood:relaxing", "mood:calm", "energy:soft", "instrument:acoustic"],
-    "warm": ["mood:calm", "mood:relaxing", "instrument:acoustic", "mood:romantic"],
+    "relaxed": ["mood:relaxing", "mood:calm", "energy:soft",
+                "instrument:acoustic"],
+    "warm": ["mood:calm", "mood:relaxing", "instrument:acoustic",
+             "mood:romantic"],
     "dreamy": ["mood:dreamy", "mood:calm", "energy:soft"],
+    "energetic": ["mood:energetic", "energy:high", "energy:fast",
+                  "energy:danceable"],
+    "happy": ["mood:happy", "mood:uplifting", "energy:high", "mood:funny"],
+    "chill": ["mood:chill", "mood:relaxing", "mood:calm", "energy:soft"],
+    "sad": ["mood:sad", "mood:lonely", "energy:slow", "energy:soft"],
+    "melancholic": ["mood:sad", "mood:lonely", "energy:slow", "mood:dreamy"],
+    "dark": ["mood:dark", "mood:mysterious", "mood:tense"],
+    "aggressive": ["mood:aggressive", "mood:angry", "energy:heavy",
+                   "energy:loud", "mood:tense"],
+    "dance": ["mood:energetic", "energy:danceable", "genre:dance",
+              "genre:electronic", "mood:happy"],
+    "tense": ["mood:tense", "mood:scary", "mood:mysterious"],
+    "romantic": ["mood:romantic", "mood:sensual", "energy:soft"],
+    "epic": ["mood:epic", "genre:soundtrack", "energy:high", "mood:uplifting"],
 }
 
 

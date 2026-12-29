@@ -256,6 +256,17 @@ def test_clap_tags_tag_similar_and_anchor_neighbors_fallbacks(monkeypatch):
     assert "acoustic" in _ct.semantic_prompt("mood", "calm")
     assert "era:1980s" in _ct.query_tags("decade", "1985")
     assert "energy:high" in _ct.query_tags("activity", "workout")
+    # Каждая пилюля настроения из /api/wave/options имеет и промпт, и теги
+    # (никаких «дыр» в семантическом пуле для не-спокойных режимов).
+    for code in _wave.MOOD_LABELS:
+        assert _ct.query_tags("mood", code), code
+        prompt = _ct.semantic_prompt("mood", code)
+        assert prompt and prompt != f"{code} music", code
+    for code in _ct.ACTIVITY_PROMPTS:
+        assert _ct.query_tags("activity", code), code
+    # русские названия нормализуются
+    assert "mood:dance" not in _ct.query_tags("mood", "Танцевальное")
+    assert "energy:danceable" in _ct.query_tags("mood", "Танцевальное")
 
 
 def test_heavy_status_and_tags_backfill_api(monkeypatch):
