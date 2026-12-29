@@ -26,7 +26,9 @@ logger = get_logger("library_snapshot")
 PREFIX = "lib_snapshot:"
 # TTL снимков (сек): чем тяжелее отчёт — тем реже.
 TTL = {
-    "overview": 15.0,
+    # 0.5.20.1: overview — несколько COUNT'ов по 88k+ треков; на i3 и 45 с
+    # достаточно, а мутации (скан/анализ) сбрасывают снимок сами.
+    "overview": 45.0,
     # 0.5.20.1: health/source_report/duplicates/покрытие Сонара — тяжёлые
     # проходы по 88k+ трекам. На i3 при TTL 60 с они конкурировали с
     # /api/wave/continue (старт волны уходил в ReadTimeout/429). Теперь
