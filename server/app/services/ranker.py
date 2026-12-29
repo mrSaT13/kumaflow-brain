@@ -322,10 +322,12 @@ def _load_model_blob(db):
 
 
 def _has_model_blob(db) -> bool:
+    # Только existence-запрос по ключу: не тянем многомегабайтный JSON модели
+    # на каждый GET /heavy (иначе статус тормозит).
     try:
-        row = _blob_row(db)
-        return bool(row is not None and isinstance(row.value, dict)
-                    and str(row.value.get("blob") or ""))
+        from app.db.models import AppSetting
+        return db.query(AppSetting.key).filter(
+            AppSetting.key == MODEL_BLOB_KEY).first() is not None
     except Exception:
         return False
 

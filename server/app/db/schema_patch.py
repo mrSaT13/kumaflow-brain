@@ -163,6 +163,13 @@ INDEXES: list[tuple[str, str]] = [
      "CREATE INDEX IF NOT EXISTS ix_scan_runs_started ON scan_runs (started_at DESC)"),
     ("ix_playlists_owner",
      "CREATE INDEX IF NOT EXISTS ix_playlists_owner ON playlists (owner_user_id)"),
+    # 0.5.18.1: статус тяжёлых функций считается каждые 10с и раньше делал
+    # seq-scan 86k строк с большими JSON/векторами (TrackTag/TrackEmbedding
+    # by model) — на Postgres это давало таймауты /api/settings/heavy.
+    ("ix_track_tags_model",
+     "CREATE INDEX IF NOT EXISTS ix_track_tags_model ON track_tags (model)"),
+    ("ix_track_embeddings_model",
+     "CREATE INDEX IF NOT EXISTS ix_track_embeddings_model ON track_embeddings (model)"),
 ]
 
 
