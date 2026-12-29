@@ -36,6 +36,12 @@ from app.workers.tasks import (
 logger = get_logger("api.scan")
 router = APIRouter(dependencies=[Depends(require_brain_auth)])
 
+# 0.5.20: полный скан библиотеки на 150k треков шёл 2 ч 01 мин и упирался в
+# прежний job_timeout=7200 ровно на финализации. Даём запас 6 ч; сам импорт
+# фиксируется success сразу после «Готово» (см. library_scan), поэтому даже
+# убитый на пост-шагах job больше не превращается в «Провалено».
+LIBRARY_JOB_TIMEOUT = 21600
+
 
 def _run_to_dict(r: ScanRun) -> dict:
     job_id = None
@@ -298,7 +304,7 @@ def _phase_spec(phase: str):
     if phase == "lyrics":
         return lyrics_fetch, 3600, {}
     if phase == "library":
-        return library_scan, 7200, {}
+        return library_scan, LIBRARY_JOB_TIMEOUT, {"local_import": None}
     if phase == "navidrome_reconcile":
         return navidrome_reconcile, 14400, {}
     if phase == "recanonicalize":
@@ -337,7 +343,13 @@ def _retry_run(run: ScanRun, db: Session) -> ScanRun:
 
 
 @router.post("/library", dependencies=[Depends(require_admin)])
-def start_library_scan(db: Session = Depends(get_db)):
+def start_library_scan(local_import: bool | None = None, db: Session = Depends(get_db)):
+    """Полный скан библиотеки.
+
+    0.5.20: ``local_import`` по умолчанию None = авто: при активном Navidrome
+    локальный импорт с диска выключен (disk:-дубли не создаются, /music
+    остаётся для аудио-анализа). ``?local_import=true`` — старое поведение.
+    """
     cfg = get_media_server_config(db)
     is_real = bool(cfg.get("url") and cfg["url"] not in ("http://localhost", "https://localhost"))
     # демо сидим только если реального сервера нет и база пуста
@@ -346,7 +358,8 @@ def start_library_scan(db: Session = Depends(get_db)):
         db.commit()
         seed_demo_library(str(server.id))
 
-    run = _start_run("library", library_scan, db, job_timeout=7200)
+    run = _start_run("library", library_scan, db, job_timeout=LIBRARY_JOB_TIMEOUT,
+                     job_kwargs={"local_import": local_import})
     return {"queued": True, "run_id": str(run.id)}
 
 

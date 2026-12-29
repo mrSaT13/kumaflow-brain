@@ -54,6 +54,9 @@ COLUMNS: list[tuple[str, str, str]] = [
     # 0.5.19: multi-window CLAP — отметка, что clap_audio уже пересчитан по
     # 2–3 окнам (старые строки получают FALSE и попадают в backfill).
     ("track_embeddings", "windowed", "BOOLEAN NOT NULL DEFAULT FALSE"),
+    # 0.5.20: трек Navidrome отсутствует в актуальном снимке (stale ID после
+    # рескана/удаления файла). NULL = в порядке; волна такие не отдаёт.
+    ("tracks", "missing_since", "TIMESTAMP"),
     # Point 1: additive event logging. Nullable columns preserve old rows/clients.
     ("play_events", "event_id", "VARCHAR(128)"),
     ("play_events", "play_id", "VARCHAR(128)"),
@@ -175,6 +178,9 @@ INDEXES: list[tuple[str, str]] = [
      "CREATE INDEX IF NOT EXISTS ix_track_embeddings_model ON track_embeddings (model)"),
     ("ix_track_embeddings_model_windowed",
      "CREATE INDEX IF NOT EXISTS ix_track_embeddings_model_windowed ON track_embeddings (model, windowed)"),
+    # 0.5.20: фильтр «трек есть в актуальном снимке Navidrome» в волне/плейлистах.
+    ("ix_tracks_missing_since",
+     "CREATE INDEX IF NOT EXISTS ix_tracks_missing_since ON tracks (missing_since)"),
 ]
 
 

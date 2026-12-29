@@ -558,10 +558,28 @@ def library_scan(run_id: str, *args, **kwargs) -> dict:
                 _finish_run(run_id, "success")
                 return {"status": "success", "tracks": total, "mode": "demo"}
 
-            # 0) Локальный диск (примонтированный том MUSIC_DIR): Navidrome про
-            # него ничего не знает, поэтому читаем теги сами. Дополняет данные
-            # из Navidrome (external_id с префиксом disk- не пересекаются).
-            disk = _scan_disk_music(run_id, server_row.id)
+            # 0) Локальный диск (примонтированный том MUSIC_DIR). 0.5.20: при
+            # активном Navidrome локальный импорт по умолчанию ВЫКЛЮЧЕН —
+            # раньше каждый «Сканировать библиотеку» создавал десятки тысяч
+            # disk:-дублей (они не матчились с Navidrome и засоряли библиотеку).
+            # /music остаётся источником файлов для аудио-анализа
+            # (resolve_local_file). Включить явно: local_import=True.
+            local_import = kwargs.get("local_import", None)
+            if local_import is None:
+                local_import = bool(
+                    server_row.type == "demo"
+                    or server_row.url in ("http://localhost", "https://localhost")
+                )
+            if local_import:
+                disk = _scan_disk_music(run_id, server_row.id)
+            else:
+                disk = {"files": 0, "tracks": 0, "artists": 0, "albums": 0,
+                        "music_dir": "", "already_linked": 0}
+                _append_log(
+                    run_id, "info",
+                    "Локальный импорт с диска пропущен: активен Navidrome — файлы "
+                    "/music используются только для аудио-анализа (disk:-дубли не создаются)",
+                )
 
             # реальный Navidrome — тянем через Subsonic API
             from app.db.models import Artist, Album
@@ -588,6 +606,10 @@ def library_scan(run_id: str, *args, **kwargs) -> dict:
 
             async def _do_fetch():
                 artists_cnt = albums_cnt = tracks_cnt = 0
+                # 0.5.20: снимок Navidrome полный? Любой сбойный ответ (страница
+                # альбомов/getAlbum/getArtist) → False, и мы НЕ помечаем треки
+                # missing_since: иначе недополученные песни пропали бы из волны.
+                snapshot_complete = True
                 # getArtists на большой библиотеке может отвечать дольше дефолтных
                 # 30 секунд httpx — ставим 120 и даём понятную ошибку при таймауте.
                 async with SubsonicClient(url, auth, timeout=120.0) as client:
@@ -628,7 +650,7 @@ def library_scan(run_id: str, *args, **kwargs) -> dict:
                         return aid
 
                     async def _store_album(alid, alb, fb_aid=None, fb_aname=None):
-                        nonlocal albums_cnt, tracks_cnt
+                        nonlocal albums_cnt, tracks_cnt, snapshot_complete
                         alname = alb.get("name") or alb.get("title") or "Unknown Album"
                         if not alid:
                             return
@@ -662,6 +684,7 @@ def library_scan(run_id: str, *args, **kwargs) -> dict:
                         try:
                             alb_detail = await client.get_album(alid)
                         except Exception as e:
+                            snapshot_complete = False
                             _append_log(run_id, "warn", f"getAlbum {alid} failed: {e}")
                             return
                         songs = alb_detail.get("song") or []
@@ -727,6 +750,7 @@ def library_scan(run_id: str, *args, **kwargs) -> dict:
                         try:
                             _page = await client.get_album_list2(type_="alphabeticalByName", size=_page_size, offset=_page_offset)
                         except Exception as e:
+                            snapshot_complete = False
                             _append_log(run_id, "warn", f"getAlbumList2 offset={_page_offset} failed: {e}")
                             break
                         if not _page:
@@ -798,6 +822,7 @@ def library_scan(run_id: str, *args, **kwargs) -> dict:
                         try:
                             detail = await client.get_artist(aid)
                         except Exception as e:
+                            snapshot_complete = False
                             _append_log(run_id, "warn", f"getArtist {aid} failed: {e}")
                             continue
                         albums = detail.get("album") or []
@@ -835,6 +860,7 @@ def library_scan(run_id: str, *args, **kwargs) -> dict:
                             try:
                                 alb_detail = await client.get_album(alid)
                             except Exception as e:
+                                snapshot_complete = False
                                 _append_log(run_id, "warn", f"getAlbum {alid} failed: {e}")
                                 continue
                             songs = alb_detail.get("song") or []
@@ -901,13 +927,18 @@ def library_scan(run_id: str, *args, **kwargs) -> dict:
                                 if r2:
                                     r2.processed_items = total_artists + jdx + 1
                             _append_log(run_id, "info", f"Обработано альбомов: {jdx+1}/{total_albums}, артистов: {artists_cnt}, треков: {tracks_cnt}")
+                if not snapshot_complete:
+                    _append_log(run_id, "warn",
+                                "Снимок Navidrome неполный (часть ответов не получена) — "
+                                "пометка отсутствующих треков будет пропущена")
                 _append_log(run_id, "info", f"Готово — артистов: {artists_cnt}, альбомов: {albums_cnt}, треков: {tracks_cnt}")
                 with session_scope() as db2:
                     r2 = db2.get(ScanRun, run_id)
                     if r2:
                         r2.total_items = total_artists + total_albums
                         r2.processed_items = total_artists + total_albums
-                return {"artists": artists_cnt, "albums": albums_cnt, "tracks": tracks_cnt}
+                return {"artists": artists_cnt, "albums": albums_cnt, "tracks": tracks_cnt,
+                        "snapshot_complete": snapshot_complete}
 
             try:
                 result = asyncio.run(_do_fetch())
@@ -928,26 +959,41 @@ def library_scan(run_id: str, *args, **kwargs) -> dict:
                             "mode": "disk", "navidrome_error": str(e_navi)}
                 raise
 
+            # 0.5.20: импорт из Navidrome завершён («Готово — …» уже в логе).
+            # Фиксируем успех СРАЗУ, до необязательных сверки/автослияния: RQ
+            # может убить job по job_timeout посреди пост-шагов, и раньше run
+            # оставался running, а сторож потом писал «Провалено» уже после
+            # того, как все треки импортированы.
+            if _is_cancelled(run_id):
+                logger.info("library_scan cancelled after import: {}", run_id)
+                return {"status": "failure", "error": "Отменено пользователем"}
+            _finish_run(run_id, "success")
+
             # Сверка старых ID с текущим снимком Navidrome. Старые записи не
             # удаляются: они сшиваются с актуальной записью, чтобы сохранить
-            # features, историю, лайки, плейлисты и статистику.
+            # features, историю, лайки, плейлисты и статистику. Неполный снимок
+            # (были сбойные ответы) не используем для пометки missing_since.
             if seen_navidrome_ids:
                 try:
                     from app.services import dedup as _dd
 
+                    _snap_complete = bool(result.get("snapshot_complete", False))
                     with session_scope() as db3:
                         _rec = _dd.reconcile_navidrome_snapshot(
                             db3,
                             str(server_row.id),
                             seen_navidrome_ids,
                             dry_run=False,
+                            mark_missing=_snap_complete,
                         )
-                    if _rec.get("merged"):
+                    if _rec.get("merged") or _rec.get("marked_missing") or _rec.get("restored_present"):
                         _append_log(
                             run_id, "info",
-                            f"Сверка ID Navidrome:_current {_rec.get('current', 0)}, "
-                            f"старых {_rec.get('stale', 0)}, сшито {_rec['merged']}, "
-                            f"групп {_rec.get('groups', 0)}, осталось без пары {_rec.get('remaining_stale', 0)}",
+                            f"Сверка ID Navidrome: текущих {_rec.get('current', 0)}, "
+                            f"старых {_rec.get('stale', 0)}, сшито {_rec.get('merged', 0)}, "
+                            f"групп {_rec.get('groups', 0)}, осталось без пары {_rec.get('remaining_stale', 0)}, "
+                            f"помечено отсутствующими {_rec.get('marked_missing', 0)}, "
+                            f"возвращено в выдачу {_rec.get('restored_present', 0)}",
                         )
                 except Exception as e_rc:  # noqa: BLE001 — сверка не роняет сканирование
                     _append_log(run_id, "warn", f"Сверка ID Navidrome пропущена: {e_rc}")
@@ -1185,9 +1231,11 @@ def navidrome_reconcile(run_id: str, *args, **kwargs) -> dict:
                     f"Текущих ID Navidrome: {len(current_ids)}, "
                     f"альбомов: {len(current_album_ids)}, артистов: {len(current_artist_ids)}",
                 )
-                return total
+                return {"albums": total, "failed_albums": failed_albums}
 
-        total = asyncio.run(_collect_snapshot())
+        snap_info = asyncio.run(_collect_snapshot()) or {}
+        failed_albums = int(snap_info.get("failed_albums") or 0)
+        total = int(snap_info.get("albums") or 0)
 
         if not current_ids:
             raise RuntimeError("Navidrome вернул пустой снимок — сверка пропущена")
@@ -1281,6 +1329,9 @@ def navidrome_reconcile(run_id: str, *args, **kwargs) -> dict:
                 current_artist_ids=current_artist_ids,
                 dry_run=False,
                 progress=_reconcile_progress,
+                # Часть getAlbum могли не отдать (failed_albums): треки таких
+                # альбомов не помечаем missing_since, чтобы не спрятать живые.
+                mark_guard_albums=bool(failed_albums),
             )
 
         _progress(total, total)
@@ -1289,6 +1340,8 @@ def navidrome_reconcile(run_id: str, *args, **kwargs) -> dict:
             f"Сверка завершена: текущих {result.get('current', 0)}, "
             f"старых {result.get('stale', 0)}, групп {result.get('groups', 0)}, "
             f"сшито {result.get('merged', 0)}, без пары {result.get('remaining_stale', 0)}, "
+            f"помечено отсутствующими {result.get('marked_missing', 0)}, "
+            f"возвращено в выдачу {result.get('restored_present', 0)}, "
             f"удалено альбомов {result.get('deleted_albums', 0)}, "
             f"артистов {result.get('deleted_artists', 0)}",
         )

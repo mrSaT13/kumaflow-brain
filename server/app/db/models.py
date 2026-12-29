@@ -105,6 +105,10 @@ class Track(Base):
     last_played_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     rating: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     cover_art_id: Mapped[Optional[str]] = mapped_column(String(256), nullable=True)
+    # 0.5.20: трек Navidrome, которого нет в актуальном снимке («Сверка ID»/
+    # скан библиотеки). NULL = всё в порядке; дата = помечен отсутствующим.
+    # Волна/плейлисты такие треки не отдают (services/playable.playable_filter).
+    missing_since: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, index=True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

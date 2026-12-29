@@ -763,6 +763,25 @@ def _meta_ru_ids(db, ids: list) -> set:
     return out
 
 
+def _drop_missing_tracks(ids: list[str] | None, meta: dict[str, Any]) -> tuple[list[str], int]:
+    """0.5.20: убрать из списка id треки, помеченные missing_since.
+
+    missing_since ставится сверкой ID/сканом библиотеки для треков Navidrome,
+    которых нет в актуальном снимке (sEDB5…/OfX8W…/z66hS… и ещё ~3.4 тыс.).
+    ``meta`` — {track_id: Track}; треки без строки в meta не трогаем.
+    Возвращает (оставшиеся id, сколько отброшено).
+    """
+    out: list[str] = []
+    dropped = 0
+    for c in (ids or []):
+        t = meta.get(c)
+        if getattr(t, "missing_since", None) is not None:
+            dropped += 1
+            continue
+        out.append(c)
+    return out, dropped
+
+
 def _resolve_ids(db, ids: list[str]) -> list[str]:
     """uuid как есть, external_id (мобильный id) -> наш track_id. Не падает на PG."""
     from app.services.track_resolve import resolve_track_ids as _r
@@ -5024,6 +5043,18 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                     meta[str(t.id)] = t
             except Exception:
                 pass
+    # 0.5.20: не отдавать треки Navidrome, которых нет в актуальном снимке
+    # (missing_since помечается сверкой ID/сканом). Основной и recall-пул уже
+    # отфильтрованы через playable.playable_filter, но сюда приходят ещё
+    # radio/vector/anchor/CLAP/extra-соседи — режем и их.
+    try:
+        cand, _n_missing = _drop_missing_tracks(cand, meta)
+        if _n_missing:
+            from app.core.logging import get_logger as _glm
+
+            _glm("wave").info("wave: отброшено {} отсутствующих в Navidrome треков", _n_missing)
+    except Exception:
+        pass
     # Фичи кандидатов — одним проходом чанками. Нужны ДО дедупа: когда у
     # одной песни два row id, побеждает тот, у которого есть анализ. Иначе
     # дедуп оставлял непроанализированный дубль, а жёсткий mood-фильтр его

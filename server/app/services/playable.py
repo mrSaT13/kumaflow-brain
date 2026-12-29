@@ -65,11 +65,14 @@ def has_playable_tracks(db) -> bool:
 
         playable_row = (
             db.query(Track.id)
-            .filter(or_(
-                Track.external_id.is_(None),
-                and_(
-                    ~Track.external_id.like("disk:%"),
-                    ~Track.external_id.like("demo-%"),
+            .filter(and_(
+                Track.missing_since.is_(None),
+                or_(
+                    Track.external_id.is_(None),
+                    and_(
+                        ~Track.external_id.like("disk:%"),
+                        ~Track.external_id.like("demo-%"),
+                    ),
                 ),
             ))
             .limit(1)
@@ -131,11 +134,16 @@ def playable_filter(db):
 
     from app.db.models import Track
 
-    return or_(
-        Track.external_id.is_(None),
-        and_(
-            ~Track.external_id.like("disk:%"),
-            ~Track.external_id.like("demo-%"),
+    # 0.5.20: треки, помеченные missing_since (нет в актуальном снимке
+    # Navidrome — сверка ID/скан библиотеки), тоже не играбельны.
+    return and_(
+        Track.missing_since.is_(None),
+        or_(
+            Track.external_id.is_(None),
+            and_(
+                ~Track.external_id.like("disk:%"),
+                ~Track.external_id.like("demo-%"),
+            ),
         ),
     )
 
@@ -157,11 +165,11 @@ def playable_ids(db, ids: list[str]) -> tuple[list[str], int]:
         return list(ids), 0
     from app.db.models import Track
 
-    rows = db.query(Track.id, Track.external_id).filter(Track.id.in_(list(ids))).all()
+    rows = db.query(Track.id, Track.external_id, Track.missing_since).filter(Track.id.in_(list(ids))).all()
     good: list[str] = []
     bad = 0
-    for rid, ext in rows:
-        if is_playable(ext):
+    for rid, ext, missing in rows:
+        if is_playable(ext) and missing is None:
             good.append(str(rid))
         else:
             bad += 1

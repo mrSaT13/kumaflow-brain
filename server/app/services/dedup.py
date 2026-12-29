@@ -14,6 +14,7 @@ import os
 import re
 import unicodedata
 from collections import defaultdict
+from datetime import datetime
 from functools import lru_cache
 from typing import Callable
 
@@ -942,6 +943,80 @@ def _prune_stale_catalog_rows(
     return result
 
 
+def mark_missing_tracks(
+    db,
+    server_id: str,
+    current_external_ids: set[str] | list[str] | tuple[str, ...],
+    *,
+    album_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+    exclude_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+    dry_run: bool = False,
+    now: datetime | None = None,
+) -> dict:
+    """0.5.20: пометить ``missing_since`` треки Navidrome, которых нет в снимке.
+
+    ``current_external_ids`` — актуальные ID из Navidrome («Сверка ID» / скан
+    библиотеки). Строки с external_id из снимка — снимаем пометку (трек
+    вернулся); строки Navidrome (не disk:/demo-) вне снимка — помечаем датой;
+    локальные disk:-строки не трогаем. Если передан ``album_ids``, треки
+    текущих альбомов не помечаем: их мог не отдать getAlbum при частичном
+    сбое (альбом в снимке, песен нет). Пустой снимок = ничего не делаем
+    (защита от «пометить всё»).
+
+    Возвращает ``{marked, restored, missing_total, present}``.
+    """
+    current = {str(x) for x in (current_external_ids or []) if x}
+    if not current:
+        return {"marked": 0, "restored": 0, "missing_total": 0, "present": 0,
+                "skipped": "empty_snapshot"}
+    albums = {str(x) for x in (album_ids or []) if x}
+    excluded = {str(x) for x in (exclude_ids or []) if x}
+    rows = (
+        db.query(Track.id, Track.external_id, Track.album_external_id, Track.missing_since)
+        .filter(Track.server_id == server_id)
+        .all()
+    )
+    to_mark: list[str] = []
+    to_restore: list[str] = []
+    missing_total = 0
+    present = 0
+    stamp = now or datetime.utcnow()
+    for rid, ext, alb, ms in rows:
+        if is_local_source(str(ext or "")):
+            continue
+        ext_s = str(ext or "")
+        if ext_s in current:
+            present += 1
+            if ms is not None:
+                to_restore.append(str(rid))
+        elif str(rid) in excluded:
+            # dry-run превью: строка будет слита с актуальной — не «пропавшая»
+            continue
+        elif albums and str(alb or "") in albums:
+            # Альбом есть в снимке, а трек не пришёл — вероятно, getAlbum не
+            # ответил; не прячем трек, оставляем как было.
+            if ms is not None:
+                missing_total += 1
+        elif ms is None:
+            to_mark.append(str(rid))
+            missing_total += 1
+        else:
+            missing_total += 1
+    if dry_run:
+        return {"marked": len(to_mark), "restored": len(to_restore),
+                "missing_total": missing_total, "present": present}
+    for i in range(0, len(to_mark), 500):
+        chunk = to_mark[i:i + 500]
+        db.query(Track).filter(Track.id.in_(chunk)).update(
+            {"missing_since": stamp}, synchronize_session="fetch")
+    for i in range(0, len(to_restore), 500):
+        chunk = to_restore[i:i + 500]
+        db.query(Track).filter(Track.id.in_(chunk)).update(
+            {"missing_since": None}, synchronize_session="fetch")
+    return {"marked": len(to_mark), "restored": len(to_restore),
+            "missing_total": missing_total, "present": present}
+
+
 def reconcile_navidrome_snapshot(
     db,
     server_id: str,
@@ -951,12 +1026,17 @@ def reconcile_navidrome_snapshot(
     current_artist_ids: set[str] | list[str] | tuple[str, ...] | None = None,
     dry_run: bool = True,
     progress: Callable[[str, int, int], None] | None = None,
+    mark_missing: bool = True,
+    mark_guard_albums: bool = False,
 ) -> dict:
     """Merge stale KumaFlow rows into the IDs returned by the current Navidrome scan.
 
     The snapshot is trusted only for the supplied server. Stale Navidrome rows
     are never deleted outright: they are merged into the current row so
     features, history, likes, ratings, stats and playlists survive.
+    Remaining unmatched Navidrome rows (без пары) получают ``missing_since``
+    (0.5.20) и перестают попадать в волну/плейлисты, пока не вернутся в
+    снимок.
     """
     current_ids = {str(item) for item in (current_external_ids or []) if item}
     album_ids = {str(item) for item in (current_album_ids or []) if item}
@@ -1042,6 +1122,17 @@ def reconcile_navidrome_snapshot(
         stale_catalog = _prune_stale_catalog_rows(
             db, server_id, album_ids, artist_ids, dry_run=True,
         )
+        missing_preview = {"marked": 0, "restored": 0, "missing_total": 0}
+        if mark_missing:
+            try:
+                missing_preview = mark_missing_tracks(
+                    db, server_id, current_ids,
+                    album_ids=(album_ids if mark_guard_albums else None),
+                    exclude_ids=scheduled_drops,
+                    dry_run=True,
+                )
+            except Exception as exc:  # noqa: BLE001 — превью не должно ронять план
+                logger.warning("navidrome missing preview failed: {}", exc)
         return {
             "ok": True,
             "dry_run": True,
@@ -1053,6 +1144,8 @@ def reconcile_navidrome_snapshot(
             "unmatched": max(0, len(stale_rows) - len(scheduled_drops & {str(row.id) for row in stale_rows})),
             "stale_albums": stale_catalog["albums"],
             "stale_artists": stale_catalog["artists"],
+            "missing_to_mark": missing_preview.get("marked", 0),
+            "missing_to_restore": missing_preview.get("restored", 0),
             "plan": plan,
         }
 
@@ -1082,6 +1175,21 @@ def reconcile_navidrome_snapshot(
         db, server_id, album_ids, artist_ids, dry_run=False,
     )
 
+    # 0.5.20: оставшиеся без пары stale-строки помечаем missing_since, чтобы
+    # волна/плейлисты их не отдавали (раньше sEDB5…/OfX8W…/z66hS… висели в
+    # выдаче и станция получала «Song not found»/JSON вместо аудио).
+    mark_res = {"marked": 0, "restored": 0, "missing_total": 0}
+    if mark_missing:
+        try:
+            mark_res = mark_missing_tracks(
+                db, server_id, current_ids,
+                album_ids=(album_ids if mark_guard_albums else None),
+                dry_run=False,
+            )
+        except Exception as exc:  # noqa: BLE001 — пометка не должна ронять сверку
+            logger.warning("navidrome missing mark failed: {}", exc)
+            db.rollback()
+
     return {
         "ok": True,
         "dry_run": False,
@@ -1092,6 +1200,9 @@ def reconcile_navidrome_snapshot(
         "merged": merged,
         "failed": failed,
         "remaining_stale": remaining,
+        "marked_missing": mark_res.get("marked", 0),
+        "restored_present": mark_res.get("restored", 0),
+        "missing_total": mark_res.get("missing_total", 0),
         "deleted_albums": stale_catalog["albums"],
         "deleted_artists": stale_catalog["artists"],
     }
