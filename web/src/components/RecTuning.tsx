@@ -78,7 +78,7 @@ function AppliedNow({ scope, log }: {
   );
 }
 
-type Kind = "int" | "float" | "ints" | "floats" | "weights";
+type Kind = "int" | "float" | "ints" | "floats" | "weights" | "bool";
 type F = { key: string; label: string; hint?: string; kind: Kind; len?: number };
 
 const WEIGHT_SUBS = ["audio", "genre", "artist", "behavior", "collab", "novelty"];
@@ -102,7 +102,7 @@ const GROUPS: { id: string; title: string; desc: string; fields: F[] }[] = [
   },
   {
     id: "character", title: "Характер волны",
-    desc: "Веса холодной/тёплой волны, случайность, осторожность к скипам, мелкие бонусы.",
+    desc: "Веса холодной/тёплой волны, случайность, осторожность к скипам, мелкие бонусы. Коллаборация выключена → её вес (collab) отбрасывается, остальные перенормируются в сумме 1; включена → доля collab зажата в коридоре из группы «Коллаборация».",
     fields: [
       { key: "likes_threshold", label: "Лайков до «тёплой» волны", kind: "int" },
       { key: "weights_cold", label: "Веса холодной", kind: "weights" },
@@ -132,6 +132,16 @@ const GROUPS: { id: string; title: string; desc: string; fields: F[] }[] = [
       { key: "wave_cross_batch_cap", label: "Кап артиста между пачками", hint: "1 — артист из хвоста очереди не вернётся при следующей дозаправке", kind: "int" },
       { key: "wave_genre_cap", label: "Кап жанра в пачке", hint: "0 = половина пачки", kind: "int" },
       { key: "wave_mood_cap", label: "Кап настроения в пачке", hint: "0 = выключен", kind: "int" },
+    ],
+  },
+  {
+    id: "collab", title: "Коллаборация (opt-in)",
+    desc: "Рекомендации похожих слушателей. По умолчанию ВЫКЛЮЧЕНО — волна строится только по личному вкусу. При включении доля коллаборации в скоре зажата в коридоре мин–макс (10–25% по умолчанию) и работает только если на сервере достаточно слушателей с сигналами (лайки/плейлисты).",
+    fields: [
+      { key: "enabled", label: "Включить коллаборацию в волне", hint: "явный opt-in: без него чужие лайки и плейлисты в волну не попадают", kind: "bool" },
+      { key: "min_users", label: "Минимум слушателей с сигналами", hint: "на том же сервере; ниже порога коллаборация не применяется", kind: "int" },
+      { key: "min_weight", label: "Мин. доля коллаборации в скоре", hint: "0–0.5; ниже не опускаемся, даже если сырой вес меньше", kind: "float" },
+      { key: "max_weight", label: "Макс. доля коллаборации в скоре", hint: "0–0.5; выше не поднимаемся, даже если сырой вес больше", kind: "float" },
     ],
   },
   {
@@ -244,7 +254,7 @@ const PRESETS: { id: string; title: string; desc: string; set: Record<string, nu
   },
 ];
 
-type Num = number | number[] | Record<string, number>;
+type Num = number | number[] | Record<string, number> | boolean;
 
 function getEff(effective: Record<string, Record<string, unknown>> | undefined, g: string, k: string): unknown {
   return effective?.[g]?.[k];
@@ -309,6 +319,10 @@ export default function RecTuning() {
     const v = parseFloat(raw);
     if (!Number.isFinite(v)) return;
     setDirty((m) => ({ ...m, [`${g}.${k}`]: { ...cur, [sub]: v } }));
+  }
+
+  function setBool(g: string, k: string, v: boolean) {
+    setDirty((m) => ({ ...m, [`${g}.${k}`]: v }));
   }
 
   const dirtyCount = Object.keys(dirty).length;
@@ -378,6 +392,21 @@ export default function RecTuning() {
 
   const fieldInput = (g: string, f: F, grey: boolean) => {
     const dis = busy || !isAdmin || grey;
+    if (f.kind === "bool") {
+      const on = !!valOf(g, f.key);
+      return (
+        <label className="inline-flex items-center gap-2 cursor-pointer text-xs">
+          <input
+            type="checkbox"
+            checked={on}
+            disabled={dis}
+            onChange={(e) => setBool(g, f.key, e.target.checked)}
+            className="w-4 h-4 accent-black dark:accent-white shrink-0"
+          />
+          <span>{on ? "включено" : "выключено"}</span>
+        </label>
+      );
+    }
     if (f.kind === "weights") {
       const cur = (valOf(g, f.key) as Record<string, number> | undefined) ?? {};
       return (
@@ -428,6 +457,14 @@ export default function RecTuning() {
 
   const usersList = useMemo(() => users?.users ?? [], [users]);
 
+  // 0.5.16: живая сводка opt-in коллаборации по эффективным значениям.
+  const cbEff = {
+    enabled: !!getEff(eff, "collab", "enabled"),
+    min_users: Number(getEff(eff, "collab", "min_users") ?? 3),
+    min_weight: Number(getEff(eff, "collab", "min_weight") ?? 0.10),
+    max_weight: Number(getEff(eff, "collab", "max_weight") ?? 0.25),
+  };
+
   return (
     <>
       <Card>
@@ -464,6 +501,23 @@ export default function RecTuning() {
       </Card>
       <div className="h-4" />
       <Card>
+        <div className="flex items-center gap-2 flex-wrap mb-1">
+          <span className="font-medium text-sm">Коллаборация в волне</span>
+          {cbEff.enabled
+            ? <Badge tone="ok">включена — доля {Math.round(cbEff.min_weight * 100)}–{Math.round(cbEff.max_weight * 100)}%, порог {cbEff.min_users} слуш.</Badge>
+            : <Badge tone="default">выключена — только личный вкус</Badge>}
+        </div>
+        <div className="text-xs text-muted">
+          {cbEff.enabled
+            ? <>Доля коллаборации в скоре зажата в коридор {Math.round(cbEff.min_weight * 100)}–{Math.round(cbEff.max_weight * 100)}%, остальные каналы делят остаток. Канал применится, только если на сервере не меньше {cbEff.min_users} слушателей с сигналами (лайки/плейлисты); иначе волна останется личной.</>
+            : <>Коллаборация выключена: вес <code>collab</code> убирается из весов волны, остальные перенормируются в сумму 1, чужие лайки/плейлисты и общий co-occurrence в волну не попадают. Включите тумблер «Включить коллаборацию в волне» ниже (в глобальных рамках или в личном оверлее слушателя) — волна покажет на странице «Моя волна», сколько слушателей с сигналами нашлось и применился ли канал.</>}
+        </div>
+        <div className="text-[11px] text-muted mt-1.5">
+          Это тот же opt-in, что и в социальных поверхностях (сравнение вкусов, похожие слушатели): по умолчанию социальные сигналы не подмешиваются в рекомендации.
+        </div>
+      </Card>
+      <div className="h-4" />
+      <Card>
         <div className="font-medium text-sm mb-1">Пресеты</div>
         <div className="flex gap-2 flex-wrap">
           {PRESETS.map((p) => (
@@ -485,7 +539,7 @@ export default function RecTuning() {
           <Card key={g.id}>
             <div className="flex items-center gap-2 flex-wrap mb-1">
               <span className="font-medium text-sm">{g.title}</span>
-              {!scope && (
+              {!scope && g.id !== "collab" && (
                 <label className="flex items-center gap-2 cursor-pointer ml-auto text-xs">
                   <input
                     type="checkbox"

@@ -349,13 +349,16 @@ def seed_taste(user_id: str, payload: SeedTasteIn, db: Session = Depends(get_db)
         seen_fav.add(tid)
         # merge, а не add: идемпотентно и по identity-map сессии
         # (двойной клик / повторный сид не роняет commit).
-        db.merge(Favorite(user_id=u.id, track_id=tid))
+        # source='onboarding': это выбор в мастере, а не реальный лайк —
+        # не должен делать холодного слушателя «тёплым» (см. wave._weights).
+        db.merge(Favorite(user_id=u.id, track_id=tid, source="onboarding"))
         fav_added += 1
 
     def _hist(tid: str, n: int = 1) -> None:
         nonlocal hist_added
         for _ in range(n):
-            db.add(PlayHistory(user_id=u.id, track_id=tid, played_at=datetime.utcnow()))
+            db.add(PlayHistory(user_id=u.id, track_id=tid,
+                               played_at=datetime.utcnow(), source="onboarding"))
             hist_added += 1
 
     # явные треки → лайки

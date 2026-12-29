@@ -3,7 +3,7 @@
 import Link from "next/link";
 import useSWR from "swr";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowRight, Heart, Loader2, Play, ThumbsDown } from "lucide-react";
+import { ArrowDown, ArrowRight, Heart, Loader2, Play, Radio, RotateCcw, Sparkles, ThumbsDown } from "lucide-react";
 import { Button, Card, PageHeader, Section } from "@/components/ui";
 import { useToast, fmtErr } from "@/components/toasts";
 import { api } from "@/lib/api";
@@ -21,7 +21,15 @@ type WaveTrack = {
   track_id: string; title: string; artist_name?: string; score: number; reason: string;
   mood?: string | null; moods?: string[]; energy?: number | null; tempo?: number | null;
   cover_art_id?: string | null; comp?: WaveComp | null; like?: boolean | null;
+  /** 0.5.16: ведущий канал скоринга + топ-3 канала и их веса (чипы «почему»). */
+  channel?: string; top_channels?: string[]; channels?: Record<string, number>;
+  score_breakdown?: Record<string, string | number>;
 };
+
+type WaveCollabMeta = { enabled: boolean; applied: boolean; users: number; min_users: number; reason: string };
+type WavePoolMeta = { cold_profile: boolean; recall: boolean; radio_anchor: boolean; collab_tracks: number };
+type WaveMeta = { collab?: WaveCollabMeta; pool?: WavePoolMeta; channel_mix?: Record<string, number> };
+type SeedKind = "artist" | "album" | "track" | "genre" | "mood" | "activity" | "decade";
 
 type WaveEvent = { track_id: string; action: string; position_sec?: number };
 
@@ -99,6 +107,31 @@ const COMP_LABELS: { key: keyof WaveComp; label: string }[] = [
   { key: "clap", label: "clap" },
 ];
 
+// 0.5.16: человекочитаемые названия каналов скоринга (channel / top_channels / channel_mix).
+const CHANNEL_LABEL: Record<string, string> = {
+  audio: "аудио", genre: "жанр", artist: "артист", behavior: "поведение",
+  collab: "коллаб", novelty: "новизна", explore: "разведка",
+  timbre: "тембр", knn: "k-NN", clap: "clap",
+};
+
+const SEED_KIND_LABEL: Record<string, string> = {
+  artist: "артист", track: "трек", album: "альбом", genre: "жанр",
+  mood: "настроение", activity: "занятие", decade: "десятилетие",
+};
+
+const ACTIVITY_OPTIONS: { code: string; label: string }[] = [
+  { code: "work", label: "Работаю" },
+  { code: "study", label: "Глубокая работа" },
+  { code: "workout", label: "Тренировка" },
+  { code: "rest", label: "Медитация" },
+  { code: "sleep", label: "Сон" },
+  { code: "walk", label: "Прогулка" },
+  { code: "commute", label: "В дороге" },
+  { code: "party", label: "Вечеринка" },
+];
+
+const DECADE_OPTIONS = [2020, 2010, 2000, 1990, 1980, 1970, 1960, 1950];
+
 export default function WavePage() {
   const { users, userId, setUserId, isMine } = useCurrentUser();
   const [mood, setMood] = useState("");
@@ -118,6 +151,18 @@ export default function WavePage() {
   const [drift, setDrift] = useState<{ severity: string; consecutive_skips: number; temp_banned_genres: string[] } | null>(null);
   const [adaptive, setAdaptive] = useState<string | null>(null);
   const [lastBatch, setLastBatch] = useState<number | null>(null);
+  // 0.5.16: видимость каналов — состояние opt-in коллаборации, пул и раскладка пачки.
+  const [meta, setMeta] = useState<WaveMeta>({});
+  // 0.5.16: якорь радио (артист/альбом/трек/жанр/настроение/занятие/десятилетие).
+  const [seedKind, setSeedKind] = useState<SeedKind>("artist");
+  const [seedArtist, setSeedArtist] = useState("");
+  const [seedAlbum, setSeedAlbum] = useState("");
+  const [seedTrack, setSeedTrack] = useState("");
+  const [seedGenre, setSeedGenre] = useState("");
+  const [seedMood, setSeedMood] = useState("");
+  const [seedActivity, setSeedActivity] = useState("work");
+  const [seedDecade, setSeedDecade] = useState("2010");
+  const [seedBusy, setSeedBusy] = useState(false);
   const toast = useToast();
   const itemRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const listRef = useRef<HTMLDivElement>(null);
@@ -144,6 +189,13 @@ export default function WavePage() {
   const ids = useMemo(() => users ?? [], [users]);
 
   const { data: profile } = useSWR(userId ? ["wave-moods", userId] : null, () => api.userProfile(userId));
+  // 0.5.16: активный якорь радио (WaveSeed) — капсула «Волна по …» + сброс.
+  const { data: seedData, mutate: mutateSeed } = useSWR(
+    userId ? ["wave-seed", userId] : null,
+    () => api.waveSeedGet(userId).catch(() => null),
+    { refreshInterval: 30000 },
+  );
+  const activeSeed = seedData?.seed ?? null;
   // Handoff из того же слепка /live (без отдельного поллинга /resume:
   // два поллинга видели разные снапшоты и «Сейчас» спорил с «Продолжить»).
   const [liveMeta, setLiveMeta] = useState<{ position_sec?: number | null; device?: string | null; paused?: boolean }>({});
@@ -248,6 +300,85 @@ export default function WavePage() {
     }
   }
 
+  function noteMeta(r: WaveMeta) {
+    if (r && (r.collab || r.pool || r.channel_mix)) {
+      setMeta({ collab: r.collab, pool: r.pool, channel_mix: r.channel_mix });
+    }
+  }
+
+  async function startSeed() {
+    if (!userId || seedBusy) return;
+    const kind = seedKind;
+    let payload: Parameters<typeof api.waveSeedStart>[1];
+    if (kind === "artist") {
+      const a = seedArtist.trim();
+      if (!a) { toast("Укажите артиста", "err"); return; }
+      payload = { kind, artist_name: a };
+    } else if (kind === "album") {
+      const al = seedAlbum.trim();
+      if (!al) { toast("Укажите альбом", "err"); return; }
+      payload = { kind, album_name: al, artist_name: seedArtist.trim() || undefined };
+    } else if (kind === "track") {
+      const t = seedTrack.trim();
+      if (!t) { toast("Укажите ID трека", "err"); return; }
+      payload = { kind, track_id: t };
+    } else if (kind === "genre") {
+      const g = seedGenre.trim();
+      if (!g) { toast("Укажите жанр", "err"); return; }
+      payload = { kind, genre: g };
+    } else if (kind === "mood") {
+      const m = seedMood.trim();
+      if (!m) { toast("Выберите или введите настроение", "err"); return; }
+      payload = { kind, mood: m };
+    } else if (kind === "activity") {
+      payload = { kind, activity: seedActivity };
+    } else {
+      payload = { kind, decade: Number(seedDecade) };
+    }
+    setSeedBusy(true);
+    try {
+      const r = await api.waveSeedStart(userId, payload);
+      const label = r.seed?.label ?? "якорь";
+      void mutateSeed();
+      // Очередь сразу строим по якорю: альбом держит трек-лист, настроение/
+      // занятие/десятилетие — порядок движка волны с фильтрами пилюли.
+      const items = r.items ?? [];
+      if (items.length) {
+        const tracks: WaveTrack[] = items.map((it) => ({
+          track_id: it.track_id,
+          title: it.title,
+          artist_name: it.artist_name ?? undefined,
+          cover_art_id: it.cover_art_id ?? null,
+          score: 1,
+          reason: `радио по якорю: ${label}`,
+        }));
+        setQueue(tracks);
+        setPlayingIdx(0);
+        setPhoneMirror(false);
+        touchLocal();
+      }
+      toast(`Радио: ${label} · ${items.length || r.tracks.length} треков ✓`, "ok");
+    } catch (e: unknown) {
+      toast(fmtErr(e), "err");
+    } finally {
+      setSeedBusy(false);
+    }
+  }
+
+  async function clearSeed() {
+    if (!userId) return;
+    setSeedBusy(true);
+    try {
+      await api.waveSeedClear(userId);
+      void mutateSeed();
+      toast("Якорь снят — волна снова по вкусу", "ok");
+    } catch (e: unknown) {
+      toast(fmtErr(e), "err");
+    } finally {
+      setSeedBusy(false);
+    }
+  }
+
   const cur = queue[Math.min(playingIdx, queue.length - 1)] ?? null;
   const nxt = queue[Math.min(playingIdx + 1, queue.length - 1)] ?? null;
 
@@ -313,6 +444,7 @@ export default function WavePage() {
         settings: { ...(mood ? { mood } : {}), ...(country ? { country } : {}) },
         recent_events: events,
       });
+      noteMeta(r);
       const tracks = (r.tracks ?? []) as WaveTrack[];
       setQueue((prev) => (reset ? tracks : appendFresh(prev, tracks)).slice(0, 100));
       touchLocal();
@@ -375,6 +507,7 @@ export default function WavePage() {
           settings: { ...(mood ? { mood } : {}), ...(country ? { country } : {}) },
           recent_events: [{ track_id: tid, action: "play" }],
         });
+        noteMeta(r);
         const tracks = (r.tracks ?? []) as WaveTrack[];
         if (tracks.length > 0) {
           setQueue(tracks.slice(0, 100));
@@ -517,6 +650,7 @@ export default function WavePage() {
                   recent_events: [...drainEvents(), { track_id: extId, action: "play" }],
                 });
                 if (stop) return;
+                noteMeta(r);
                 nextQueue = appendFresh(snapQueue, (r.tracks ?? []) as WaveTrack[]).slice(0, 100);
                 touchLocal();
               } catch {
@@ -552,7 +686,7 @@ export default function WavePage() {
             <select
               className="kuma-input kuma-input-inline w-48"
               value={userId}
-              onChange={(e) => { setUserId(e.target.value); setQueue([]); setPlayingIdx(0); setPhoneMirror(false); pendingEvents.current = []; lastLocalEdit.current = 0; }}
+              onChange={(e) => { setUserId(e.target.value); setQueue([]); setPlayingIdx(0); setPhoneMirror(false); setMeta({}); pendingEvents.current = []; lastLocalEdit.current = 0; }}
             >
               {ids.map((u) => (
                 <option key={u.id} value={u.id}>{u.username}</option>
@@ -587,6 +721,147 @@ export default function WavePage() {
           </div>
         }
       />
+
+      {(profile?.counts?.onboarding_likes ?? 0) > 0 && (
+        <Card className="!py-3 mb-3">
+          <div className="flex items-start gap-2 text-xs text-muted">
+            <Sparkles className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>
+              Вкус обучен мастером холодного старта: <b>{profile?.counts?.onboarding_likes ?? 0}</b> стартовых лайков помечены как <code>onboarding</code> и не считаются «реальными» для тёплого порога
+              ({(profile?.counts?.real_likes ?? 0) === 0 ? "настоящих лайков пока 0" : `настоящих: ${profile?.counts?.real_likes}`}).
+              Волна опирается на жанры и артистов из мастера (вес ×0.5) и теплеет по мере реальных прослушиваний.
+            </span>
+          </div>
+        </Card>
+      )}
+
+      <Section title="Радио по якорю">
+        <Card className="!py-3">
+          <div className="flex items-center gap-2 sm:gap-3 flex-wrap">
+            <span className="inline-flex items-center gap-1.5 text-sm font-medium shrink-0">
+              <Radio className="w-4 h-4" /> Якорь:
+            </span>
+            <select
+              className="kuma-input kuma-input-inline w-36"
+              value={seedKind}
+              onChange={(e) => setSeedKind(e.target.value as SeedKind)}
+              disabled={seedBusy}
+              title="Что станет якорем радио"
+            >
+              <option value="artist">Артист</option>
+              <option value="album">Альбом</option>
+              <option value="track">Трек (ID)</option>
+              <option value="genre">Жанр</option>
+              <option value="mood">Настроение</option>
+              <option value="activity">Занятие</option>
+              <option value="decade">Десятилетие</option>
+            </select>
+            {seedKind === "artist" && (
+              <>
+                <input
+                  className="kuma-input kuma-input-inline w-44" list="wave-seed-artists"
+                  placeholder="Артист" value={seedArtist}
+                  onChange={(e) => setSeedArtist(e.target.value)} disabled={seedBusy}
+                />
+                <datalist id="wave-seed-artists">
+                  {(profile?.artists ?? []).slice(0, 40).map((a) => <option key={a.name} value={a.name} />)}
+                </datalist>
+              </>
+            )}
+            {seedKind === "album" && (
+              <>
+                <input
+                  className="kuma-input kuma-input-inline w-44" placeholder="Альбом" value={seedAlbum}
+                  onChange={(e) => setSeedAlbum(e.target.value)} disabled={seedBusy}
+                />
+                <input
+                  className="kuma-input kuma-input-inline w-40" list="wave-seed-artists"
+                  placeholder="Артист (необяз.)" value={seedArtist}
+                  onChange={(e) => setSeedArtist(e.target.value)} disabled={seedBusy}
+                />
+              </>
+            )}
+            {seedKind === "track" && (
+              <input
+                className="kuma-input kuma-input-inline w-64" placeholder="ID трека (внутренний или внешний)"
+                value={seedTrack} onChange={(e) => setSeedTrack(e.target.value)} disabled={seedBusy}
+                title="Внутренний id KumaFlow Brain или external_id из медиасервера"
+              />
+            )}
+            {seedKind === "genre" && (
+              <>
+                <input
+                  className="kuma-input kuma-input-inline w-44" list="wave-seed-genres"
+                  placeholder="Жанр" value={seedGenre}
+                  onChange={(e) => setSeedGenre(e.target.value)} disabled={seedBusy}
+                />
+                <datalist id="wave-seed-genres">
+                  {(profile?.genres ?? []).slice(0, 40).map((g) => <option key={g.name} value={g.name} />)}
+                </datalist>
+              </>
+            )}
+            {seedKind === "mood" && (
+              <>
+                <input
+                  className="kuma-input kuma-input-inline w-44" list="wave-seed-moods"
+                  placeholder="Настроение" value={seedMood}
+                  onChange={(e) => setSeedMood(e.target.value)} disabled={seedBusy}
+                />
+                <datalist id="wave-seed-moods">
+                  {moodOptions.map((m) => <option key={m} value={m} />)}
+                </datalist>
+              </>
+            )}
+            {seedKind === "activity" && (
+              <select
+                className="kuma-input kuma-input-inline w-44" value={seedActivity}
+                onChange={(e) => setSeedActivity(e.target.value)} disabled={seedBusy}
+              >
+                {ACTIVITY_OPTIONS.map((a) => <option key={a.code} value={a.code}>{a.label}</option>)}
+              </select>
+            )}
+            {seedKind === "decade" && (
+              <select
+                className="kuma-input kuma-input-inline w-32" value={seedDecade}
+                onChange={(e) => setSeedDecade(e.target.value)} disabled={seedBusy}
+              >
+                {DECADE_OPTIONS.map((d) => <option key={d} value={String(d)}>{d}-е</option>)}
+              </select>
+            )}
+            <Button onClick={() => void startSeed()} disabled={seedBusy || !userId}>
+              {seedBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Radio className="w-4 h-4" />}
+              Запустить радио
+            </Button>
+            {activeSeed && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-border pl-2.5 pr-1 py-1 text-xs bg-surface max-w-full">
+                <span
+                  className="truncate max-w-[220px]"
+                  title={`Якорь: ${SEED_KIND_LABEL[activeSeed.kind] ?? activeSeed.kind} · ${activeSeed.ref}`}
+                >
+                  Волна по: <b>{activeSeed.label}</b>
+                </span>
+                {activeSeed.playlist_id && (
+                  <Link href={`/playlists/${activeSeed.playlist_id}` as any} className="kuma-link text-[11px] shrink-0">
+                    плейлист
+                  </Link>
+                )}
+                <button
+                  onClick={() => void clearSeed()} disabled={seedBusy}
+                  className="rounded-full hover:bg-border p-1 shrink-0"
+                  title="Снять якорь — волна снова по вкусу" aria-label="Снять якорь"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                </button>
+              </span>
+            )}
+          </div>
+          <div className="text-[11px] text-muted mt-2">
+            {activeSeed
+              ? `Активный якорь (${SEED_KIND_LABEL[activeSeed.kind] ?? activeSeed.kind}) держит вайб следующих докруток; «Запустить радио» сразу строит очередь по якорю. Снять — кнопка ↺ на капсуле.`
+              : "Якорь задаёт стиль волны: артист, альбом, трек, жанр, настроение, занятие или десятилетие. Пока якорь активен, докрутки держат его вайб; снять можно в любой момент."}
+          </div>
+        </Card>
+      </Section>
 
       {cur && (
         <Section title="Сейчас играет">
@@ -662,7 +937,7 @@ export default function WavePage() {
                     : `переход: ${cur.mood} → ${nxt.mood}`
                   : phoneMirror
                     ? `очередь «${devLabel(liveMeta.device || deviceSel).slice(0, 24)}» — KumaFlow Brain не докручивает, пока не возьмёшь управление`
-                    : "KumaFlow Brain подбирает по аудио + вкусу + коллаборативке"}
+                    : "KumaFlow Brain подбирает по аудио + вкусу (+ коллаборация, если включена)"}
               </span>
               {followPhone && phoneMirror && phoneAge != null && phoneAge > 60 && (
                 <span className="text-[11px] rounded-full border border-amber-300 px-2 py-0.5 text-amber-700 dark:text-amber-300" title="Плеер давно не публиковал очередь — текущий трек может уже смениться">
@@ -677,6 +952,59 @@ export default function WavePage() {
               {adaptive && (
                 <span className="text-[11px] rounded-full border border-sky-300 px-2 py-0.5 text-sky-700 dark:text-sky-300" title="KumaFlow Brain урезал пачку, чтобы новый вайб был слышен быстрее">
                   быстрая пачка{lastBatch ? ` · +${lastBatch}` : ""}: {adaptive}
+                </span>
+              )}
+              {meta.collab && (
+                <span
+                  className={`text-[11px] rounded-full border px-2 py-0.5 ${
+                    meta.collab.applied
+                      ? "border-emerald-300 text-emerald-700 dark:text-emerald-300"
+                      : meta.collab.enabled
+                        ? "border-amber-300 text-amber-700 dark:text-amber-300"
+                        : "border-border text-muted"
+                  }`}
+                  title={
+                    meta.collab.applied
+                      ? `Коллаборация включена (opt-in): на сервере ${meta.collab.users} слушателей с сигналами (порог ${meta.collab.min_users}).`
+                      : meta.collab.enabled
+                        ? `Коллаборация включена, но сигналов мало: ${meta.collab.users} из ${meta.collab.min_users} слушателей. Волна остаётся личной.`
+                        : "Коллаборация выключена (opt-in по умолчанию): только личный вкус. Включить — Настройки → Волна → Коллаборация."
+                  }
+                >
+                  {meta.collab.applied
+                    ? `коллаб: вкл · ${meta.collab.users} слуш.`
+                    : meta.collab.enabled
+                      ? `коллаб: мало сигналов (${meta.collab.users}/${meta.collab.min_users})`
+                      : "коллаб: выкл (opt-in)"}
+                </span>
+              )}
+              {meta.pool?.cold_profile && (
+                <span
+                  className="text-[11px] rounded-full border border-sky-300 px-2 py-0.5 text-sky-700 dark:text-sky-300"
+                  title="Холодный профиль: пул собран из топ-жанров и топ-артистов (включая вкус из мобильного приложения ×0.5)"
+                >
+                  пул: холодный профиль (жанры + артисты)
+                </span>
+              )}
+              {meta.pool?.radio_anchor && (
+                <span
+                  className="text-[11px] rounded-full border border-violet-300 px-2 py-0.5 text-violet-700 dark:text-violet-300"
+                  title="В пуле есть соседи активного якоря радио"
+                >
+                  пул: якорь радио
+                </span>
+              )}
+              {(meta.pool?.collab_tracks ?? 0) > 0 && (
+                <span
+                  className="text-[11px] rounded-full border border-emerald-300 px-2 py-0.5 text-emerald-700 dark:text-emerald-300"
+                  title="Коллаборативные треки в пуле этой пачки"
+                >
+                  +{meta.pool?.collab_tracks} коллаб-треков в пуле
+                </span>
+              )}
+              {meta.channel_mix && Object.keys(meta.channel_mix).length > 0 && (
+                <span className="text-[11px] text-muted" title="Чем вытянута эта пачка: сколько треков по ведущему каналу">
+                  пачка: {Object.entries(meta.channel_mix).map(([k, v]) => `${CHANNEL_LABEL[k] ?? k} ×${v}`).join(" · ")}
                 </span>
               )}
             </div>
@@ -787,6 +1115,14 @@ export default function WavePage() {
                           </Link>
                           {/* На чём выбор сделан: причина + скор + покомпонентный скоринг */}
                           <div className="flex items-center gap-2 min-w-0">
+                            {t.channel && (
+                              <span
+                                className="shrink-0 rounded-full border border-border px-1.5 py-0.5 text-[10px] text-muted bg-bg"
+                                title={`Канал, вытянувший трек: ${CHANNEL_LABEL[t.channel] ?? t.channel}`}
+                              >
+                                {CHANNEL_LABEL[t.channel] ?? t.channel}
+                              </span>
+                            )}
                             <div className="text-[11px] text-muted truncate flex-1" title={queueReason(t.reason)}>
                               {queueReason(t.reason)}
                             </div>
@@ -799,6 +1135,15 @@ export default function WavePage() {
                           </div>
                           {active && t.comp ? (
                             <div className="mt-1 flex flex-wrap gap-1">
+                              {(t.top_channels ?? []).slice(0, 4).map((c) => (
+                                <span
+                                  key={`ch-${c}`}
+                                  className="rounded-full border border-border px-1.5 py-0.5 text-[10px] font-medium text-muted bg-surface"
+                                  title={`Ведущий канал: ${CHANNEL_LABEL[c] ?? c}${t.channels?.[c] != null ? ` · вес ${t.channels[c].toFixed(3)}` : ""}`}
+                                >
+                                  канал: {CHANNEL_LABEL[c] ?? c}
+                                </span>
+                              ))}
                               {COMP_LABELS.map(({ key, label }) => {
                                 const v = t.comp?.[key];
                                 if (v == null) return null;

@@ -68,22 +68,93 @@ def _tun_list(tun: dict, group: str, key: str,
     return [float(x) for x in list(default)[:n]]
 
 
-def _weights(total_likes: int, tun: dict | None = None) -> dict[str, float]:
+def _weights(total_likes: int, tun: dict | None = None, *,
+             collab_on: bool = False,
+             collab_min: float | None = None,
+             collab_max: float | None = None) -> dict[str, float]:
+    """Веса каналов с учётом opt-in коллаборации (0.5.16).
+
+    По умолчанию коллаборация ВЫКЛЮЧЕНА: её вес убирается из пресета, а
+    остальные перенормируются в сумму 1 (личный вкус не разбавляется чужим).
+    Когда включена и прошла порог пользователей — доля collab в итоговом
+    распределении зажата в коридор [min_weight, max_weight] (дефолт
+    0.10..0.25): остальные каналы делят (1 - share) пропорционально своим
+    весам. Так вклад канала остаётся предсказуемым и его легко объяснить
+    в UI («коллаборация 15%»).
+    """
     cold = {'audio': 0.20, 'genre': 0.30, 'artist': 0.10,
             'behavior': 0.10, 'collab': 0.25, 'novelty': 0.05}
-    warm = {'audio': 0.40, 'genre': 0.20, 'artist': 0.10,
-            'behavior': 0.20, 'collab': 0.05, 'novelty': 0.05}
+    warm = {'audio': 0.38, 'genre': 0.19, 'artist': 0.10,
+            'behavior': 0.18, 'collab': 0.10, 'novelty': 0.05}
     tun = tun or {}
     th = _tun_int(tun, 'character', 'likes_threshold', 50)
     name = 'weights_cold' if total_likes < th else 'weights_warm'
     pick = cold if total_likes < th else warm
     try:
-        stored = (tun.get('character') or {}).get(name)
-        if isinstance(stored, dict) and all(k in stored for k in pick):
-            return {k: float(stored[k]) for k in pick}
+        # Единый источник дефолтов — rec_tuning.DEFAULTS (тест сверяет 1в1).
+        from app.services import rec_tuning as _rt
+
+        pick = dict(_rt.DEFAULTS['character'][name])
     except Exception:
         pass
-    return dict(pick)
+    _stored = None
+    try:
+        _stored = (tun.get('character') or {}).get(name)
+    except Exception:
+        _stored = None
+    if not isinstance(_stored, dict):
+        # Дефолтный пресет: суммы уже ровно 1; без коллаборации просто
+        # выкидываем его долю и перенормируем, с ним — отдаём как есть.
+        keys = [k for k in pick if k != 'collab']
+        if not collab_on:
+            rest_sum = sum(max(0.0, float(pick.get(k, 0.0))) for k in keys)
+            if rest_sum <= 0:
+                return {k: 0.0 for k in keys}
+            return {k: (max(0.0, float(pick.get(k, 0.0))) / rest_sum) for k in keys}
+        return {k: float(v) for k, v in pick.items()}
+    try:
+        out = {}
+        for k in pick:
+            try:
+                out[k] = max(0.0, float(_stored.get(k, pick[k])))
+            except (TypeError, ValueError):
+                out[k] = max(0.0, float(pick[k]))
+    except Exception:
+        out = {k: max(0.0, float(v)) for k, v in pick.items()}
+    cs = tun.get('collab') if isinstance(tun, dict) else {}
+    cs = cs if isinstance(cs, dict) else {}
+    try:
+        lo = float(collab_min if collab_min is not None
+                   else cs.get('min_weight', 0.10))
+    except (TypeError, ValueError):
+        lo = 0.10
+    try:
+        hi = float(collab_max if collab_max is not None
+                   else cs.get('max_weight', 0.25))
+    except (TypeError, ValueError):
+        hi = 0.25
+    lo = max(0.0, min(0.5, lo))
+    hi = max(lo, min(0.5, hi))
+    keys = [k for k in pick if k != 'collab']
+    raw_collab = max(0.0, float(out.pop('collab', 0.0)))
+    other_sum = sum(max(0.0, float(out.get(k, 0.0))) for k in keys)
+    if not collab_on:
+        if other_sum <= 0:
+            return {k: 0.0 for k in keys}
+        if abs(other_sum - 1.0) <= 1e-9:
+            return {k: max(0.0, float(out.get(k, 0.0))) for k in keys}
+        return {k: (max(0.0, float(out.get(k, 0.0))) / other_sum) for k in keys}
+    # Доля collab: из сырых весов -> зажим в коридор -> остальные делят остаток.
+    total_raw = other_sum + raw_collab
+    share = lo if total_raw <= 0 else (raw_collab / total_raw)
+    share = min(hi, max(lo, share))
+    rest = 1.0 - share
+    res: dict[str, float] = {}
+    for k in keys:
+        res[k] = ((max(0.0, float(out.get(k, 0.0))) / other_sum) * rest
+                  if other_sum > 0 else 0.0)
+    res['collab'] = share
+    return res
 
 
 # Канонический словарь настроений. Три словаря в одном месте, потому что
@@ -751,6 +822,107 @@ def apply_delta(db, user_id: str, ratings_delta: list[dict] | None,
                                played_at=_dt.utcnow()))
             db.commit()
     return {'ratings_applied': applied_r, 'events_applied': applied_e}
+
+
+def _cold_profile_pool(db, user_id: str, limit: int = 400,
+                       exclude: set[str] | None = None) -> list[str]:
+    """0.5.16: стартовый пул для «холодного» слушателя.
+
+    Проблема: после холодного старта (мастер на web/мобиле/десктопе) в
+    профиле есть жанры/артисты (`preferredGenres/Artists`, в т.ч. слепок
+    mobile ×0.5), но ещё нет top_tracks. `select_seeds` возвращает [] ->
+    нет сидов -> нет CLAP/аудио-центроида, а пул волны был случайными 2000
+    треками; `pref_g/pref_a` лишь слегка двигали скор внутри случайной
+    выборки, и волна выглядела рулеткой.
+
+    Теперь при пустых сидах собираем пул из любимых жанров (60%) и
+    артистов (40%) профиля (с учётом opt-in/слепка mobile). Дальше обычный
+    скоринг сам поднимает совпадения по жанру/артисту/настроению.
+    Только чтение; исключения/playable — как у основного пула.
+    """
+    try:
+        from app.db.models import Track as _Track
+        from app.services import taste as _taste
+
+        prof = _taste.user_profile(db, user_id, top_n=0)
+        if not prof.get('ok'):
+            return []
+        pg = prof.get('preferredGenres') or {}
+        pa = prof.get('preferredArtists') or {}
+        mob = prof.get('mobile') or {}
+        if not pg:
+            pg = {str(k): float(v) for k, v in (mob.get('genres_top') or [])}
+        if not pa:
+            pa = {str(k): float(v) for k, v in (mob.get('artists_top') or [])}
+        banned = {str(x).strip().lower()
+                  for x in (prof.get('bannedArtists') or []) if x}
+        try:
+            genres = [str(k).strip().lower() for k, v in
+                      sorted(pg.items(), key=lambda kv: -float(kv[1] or 0))
+                      if str(k).strip() and float(v or 0) > 0][:8]
+        except Exception:
+            genres = []
+        try:
+            artists = [str(k).strip() for k, v in
+                       sorted(pa.items(), key=lambda kv: -float(kv[1] or 0))
+                       if str(k).strip() and float(v or 0) > 0
+                       and str(k).strip().lower() not in banned][:10]
+        except Exception:
+            artists = []
+        if not genres and not artists:
+            return []
+        excl = {str(x) for x in (exclude or set())}
+        q = db.query(_Track.id)
+        try:
+            from app.services import playable as _pl
+
+            q = _pl.apply(q, db)
+        except Exception:
+            pass
+        lim = max(40, int(limit or 400))
+        g_lim = int(lim * 0.6)
+        a_lim = int(lim * 0.4)
+        out: list[str] = []
+        seen: set[str] = set()
+
+        def _take(ids) -> None:
+            for r in ids:
+                # SQLAlchemy 2.x Row — не tuple/list, но индексируется как r[0];
+                # без этой ветки в пул попадали строки "('uuid',)" и профильный
+                # пул молча не работал (волна снова становилась случайной).
+                if isinstance(r, (tuple, list)) or (
+                        not isinstance(r, str) and hasattr(r, "__getitem__")):
+                    tid = str(r[0])
+                else:
+                    tid = str(r)
+                if tid and tid not in excl and tid not in seen:
+                    seen.add(tid)
+                    out.append(tid)
+
+        if genres and g_lim > 0:
+            try:
+                _take(q.filter(func.lower(func.trim(_Track.genre)).in_(genres))
+                      .order_by(func.random()).limit(g_lim).all())
+            except Exception:
+                try:
+                    _take(q.filter(func.lower(func.trim(_Track.genre)).in_(genres))
+                          .limit(g_lim).all())
+                except Exception:
+                    pass
+        if artists and a_lim > 0:
+            try:
+                _take(q.filter(func.lower(func.trim(_Track.artist_name)).in_(
+                    [a.lower() for a in artists]))
+                    .order_by(func.random()).limit(a_lim).all())
+            except Exception:
+                try:
+                    _take(q.filter(func.lower(func.trim(_Track.artist_name)).in_(
+                        [a.lower() for a in artists])).limit(a_lim).all())
+                except Exception:
+                    pass
+        return out[:lim]
+    except Exception:
+        return []
 
 
 def select_seeds(db, user_id: str, characteristic: str | None = None,
@@ -1529,6 +1701,7 @@ def score_candidates(db, user_id: str, candidate_ids: list[str],
                      mood_radius: float | None = None,
                      genre_vecs: dict[str, dict[str, float]] | None = None,
                      release_read_only_transaction: bool = False,
+                     collab_on: bool = False,
                      ) -> list[dict]:
     """Порт TrackScorer.scoreAndRankTracks на наших таблицах.
 
@@ -1585,8 +1758,16 @@ def score_candidates(db, user_id: str, candidate_ids: list[str],
     _mood_fit_w = _tun_float(tun, 'character', 'mood_fit_weight', 0.18)
 
     prof = _taste.user_profile(db, user_id, top_n=0)
-    likes_total = int((prof.get('counts') or {}).get('likes', 0) or 0)
-    w = _weights(likes_total, tun)
+    _cnt = prof.get('counts') or {}
+    # 0.5.16: синтетические лайки визарда cold-start (source='onboarding')
+    # не считаются «настоящими» для порога тёплой волны: иначе выбранные в
+    # мастере жанры сразу переводили бы холодного слушателя в тёплый режим.
+    likes_total = max(0, int(_cnt.get('likes', 0) or 0)
+                      - int(_cnt.get('onboarding_likes', 0) or 0))
+    # 0.5.16: коллаборация участвует в весах ТОЛЬКО при явном opt-in
+    # (collab_on=True, вычисляется вызывающим через collab.collab_state).
+    # Выключена -> collab исключён, остальные веса перенормированы в сумму 1.
+    w = _weights(likes_total, tun, collab_on=bool(collab_on))
     pref_g = {str(k).lower(): float(v) for k, v in
               (prof.get('preferredGenres') or {}).items()}
     pref_a = {str(k): float(v) for k, v in
@@ -2389,7 +2570,7 @@ def score_candidates(db, user_id: str, candidate_ids: list[str],
         anchor_b = anchor_a + anchor_g + vibe_b + pos_boost
         total_raw = (w['audio'] * audio + w['genre'] * genre_s +
                      w['artist'] * artist_s + w['behavior'] * behavior +
-                     w['collab'] * collab + w['novelty'] * novelty +
+                     w.get('collab', 0.0) * collab + w['novelty'] * novelty +
                      _nov_extra * novelty + ctx + bonus.get(tid, 0.0) +
                      anchor_b - skip_g_pen -
                      pen - neg_pen - mood_pen + srv_bonus + time_b + arm_b + assoc_b +
@@ -2423,6 +2604,32 @@ def score_candidates(db, user_id: str, candidate_ids: list[str],
             reason = 'New discovery'
         else:
             reason = None
+        # 0.5.16: происхождение выбора — какой канал реально вытянул трек.
+        # Это объяснение для UI (чипы «почему») и обучающая выборка для
+        # rec_feedback (score_breakdown.channel/top_channels). Веса уже с
+        # учётом opt-in: при выключенной коллаборации collab здесь всегда 0.
+        _chan_vals = {
+            'audio': w.get('audio', 0.0) * audio,
+            'genre': w.get('genre', 0.0) * genre_s,
+            'artist': w.get('artist', 0.0) * artist_s,
+            'behavior': w.get('behavior', 0.0) * behavior,
+            'collab': w.get('collab', 0.0) * collab,
+            'novelty': w.get('novelty', 0.0) * novelty + _nov_extra * novelty,
+            'clap': _cw * clap_s,
+            'knn': _knn_w * knn_c,
+            'timbre': _tw * timbre_c,
+            'cluster': _cluster_w * cluster_c,
+            'anchor': max(0.0, anchor_b),
+            'mood': (max(0.0, mood_b) + _mpw * mood_prof_c
+                     + (_mood_fit_w * _mfit if _mfit > 0 else 0.0)
+                     + max(0.0, ctx) + max(0.0, srv_bonus)
+                     + max(0.0, arm_b) + max(0.0, assoc_b)),
+        }
+        _chan_sorted = sorted(
+            ((k, v) for k, v in _chan_vals.items() if v > 0.01),
+            key=lambda kv: kv[1], reverse=True)
+        _top_channels = [k for k, _ in _chan_sorted[:3]]
+        _channel = _top_channels[0] if _top_channels else 'explore'
         out.append({'track_id': tid, 'external_id': str(t.external_id or ''),
                     'title': t.title,
                     'artist_name': t.artist_name, 'album_name': t.album_name,
@@ -2432,6 +2639,8 @@ def score_candidates(db, user_id: str, candidate_ids: list[str],
                     # для показа min-max.
                     'score_raw': round(total_raw, 4),
                     'audio': round(audio, 3), 'reason': reason,
+                    'channel': _channel, 'top_channels': _top_channels,
+                    'channels': {k: round(v, 4) for k, v in _chan_sorted[:5]},
                     # Канонический код настроения трека — по нему считаются
                     # капы разнообразия при отборе пачки.
                     'mood_code': _cm,
@@ -2534,7 +2743,16 @@ def rerank_pool(db, user_id: str, candidate_ids: list[str], *,
     _lim = wave_limits(db, user_id)
     _pool_limit = _lim["pool_limit"]
     _score_win = _lim["score_window"]
-    _collab_extra = _lim["collab_extra"]
+    # 0.5.16: коллаборация в плейлистах/rerank — только при явном opt-in.
+    _tun_w = _tun_all(db, user_id)
+    try:
+        from app.services import collab as _cb_pool
+
+        _cb_state = _cb_pool.collab_state(db, str(user_id), _tun_w)
+    except Exception:
+        _cb_state = {"enabled": False, "applied": False, "reason": "unavailable"}
+    _collab_on = bool(_cb_state.get("applied"))
+    _collab_extra = _lim["collab_extra"] if _collab_on else 0
     _seed_limit = _lim["seed_limit"]
     _fatigue_days = _lim["fatigue_days"]
     try:
@@ -2572,16 +2790,19 @@ def rerank_pool(db, user_id: str, candidate_ids: list[str], *,
         drift = session_drift(db, recent_events, user_id)
     except Exception:
         drift = {}
-    # коллаборативка
+    # коллаборативка — только когда пользователь явно включил её и есть
+    # достаточно слушателей (collab_state выше). Иначе канал пустой и вес
+    # collab в скоринге = 0 (веса перенормированы без него).
     collab_scores: dict[str, float] = {}
-    try:
-        from app.services import collab as _cb
+    if _collab_on:
+        try:
+            from app.services import collab as _cb
 
-        rec = _cb.recommend_for_user(db, user_id, n=200)
-        for it in rec.get("items", []):
-            collab_scores[str(it["track_id"])] = float(it.get("score", 0) or 0)
-    except Exception:
-        pass
+            rec = _cb.recommend_for_user(db, user_id, n=200)
+            for it in rec.get("items", []):
+                collab_scores[str(it["track_id"])] = float(it.get("score", 0) or 0)
+        except Exception:
+            pass
     # кластеры сидов
     cluster_map: dict[str, int] = {}
     seed_clusters: set[int] = set()
@@ -2738,7 +2959,8 @@ def rerank_pool(db, user_id: str, candidate_ids: list[str], *,
         time_map=time_map or None, arm_artist=arm_artist or None,
         arm_genre=arm_genre or None, assoc=assoc or None,
         clap_map=clap_map or None, clap_weight=None,
-        mood_arm=mood_arm_map or None, cur_energy=cur_energy)
+        mood_arm=mood_arm_map or None, cur_energy=cur_energy,
+        collab_on=_collab_on)
     # Разнообразие пачки — как в волне: кап артиста/жанра, но качество
     # важнее (кап не тащит в плейлист заведомо худшие треки).
     top = select_diverse(ranked, n, artist_cap=2)
@@ -3823,7 +4045,11 @@ def _radio_seed_anchor(db, user_id: str) -> str | None:
                     return None
         except Exception:
             pass
-        if (s.kind or '') == 'track':
+        # 0.5.16: новые виды якорей (album/genre/mood/activity/decade) хранят
+        # в ref внутренний id опорного трека (выбран при старте радио) —
+        # он и держит центроид/соседей в следующих докрутках волны.
+        _kind = str(s.kind or '')
+        if _kind in ('track', 'album', 'genre', 'mood', 'activity', 'decade'):
             tid = str(s.ref or '').strip()
             if not tid:
                 return None
@@ -3972,7 +4198,8 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                   dry_run: bool = False,
                   decade: int | None = None,
                   card_id: str | None = None,
-                  adaptive_override: bool | None = None) -> dict:
+                  adaptive_override: bool | None = None,
+                  ignore_radio_anchor: bool = False) -> dict:
     """Главная функция: дельта -> сиды -> кандидаты -> скоринг -> следующие N.
 
     `decade` (например 2010) — жёсткая волна по десятилетию: пул и сиды только
@@ -4033,7 +4260,19 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     _lim = wave_limits(db, user_id)
     _pool_limit = _lim["pool_limit"]
     _score_win = _lim["score_window"]
-    _collab_extra = _lim["collab_extra"]
+    # 0.5.16: коллаборация в волне — только явный opt-in (rec_tuning.collab).
+    # Выключена (дефолт) -> ни collab-треков в пуле, ни collab-сигналов
+    # в скоринге/co-occurrence: волна строится только по личному вкусу.
+    _tun_cb = _tun_all(db, user_id)
+    try:
+        from app.services import collab as _cb_wave
+
+        _cb_state = _cb_wave.collab_state(db, str(user_id), _tun_cb)
+    except Exception:
+        _cb_state = {"enabled": False, "applied": False, "users": 0,
+                     "min_users": 3, "reason": "unavailable"}
+    _collab_on = bool(_cb_state.get("applied"))
+    _collab_extra = _lim["collab_extra"] if _collab_on else 0
     _seed_limit = _lim["seed_limit"]
     _fatigue_days = _lim["fatigue_days"]
 
@@ -4078,7 +4317,10 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     # стиль. Раньше он в волне не участвовал вообще — очередь радио
     # доигрывалась, и волна возвращалась к сидам вкуса («быстро и мощно»
     # вместо «как у Bodies»). Якорь идёт первым сидом.
-    _radio_anchor = _radio_seed_anchor(db, user_id)
+    # ignore_radio_anchor=True — внутренний вызов для сборки радио по новому
+    # якорю (mood/activity/decade): старый сохранённый WaveSeed не должен
+    # подмешиваться в очередь нового радио.
+    _radio_anchor = None if ignore_radio_anchor else _radio_seed_anchor(db, user_id)
     # Якорь «В стиле: …» живёт 12 часов и может перебить смену пилюли:
     # пользователь выбрал «незнакомое», а пул всё равно строится вокруг
     # старого трека/артиста. Явная смена characteristic/base_seed снимает
@@ -4261,18 +4503,19 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
     # выборки (limit без ORDER BY), то есть даже при идеально посчитанной
     # коллаборации её вывод не доходил до скора.
     collab_scores: dict[str, float] = {}
-    try:
-        from app.services import collab as _cb
-        rec = _cb.recommend_for_user(db, user_id, n=200)
-        for it in rec.get('items', []):
-            collab_scores[str(it['track_id'])] = float(it.get('score', 0) or 0)
-    except Exception as e:
+    if _collab_on:
         try:
-            from app.core.logging import get_logger as _gl
+            from app.services import collab as _cb
+            rec = _cb.recommend_for_user(db, user_id, n=200)
+            for it in rec.get('items', []):
+                collab_scores[str(it['track_id'])] = float(it.get('score', 0) or 0)
+        except Exception as e:
+            try:
+                from app.core.logging import get_logger as _gl
 
-            _gl("wave").warning("collab recommend failed: {}", e)
-        except Exception:
-            pass
+                _gl("wave").warning("collab recommend failed: {}", e)
+            except Exception:
+                pass
     _wtm.mark("collab")
 
     # Пул кандидатов: всё кроме сыгранного/дизлайков/банов, капом 2000.
@@ -4371,9 +4614,24 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                     if str(r[0]) not in _aexcl and str(r[0]) != _radio_anchor]
         except Exception:
             _anchor_artist_pool = []
+    # 0.5.16: холодный старт без сидов вкуса — пул из слепка профиля
+    # (жанры/артисты с mobile/desktop онбординга). Без него волна после
+    # онбординга была случайной выборкой из библиотеки.
+    _cold_pool: list[str] = []
+    _cold_used = False
+    if not _taste_seeds_orig and not _radio_anchor:
+        try:
+            _cold_pool = _cold_profile_pool(
+                db, user_id, limit=max(120, int(_pool_limit * 0.3)),
+                exclude=set(played) | set(dis) | set(_radio_pool)
+                | set(_vec_pool) | set(_anchor_artist_pool))
+            _cold_used = bool(_cold_pool)
+        except Exception:
+            _cold_pool = []
     _rand_limit = max(1, _pool_limit - len(_radio_pool) - len(_vec_pool)
-                     - len(_anchor_artist_pool))
-    _pool_head = list(_radio_pool) + list(_vec_pool) + list(_anchor_artist_pool)
+                     - len(_anchor_artist_pool) - len(_cold_pool))
+    _pool_head = (list(_radio_pool) + list(_vec_pool)
+                  + list(_anchor_artist_pool) + list(_cold_pool))
     cand = list(_pool_head)
     # --- recall: многоканальный добор из ВСЕЙ библиотеки (флаг 'recall').
     # k-NN по CLAP в RAM + co-occurrence по сессиям + коллаборативка +
@@ -4393,8 +4651,9 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
             _rcand, _rstats = _recall.recall_pool(
                 db, seed_ids=seeds, session_ids=_sess_q,
                 played=played, dis=dis, limit=_rand_limit,
-                collab_ids=list(collab_scores or {}),
-                score_window=_score_win)
+                collab_ids=list(collab_scores or {}) if _collab_on else [],
+                score_window=_score_win,
+                user_id=str(user_id), cross_user=_collab_on)
             if _rcand:
                 _head_set = set(_pool_head)
                 _recall_ids = [c for c in _rcand if c not in _head_set]
@@ -5050,7 +5309,8 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                               clap_weight=None,
                               mood_arm=mood_arm_map or None,
                               cur_energy=_cur_en2,
-                              release_read_only_transaction=True)
+                              release_read_only_transaction=True,
+                              collab_on=_collab_on)
     _wtm.mark("score")
     # Недавнее реже (новизна как у cold-start novelty=True): уже учтено
     # novelty-членом, дубли очереди на всякий случай режем ещё раз
@@ -5372,6 +5632,22 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
         r["renderedPosition"] = rendered_idx
         r["rendered"] = rendered_idx
         r["rank"] = rendered_idx
+    # 0.5.16: происхождение выбора пишем в score_breakdown (JSON, без DDL):
+    # какой канал вытянул трек + топ-3 канала. comp_stats в rec_feedback
+    # нечисловые значения пропускает, на старые метрики не влияет; зато в
+    # админке видно, что реально работает в волне (контекстный recall).
+    _chan_mix: dict[str, int] = {}
+    try:
+        for _r in top:
+            _b = dict(_r.get('comp') or {})
+            _ch = str(_r.get('channel') or 'explore')
+            _b['channel'] = _ch
+            _b['top_channels'] = ','.join(
+                str(x) for x in (_r.get('top_channels') or [])[:3])
+            _r['score_breakdown'] = _b
+            _chan_mix[_ch] = _chan_mix.get(_ch, 0) + 1
+    except Exception:
+        _chan_mix = {}
     # Метрики волны: фиксируем, что эти треки реально показаны, с их score и
     # причиной. Без этого в истории не отличить «мозг предложил» от «юзер сам
     # поставил», и улучшать скоринг приходится вслепую.
@@ -5484,4 +5760,22 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
             'id_for_from': id_for_from,
             'card_id': card_id,
             'decade': decade_info,
+            # 0.5.16: видимость каналов. collab — opt-in (по умолчанию off),
+            # pool — какие каналы реально собрали пул, channel_mix — чем
+            # вытянуты треки этой пачки (чипы «почему» в UI).
+            'collab': {
+                'enabled': bool(_cb_state.get('enabled')),
+                'applied': bool(_collab_on),
+                'users': int(_cb_state.get('users') or 0),
+                'min_users': int(_cb_state.get('min_users') or 3),
+                'reason': str(_cb_state.get('reason') or ''),
+            },
+            'pool': {
+                'cold_profile': bool(_cold_used),
+                'recall': bool(_recall_used),
+                'radio_anchor': bool(_radio_anchor),
+                'collab_tracks': len(collab_scores or {}),
+            },
+            'channel_mix': dict(sorted(_chan_mix.items(),
+                                       key=lambda kv: -kv[1])[:8]),
             'profile_version': datetime.utcnow().isoformat() + 'Z'}

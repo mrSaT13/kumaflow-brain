@@ -61,10 +61,65 @@ def test_defaults_match_code_constants():
     try:
         assert _rt.get_all(db) == _rt.DEFAULTS
         assert _rt.get_all(db, UID) == _rt.DEFAULTS
-        assert _wave._weights(0) == _rt.DEFAULTS["character"]["weights_cold"]
-        assert _wave._weights(1000) == _rt.DEFAULTS["character"]["weights_warm"]
+        # 0.5.16: при включённой коллаборации пресеты совпадают с DEFAULTS 1в1
+        # (сумма уже 1, нормировка ничего не меняет).
+        assert _wave._weights(0, collab_on=True) == _rt.DEFAULTS["character"]["weights_cold"]
+        assert _wave._weights(1000, collab_on=True) == _rt.DEFAULTS["character"]["weights_warm"]
     finally:
         db.close()
+
+
+def test_weights_collab_opt_in_normalization():
+    """0.5.16: по умолчанию коллаборация ВЫКЛ -> её вес выкинут, остальные
+    перенормированы в сумму 1. Включена -> вес зажат в коридор [min, max]."""
+    cold = _rt.DEFAULTS["character"]["weights_cold"]
+    warm = _rt.DEFAULTS["character"]["weights_warm"]
+    off = _wave._weights(0)
+    assert "collab" not in off
+    assert abs(sum(off.values()) - 1.0) < 1e-6
+    # пропорции сохранены: genre/audio = 0.30/0.20
+    assert abs(off["genre"] / off["audio"] - cold["genre"] / cold["audio"]) < 1e-6
+    off_warm = _wave._weights(1000)
+    assert "collab" not in off_warm
+    assert abs(sum(off_warm.values()) - 1.0) < 1e-6
+    # включена -> collab есть и в коридоре 0.10..0.25, сумма 1
+    on = _wave._weights(1000, collab_on=True)
+    assert 0.10 - 1e-9 <= on["collab"] <= 0.25 + 1e-9
+    assert abs(sum(on.values()) - 1.0) < 1e-6
+    # кастомный вес вне коридора зажимается (max_weight=0.25, cold 0.25 ok)
+    tun = {"collab": {"enabled": True, "min_weight": 0.10, "max_weight": 0.15},
+           "character": {"weights_warm": dict(warm, collab=0.45)}}
+    clamped = _wave._weights(1000, tun, collab_on=True)
+    assert abs(clamped["collab"] - 0.15) < 1e-6
+    assert abs(sum(clamped.values()) - 1.0) < 1e-6
+
+
+def test_collab_group_defaults_and_coercion():
+    """0.5.16: группа collab существует, по умолчанию выключена, bool из
+    строки 'false' не превращается в True."""
+    assert "collab" in _rt.GROUPS
+    d = _rt.DEFAULTS["collab"]
+    assert d["enabled"] is False
+    assert d["min_users"] == 3
+    assert d["min_weight"] <= d["max_weight"]
+    _wipe()
+    db = _db()
+    try:
+        eff = _rt.set_flags({"collab": {"enabled": "true", "min_users": 4,
+                                        "min_weight": 0.12, "max_weight": 0.30}}, db, UID)
+        assert eff["collab"]["enabled"] is True
+        assert eff["collab"]["min_users"] == 4
+        assert eff["collab"]["min_weight"] == 0.12
+        assert eff["collab"]["max_weight"] == 0.30
+        eff2 = _rt.set_flags({"collab": {"enabled": "false"}}, db, UID)
+        assert eff2["collab"]["enabled"] is False
+        # вне коридора clamp
+        eff3 = _rt.set_flags({"collab": {"min_users": 1, "max_weight": 0.9}}, db, UID)
+        assert eff3["collab"]["min_users"] >= 2
+        assert eff3["collab"]["max_weight"] <= 0.5
+    finally:
+        db.close()
+        _wipe()
 
 
 def test_global_and_per_user_overlay():

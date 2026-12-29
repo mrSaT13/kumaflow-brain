@@ -204,6 +204,91 @@ def similar_users(db, user_id: str, limit: int = 5) -> list[dict]:
     return out[:limit]
 
 
+def signal_users_count(db, user_id: str | None = None) -> int:
+    """Сколько пользователей имеют сигналы (лайки/плейлисты) на том же сервере.
+
+    0.5.16: коллаборация для волны — явный opt-in и только когда есть
+    достаточно соседей. Считаем по уже закэшированным _signals, без новых
+    тяжёлых сканов; сервер берём у user_id, чтобы чужие инсталляции не
+    смешивались (как в similar_users).
+    """
+    likes, _dis, playlists = _signals(db)
+    ids = {uid for uid in (set(likes) | set(playlists))
+           if (likes.get(uid) or playlists.get(uid))}
+    if user_id:
+        try:
+            from app.db.models import MediaUser
+
+            me = db.get(MediaUser, str(user_id))
+            server_id = str(me.server_id) if me is not None else None
+            if server_id:
+                valid = {str(r[0]) for r in db.query(MediaUser.id).filter(
+                    MediaUser.server_id == server_id).all()}
+                ids &= valid
+        except Exception:
+            pass
+    return len(ids)
+
+
+def collab_state(db, user_id: str, tun: dict | None = None) -> dict:
+    """Решение «включать ли коллаборацию в волне» для пользователя.
+
+    Возвращает {enabled, applied, users, min_users, min_weight, max_weight,
+    reason}. enabled — флаг opt-in (глобал/per-user overlay); applied —
+    реально ли канал можно использовать (флаг + достаточно пользователей).
+    Любая ошибка -> applied=False (безопасный личный путь).
+    """
+    user_id = str(user_id)
+    if tun is None:
+        try:
+            from app.services import rec_tuning as _rt
+
+            tun = _rt.get_all(db, user_id)
+        except Exception:
+            tun = {}
+    cs = (tun or {}).get("collab") or {}
+    enabled = bool(cs.get("enabled", False))
+    try:
+        min_users = max(2, min(50, int(cs.get("min_users", 3))))
+    except Exception:
+        min_users = 3
+    try:
+        min_w = max(0.0, min(0.5, float(cs.get("min_weight", 0.10))))
+    except Exception:
+        min_w = 0.10
+    try:
+        max_w = max(0.0, min(0.5, float(cs.get("max_weight", 0.25))))
+    except Exception:
+        max_w = 0.25
+    if max_w < min_w:
+        min_w, max_w = max_w, min_w
+    state = {
+        "enabled": enabled,
+        "applied": False,
+        "users": 0,
+        "min_users": min_users,
+        "min_weight": min_w,
+        "max_weight": max_w,
+        "reason": "opt_in_off",
+    }
+    # Число соседей с сигналами считаем всегда (из кэша, дёшево): даже при
+    # выключенном opt-in UI должен объяснить «выключено, у N слушателей есть
+    # вкус, нужно ещё M» — иначе пользователь не понимает, что даст включение.
+    try:
+        users = int(signal_users_count(db, user_id))
+    except Exception:
+        users = 0
+    state["users"] = users
+    if not enabled:
+        return state
+    if users < min_users:
+        state["reason"] = "not_enough_users"
+        return state
+    state["applied"] = True
+    state["reason"] = "on"
+    return state
+
+
 def recommend_for_user(db, user_id: str, n: int = 30) -> dict:
     """Треки от похожих пользователей, которых у тебя нет.
 

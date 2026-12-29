@@ -460,14 +460,37 @@ def _vector_neighbor_pool(db, seed_ids: list[str], limit: int = 60,
         except Exception:
             _cent_timbre = None
         _excl = set(exclude or set()) | set(_seed_ids)
+        # 0.5.16: выборка из RAM-кэша playable id (recall.playable_ids), а не
+        # ORDER BY random() по всей таблице на каждый вызов. Сэмпл сеянный по
+        # сидам — соседи стабильны в пределах TTL кэша _VEC_POOL_CACHE.
+        _sample: list[str] = []
         try:
-            _q = _playable_query(db, Track.id).filter(~Track.id.in_(list(_excl)[:500] or [""]))
+            from app.services import recall as _rc_hot
+
+            _pids = _rc_hot.playable_ids(db) or []
         except Exception:
-            _q = db.query(Track.id)
-        try:
-            _sample = [str(r[0]) for r in _q.order_by(func.random()).limit(2000).all()]
-        except Exception:
-            _sample = [str(r[0]) for r in _q.limit(2000).all()]
+            _pids = []
+        if _pids:
+            try:
+                import random as _rnd_mod
+
+                _pool_ok = [p for p in _pids if p not in _excl]
+                if len(_pool_ok) > 2000:
+                    _sample = _rnd_mod.Random(
+                        "vec:" + ",".join(sorted(_seed_ids)[:4])).sample(_pool_ok, 2000)
+                else:
+                    _sample = _pool_ok
+            except Exception:
+                _sample = []
+        if not _sample:
+            try:
+                _q = _playable_query(db, Track.id).filter(~Track.id.in_(list(_excl)[:500] or [""]))
+            except Exception:
+                _q = db.query(Track.id)
+            try:
+                _sample = [str(r[0]) for r in _q.order_by(func.random()).limit(2000).all()]
+            except Exception:
+                _sample = [str(r[0]) for r in _q.limit(2000).all()]
         _sample = [s for s in _sample if s not in _excl]
         if not _sample:
             return []
@@ -534,14 +557,11 @@ def track_radio(db, user_id: str, track_ref: str, n: int = 30) -> dict:
     """Очередь «волна по треку»: центроид трека + кластер + скоринг волны.
 
     Раньше движком был `cold_start_playlist(seed_track_id)`, и ранжирования волны
-    не было вовсе — при том, что доктрина модуля обещает «ранжирует общий скоринг
-    волны (score_candidates) от центроида сида». Теперь как у артиста: кандидаты
-    (холодный старт + серверные похожие) → дизлайки/баны мимо → score_candidates
-    → энергетическая арка на стороне эндпоинта.
-
-    Пул кандидатов расширен, а не обрезан: раньше тут был ровно один вызов
-    cold_start на n*2, и если он падал — тихо возвращалось несколько треков без
-    объяснения. Теперь ошибка логируется, и есть запасной пул.
+    не было вовсе. В 0.5.16 cold_start из пула убран совсем: кандидаты —
+    серверные похожие (если есть) + кластер сида + векторные соседи по звуку →
+    дизлайки/баны мимо → score_candidates от центроида сида → энергетическая
+    арка на стороне эндпоинта. Пул дешёвый (кэши playable id/кластеров) и не
+    тащит случайные треки «холодного старта» мимо вкуса.
 
     Возвращает {tracks, label, seed_track_id, server_used, pool_size}.
     """
@@ -561,16 +581,13 @@ def track_radio(db, user_id: str, track_ref: str, n: int = 30) -> dict:
     label = f"{artist} — {title}".strip(" —") or title or seed_id
 
     base: list[str] = []
+    # 0.5.16: убран cold_start_playlist(seed_track_id) из track_radio.
+    # Он строил пул эвристиками холодного старта (по жанру/популярности),
+    # игнорировал дизлайки/баны и затем всё равно переранжировался общим
+    # скорингом волны. Источники пула теперь: серверные похожие (если есть)
+    # + кластер сида + векторные соседи по звуку — дешевле и без лишней
+    # сессии/сканов; ранжирует по-прежнему score_candidates от сида.
     cold_error = ""
-    try:
-        from app.services.ml import cold_start_playlist as _cold
-
-        # cold_start_playlist держит свою сессию — из db вызывающего не читаем.
-        res = _cold(server_id, n=n * 2, user_id=user_id, seed_track_id=seed_id)
-        base = [str(x) for x in (res.get("tracks") or [])]
-    except Exception as e:  # noqa: BLE001 — раньше это просто роняло пул в []
-        cold_error = str(e)
-        _log_warning("track_radio: cold_start упал, пойдём на резервный пул: {}", e)
     if seed_id in base:
         base.remove(seed_id)
 
@@ -1016,3 +1033,232 @@ def artist_radio(db, user_id: str, artist_name: str, n: int = 30) -> dict:
         "server_used": server_used,
         "label": artist_name,
     }
+
+
+# ---------------------------------------------------------------------------
+# 0.5.16: единый движок радио по якорям (album | genre | mood | activity | decade)
+# ---------------------------------------------------------------------------
+
+def _anchor_rank(db, user_id: str, pool: list[str], seed_ids: list[str],
+                 cache_key: str, n: int) -> list[str]:
+    """Отранжировать пул якоря общим скорингом волны от его сидов.
+
+    Учитывает opt-in коллаборации (collab_on) так же, как wave_continue:
+    без явного включения чужие сигналы в скор не попадают. Любая ошибка ->
+    пул как есть (радио не должно падать).
+    """
+    if not pool:
+        return []
+    try:
+        from app.services import wave as _wave
+        from app.services import wave_settings as _wset
+
+        try:
+            settings = _wset.effective_settings(db, user_id, None)
+        except Exception:
+            settings = {}
+        _cb_on = False
+        try:
+            from app.services import collab as _cb
+            from app.services import rec_tuning as _rt
+
+            _cb_on = bool(_cb.collab_state(
+                db, str(user_id), _rt.get_all(db, user_id)).get('applied'))
+        except Exception:
+            _cb_on = False
+        recent_events = []
+        drift = None
+        try:
+            from app.db.models import PlayEvent as _PE
+
+            _rows = (db.query(_PE).filter(_PE.user_id == user_id)
+                     .order_by(_PE.created_at.desc()).limit(20).all())
+            recent_events = [
+                {"track_id": str(e.track_id), "action": str(e.action),
+                 "position_sec": e.position_sec}
+                for e in reversed(_rows)
+            ]
+            drift = _wave.session_drift(db, recent_events)
+        except Exception:
+            recent_events = []
+            drift = None
+        ranked = _wave.score_candidates(
+            db, user_id, pool, seed_ids, settings,
+            recent_events=recent_events, drift=drift,
+            jitter_seed=f"{user_id}:anchor:{cache_key}",
+            collab_on=_cb_on,
+        )
+        got = [str(r.get("track_id") or r.get("id")) for r in ranked]
+        got = [x for x in got if x]
+        seen = set(got)
+        for tid in pool:
+            if tid not in seen:
+                seen.add(tid)
+                got.append(tid)
+        return got[:max(n * 3, n)]
+    except Exception as e:  # noqa: BLE001
+        _log_warning("anchor_radio: score_candidates упал, отдаю пул как есть: {}", e)
+        return list(pool)
+
+
+def _genre_radio(db, user_id: str, genre: str, n: int = 30) -> dict:
+    from app.db.models import Track
+
+    gnorm = str(genre or "").strip().lower()
+    if not gnorm:
+        return {"tracks": [], "error": "genre required"}
+    q = _playable_query(db, Track.id).filter(
+        func.lower(func.trim(Track.genre)) == gnorm)
+    try:
+        rows = (q.order_by(Track.play_count.desc().nullslast(), Track.id)
+                .limit(400).all())
+    except Exception:
+        rows = q.limit(400).all()
+    pool = _filter_dislikes_bans(db, user_id, [str(r[0]) for r in rows])
+    try:
+        from app.services import wave as _wnm
+
+        pool = _wnm.drop_non_music_tracks(db, pool)
+    except Exception:
+        pass
+    if not pool:
+        return {"tracks": [], "error": "genre not in library"}
+    seeds = list(pool[:5])
+    # Соседи по звуку (CLAP/9-D k-NN + тембр): тот же вайб, но шире тега.
+    try:
+        _vec = _vector_neighbor_pool(db, seeds, limit=80, exclude=set(pool))
+        pool = pool + [t for t in _vec if t not in set(pool)]
+    except Exception:
+        pass
+    ordered = _anchor_rank(db, user_id, pool, seeds, f"genre:{gnorm}", n)
+    return {"tracks": ordered[:n], "seed_ids": seeds,
+            "seed_track_id": seeds[0], "label": str(genre).strip(),
+            "server_used": False, "pool_size": len(pool)}
+
+
+def _album_radio(db, user_id: str, album: str, artist: str | None = None,
+                 n: int = 30) -> dict:
+    from app.db.models import Track
+
+    al = str(album or "").strip()
+    if not al:
+        return {"tracks": [], "error": "album_name required"}
+    ar = str(artist or "").strip()
+    q = _playable_query(db, Track.id).filter(
+        func.lower(func.trim(Track.album_name)) == al.lower())
+    if ar:
+        q = q.filter(func.lower(func.trim(Track.artist_name)) == ar.lower())
+    try:
+        rows = (q.order_by(Track.disc_no.asc().nullslast(),
+                           Track.track_no.asc().nullslast(),
+                           Track.play_count.desc().nullslast(), Track.id)
+                .limit(300).all())
+    except Exception:
+        rows = q.limit(300).all()
+    album_ids = _filter_dislikes_bans(db, user_id, [str(r[0]) for r in rows])
+    if not album_ids:
+        return {"tracks": [], "error": "album not in library"}
+    # Порядок альбома сохраняем как у релиза (это и есть «волна по альбому»),
+    # а после него — соседи по звуку/артисту, отранжированные волной.
+    seeds = list(album_ids[:5])
+    neigh: list[str] = []
+    try:
+        neigh += _vector_neighbor_pool(db, seeds, limit=60,
+                                       exclude=set(album_ids))
+    except Exception:
+        pass
+    if ar:
+        try:
+            for t in _artist_top_tracks(db, ar, limit=30):
+                tid = str(t.id)
+                if tid not in set(album_ids) and tid not in neigh:
+                    neigh.append(tid)
+        except Exception:
+            pass
+    tail_pool = _filter_dislikes_bans(db, user_id, neigh)
+    try:
+        from app.services import wave as _wnm
+
+        tail_pool = _wnm.drop_non_music_tracks(db, tail_pool)
+    except Exception:
+        pass
+    tail = _anchor_rank(db, user_id, tail_pool, seeds, f"album:{al.lower()}", n) \
+        if tail_pool else []
+    aset = set(album_ids)
+    ordered = list(album_ids) + [t for t in tail if t not in aset]
+    label = (f"{ar} — {al}".strip(" —")) if ar else al
+    return {"tracks": ordered[:n], "seed_ids": seeds,
+            "seed_track_id": seeds[0], "label": label,
+            "server_used": False, "pool_size": len(album_ids) + len(tail)}
+
+
+def _setting_anchor_radio(db, user_id: str, kind: str, ref: str,
+                          n: int = 30) -> dict:
+    """Радио по mood / activity / decade — через тот же движок волны.
+
+    Волна уже умеет жёсткие/мягкие фильтры настроения, занятия и десятилетия;
+    радио по якорю просто просит у неё пачку с нужной пилюлей (ignore старого
+    wave_seed!) и сохраняет опорный трек как якорь для докруток.
+    """
+    from app.services import wave as _wave
+
+    ref_s = str(ref or "").strip()
+    if not ref_s:
+        return {"tracks": [], "error": f"{kind} required"}
+    settings: dict = {}
+    decade: int | None = None
+    if kind == 'mood':
+        settings['mood'] = ref_s
+        label = f"Настроение: {ref_s}"
+    elif kind == 'activity':
+        settings['activity'] = ref_s
+        label = f"Занятие: {ref_s}"
+    elif kind == 'decade':
+        try:
+            dv = int(float(ref_s))
+        except (TypeError, ValueError):
+            return {"tracks": [], "error": "decade must be a year"}
+        if not (1900 <= dv <= 2099):
+            return {"tracks": [], "error": "decade out of range"}
+        dv = (dv // 10) * 10
+        decade = dv
+        label = f"{dv}-е"
+    else:
+        return {"tracks": [], "error": f"unknown anchor kind: {kind}"}
+    try:
+        res = _wave.wave_continue(
+            db, str(user_id), queue=[], count=max(5, min(100, int(n or 30))),
+            settings=settings, decade=decade, dry_run=True,
+            ignore_radio_anchor=True, rebuild_reason="radio_seed")
+    except Exception as e:  # noqa: BLE001
+        _log_warning("anchor_radio[{}]: wave_continue упал: {}", kind, e)
+        return {"tracks": [], "error": str(e)[:120]}
+    items = res.get('tracks') or []
+    tids = [str(it.get('track_id')) for it in items if it.get('track_id')]
+    if not tids:
+        return {"tracks": [], "error": f"no tracks for {kind}={ref_s}"}
+    seeds = [str(s) for s in (res.get('seeds') or []) if s]
+    return {"tracks": tids[:n], "seed_ids": seeds,
+            "seed_track_id": tids[0], "label": label,
+            "server_used": False, "pool_size": len(tids),
+            "seed_kind": kind, "seed_ref": ref_s}
+
+
+def anchor_radio(db, user_id: str, kind: str, ref: Any, *,
+                 artist_name: str | None = None, n: int = 30) -> dict:
+    """0.5.16: радио по якорю: album | genre | mood | activity | decade.
+
+    Возвращает тот же контракт, что artist_radio/track_radio:
+    {tracks, seed_ids, seed_track_id, label, server_used, pool_size} или
+    {tracks: [], error}. Для mood/activity/decade пул и фильтры — движка
+    волны (жёсткие/мягкие правила настроения/занятия/десятилетия), для
+    album/genre — собственный пул + общий скоринг волны от сидов.
+    """
+    k = str(kind or "").strip().lower()
+    if k == 'genre':
+        return _genre_radio(db, user_id, str(ref or ""), n=n)
+    if k == 'album':
+        return _album_radio(db, user_id, str(ref or ""), artist_name, n=n)
+    if k in ('mood', 'activity', 'decade'):
+        return _setting_anchor_radio(db, user_id, k, str(ref or ""), n=n)
+    return {"tracks": [], "error": f"unsupported anchor kind: {k}"}

@@ -62,22 +62,33 @@ def weekly_discovery(db, user_id: str, n: int = 30) -> dict:
 
     import numpy as _np
 
-    # вектора лайков
-    rows = db.query(TrackEmbedding).filter(
-        TrackEmbedding.model == "clap_text",
-        TrackEmbedding.track_id.in_(fav_ids[:2000])).all() if fav_ids else []
-    liked_vecs: dict[str, _np.ndarray] = {}
-    for r in rows:
-        try:
-            v = _np.frombuffer(r.vector, dtype=_np.float32)
-            if v.shape[0] != 512:
+    # вектора лайков. 0.5.16: сначала ЗВУК (clap_audio) — еженедельник должен
+    # искать «похоже звучащее», а не «похоже описанное словами» (clap_text
+    # кодирует metadata-строку "artist title genre"). Если аудио-эмбеддингов
+    # у лайков меньше 3 — мягкий откат на clap_text (старое поведение).
+    def _liked_vecs(model_name: str) -> dict[str, _np.ndarray]:
+        rr = db.query(TrackEmbedding).filter(
+            TrackEmbedding.model == model_name,
+            TrackEmbedding.track_id.in_(fav_ids[:2000])).all() if fav_ids else []
+        out_v: dict[str, _np.ndarray] = {}
+        for r in rr:
+            try:
+                v = _np.frombuffer(r.vector, dtype=_np.float32)
+                if v.shape[0] != 512:
+                    continue
+                nv = float(_np.linalg.norm(v))
+                if nv <= 0:
+                    continue
+                out_v[str(r.track_id)] = v / nv
+            except Exception:
                 continue
-            nv = float(_np.linalg.norm(v))
-            if nv <= 0:
-                continue
-            liked_vecs[str(r.track_id)] = v / nv
-        except Exception:
-            continue
+        return out_v
+
+    _emb_model = "clap_audio"
+    liked_vecs = _liked_vecs(_emb_model)
+    if len(liked_vecs) < 3:
+        _emb_model = "clap_text"
+        liked_vecs = _liked_vecs(_emb_model)
     if len(liked_vecs) < 3:
         from app.services.ml import cold_start_playlist
 
@@ -114,7 +125,7 @@ def weekly_discovery(db, user_id: str, n: int = 30) -> dict:
         for i in range(0, len(skip_list), 500):
             chunk = skip_list[i:i + 500]
             for (tid,) in db.query(TrackEmbedding.track_id).filter(
-                    TrackEmbedding.model == "clap_text",
+                    TrackEmbedding.model == _emb_model,
                     ~TrackEmbedding.track_id.in_(chunk)).limit(4000).all():
                 tid = str(tid)
                 if tid not in seen:
@@ -124,7 +135,7 @@ def weekly_discovery(db, user_id: str, n: int = 30) -> dict:
                 break
     else:
         cand_ids = [str(r[0]) for r in db.query(TrackEmbedding.track_id).filter(
-            TrackEmbedding.model == "clap_text").limit(3000).all()]
+            TrackEmbedding.model == _emb_model).limit(3000).all()]
 
     # мета для explanation + банов
     meta = {str(t.id): t for t in db.query(Track).filter(Track.id.in_(cand_ids[:3000])).all()} if cand_ids else {}
@@ -144,7 +155,7 @@ def weekly_discovery(db, user_id: str, n: int = 30) -> dict:
     for i in range(0, len(cand_ids), 500):
         chunk = cand_ids[i:i + 500]
         erows = db.query(TrackEmbedding).filter(
-            TrackEmbedding.model == "clap_text", TrackEmbedding.track_id.in_(chunk)).all()
+            TrackEmbedding.model == _emb_model, TrackEmbedding.track_id.in_(chunk)).all()
         for er in erows:
             try:
                 v = _np.frombuffer(er.vector, dtype=_np.float32)

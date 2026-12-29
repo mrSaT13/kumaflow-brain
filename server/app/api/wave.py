@@ -1285,20 +1285,57 @@ def wave_seed_start(payload: dict, request: Request,
     check_body_user(getattr(request.state, "brain_token", None), user_id)
     u = _require_user(db, user_id)
     kind = str((payload or {}).get('kind') or 'artist').strip().lower()
+    _p = payload or {}
     if kind == 'artist':
-        artist = str((payload or {}).get('artist_name') or '').strip()
+        artist = str(_p.get('artist_name') or '').strip()
         if not artist:
             raise HTTPException(400, 'artist_name required')
         res = _sr.artist_radio(db, str(u.id), artist)
         ref = artist
     elif kind == 'track':
-        track_ref = str((payload or {}).get('track_id') or '').strip()
+        track_ref = str(_p.get('track_id') or '').strip()
         if not track_ref:
             raise HTTPException(400, 'track_id required')
         res = _sr.track_radio(db, str(u.id), track_ref)
         ref = res.get('seed_track_id') or track_ref
+    elif kind == 'album':
+        album = str(_p.get('album_name') or '').strip()
+        if not album:
+            raise HTTPException(400, 'album_name required')
+        res = _sr.anchor_radio(db, str(u.id), 'album', album,
+                               artist_name=str(_p.get('artist_name') or '').strip() or None)
+        # ref якоря — опорный трек: по нему следующие докрутки волны держат вайб.
+        ref = str(res.get('seed_track_id') or (res.get('tracks') or [''])[0])
+    elif kind == 'genre':
+        genre = str(_p.get('genre') or '').strip()
+        if not genre:
+            raise HTTPException(400, 'genre required')
+        res = _sr.anchor_radio(db, str(u.id), 'genre', genre)
+        ref = str(res.get('seed_track_id') or (res.get('tracks') or [''])[0])
+    elif kind == 'mood':
+        mood = str(_p.get('mood') or '').strip()
+        if not mood:
+            raise HTTPException(400, 'mood required')
+        res = _sr.anchor_radio(db, str(u.id), 'mood', mood)
+        ref = str(res.get('seed_track_id') or (res.get('tracks') or [''])[0])
+    elif kind == 'activity':
+        activity = str(_p.get('activity') or '').strip()
+        if not activity:
+            raise HTTPException(400, 'activity required')
+        res = _sr.anchor_radio(db, str(u.id), 'activity', activity)
+        ref = str(res.get('seed_track_id') or (res.get('tracks') or [''])[0])
+    elif kind == 'decade':
+        try:
+            decade = (int(float(_p.get('decade'))) // 10) * 10
+        except (TypeError, ValueError):
+            raise HTTPException(400, 'decade must be a year (e.g. 2010)')
+        if not (1900 <= decade <= 2090):
+            raise HTTPException(400, 'decade out of range')
+        res = _sr.anchor_radio(db, str(u.id), 'decade', str(decade))
+        ref = str(res.get('seed_track_id') or (res.get('tracks') or [''])[0])
     else:
-        raise HTTPException(400, 'kind: artist|track')
+        raise HTTPException(
+            400, 'kind: artist|track|album|genre|mood|activity|decade')
     tids = res.get('tracks') or []
     if not tids:
         raise HTTPException(404, res.get('error') or 'сид не нашёлся в играбельной библиотеке')

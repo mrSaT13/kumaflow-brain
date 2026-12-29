@@ -416,6 +416,10 @@ export default function ColdStartPage() {
                 {seedResult && <> · Лайков всего: {seedResult.favorites_total} (+{seedResult.favorites_added} новых)</>}
                 . Миксы станут персональными с каждым прослушиванием.
               </div>
+              <div className="text-xs text-muted max-w-md rounded-lg border border-border px-3 py-2 bg-surface/60">
+                Стартовые лайки мастера помечаются как <code>onboarding</code>: они запускают волну по жанрам и артистам (вес ×0.5),
+                но не считаются «реальными» лайками для тёплого профиля — он набирается настоящими прослушиваниями и лайками.
+              </div>
               {!playlistId ? (
                 <div className="flex gap-2 flex-wrap justify-center">
                   <Button variant="ghost" onClick={importStarred} disabled={importing || !userId}>

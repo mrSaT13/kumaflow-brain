@@ -26,6 +26,10 @@ TTL-кэш чтения, set_flags с deep-merge только известных
 - playlists: forgotten_days, night/sport-пороги, пулы, adaptive caps,
   smooth-раскладка, сиды.
 - auto: per-group тумблеры авто-мозга (R2.3/R3). False = ручное.
+- collab: коллаборация с другими слушателями — ТОЛЬКО явный opt-in
+  (по умолчанию выкл). Включённая ограничена коридором min_weight..max_weight,
+  остальные веса перенормируются в сумму 1; выключенная полностью убирается
+  из весов и каналов волны (личный вкус не смешивается с чужим по умолчанию).
 """
 
 from __future__ import annotations
@@ -43,9 +47,23 @@ def _user_key(user_id: str | None) -> str | None:
     s = str(user_id or "").strip()[:64]
     return (UKEY_PREFIX + s) if s else None
 
-GROUPS = ("repeats", "character", "skips", "playlists")
+GROUPS = ("collab", "repeats", "character", "skips", "playlists")
 
 DEFAULTS: dict[str, dict[str, Any]] = {
+    "collab": {
+        # 0.5.16: коллаборация — отдельный явный opt-in, по умолчанию ВЫКЛ.
+        # enabled — глобальный дефолт/рамка; per-user overlay может включить
+        # лично для себя. Когда выкл — чужие сигналы не участвуют ни в
+        # скоринге, ни в пуле, ни в co-occurrence; веса перенормируются.
+        "enabled": False,
+        # Сколько пользователей с сигналами (лайки/плейлисты) нужно, чтобы
+        # коллаборация реально включилась. 3 = «я + хотя бы два соседа».
+        "min_users": 3,
+        # Коридор веса collab, когда он включён. Остальные веса нормируются
+        # в сумму 1; холодная/тёплая волна используют один и тот же коридор.
+        "min_weight": 0.10,
+        "max_weight": 0.25,
+    },
     "repeats": {
         # diversityPenalty за 1/2/3+ повтора в выдаче (wave.py score_candidates)
         "artist_penalty": [0.05, 0.10, 0.15],
@@ -68,8 +86,11 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "likes_threshold": 50,
         "weights_cold": {"audio": 0.20, "genre": 0.30, "artist": 0.10,
                          "behavior": 0.10, "collab": 0.25, "novelty": 0.05},
-        "weights_warm": {"audio": 0.40, "genre": 0.20, "artist": 0.10,
-                         "behavior": 0.20, "collab": 0.05, "novelty": 0.05},
+        # 0.5.16: тёплая тоже даёт коллабу осмысленные 10% (было 5% — вклад
+        # терялся в джиттере). При выключенной коллаборации этот вес
+        # выкидывается и остальные перенормируются в сумму 1.
+        "weights_warm": {"audio": 0.38, "genre": 0.19, "artist": 0.10,
+                         "behavior": 0.18, "collab": 0.10, "novelty": 0.05},
         "jitter": 0.12,
         "skip_weight": 0.25,
         "clap_weight": 0.08,
@@ -304,6 +325,12 @@ for _k, _lo, _hi in (
     _SCHEMA[(_g3, _k)] = (_t3, _lo, _hi)
 del _k, _g, _g2, _g3, _t3, _lo, _hi
 
+# 0.5.16: группа collab (opt-in). bool/enum отдельно: _coerce понимает "bool".
+_SCHEMA[("collab", "enabled")] = ("bool", None, None)
+_SCHEMA[("collab", "min_users")] = ("int", 2, 50)
+_SCHEMA[("collab", "min_weight")] = ("float", 0.0, 0.5)
+_SCHEMA[("collab", "max_weight")] = ("float", 0.0, 0.5)
+
 _WEIGHT_KEYS = ("audio", "genre", "artist", "behavior", "collab", "novelty")
 
 # Кэш чтения (образец automation.py): скоринг дёргает тюнинг на каждый
@@ -316,6 +343,9 @@ _cache: dict[str, Any] = {"at": {}, "flags": {}}
 
 def _coerce(kind: str, v: Any, lo: float | None, hi: float | None) -> Any:
     if kind == "bool":
+        # Строки из JSON/формы не должны превращать "false"/"0" в True.
+        if isinstance(v, str):
+            return v.strip().lower() in ("1", "true", "yes", "on", "вкл")
         return bool(v)
     if kind == "int":
         iv = int(v)

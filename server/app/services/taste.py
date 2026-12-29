@@ -1009,19 +1009,30 @@ def _user_track_aggregates(db, user_id: str) -> dict[str, dict]:
     agg: dict[str, dict] = defaultdict(
         lambda: {"plays": 0, "fav": False, "dislike": False, "dislike_source": None,
                  "skips": 0, "early_skips": 0, "replays": 0, "seek_backs": 0,
-                 "abandons": 0, "completes": 0, "mobile_score": 0, "last_played": None})
+                 "abandons": 0, "completes": 0, "mobile_score": 0, "last_played": None,
+                 # 0.5.16: происхождение сигнала (визард cold-start vs клиент).
+                 "fav_source": None, "onboarding_fav": False,
+                 "onboarding_plays": 0})
     # Один проход по PlayHistory: и счётчик plays, и last_played.
     # Раньше это были два одинаковых .all() — полный скан таблицы дважды.
-    plays_rows = db.query(PlayHistory.track_id, PlayHistory.played_at).filter(
+    plays_rows = db.query(PlayHistory.track_id, PlayHistory.played_at,
+                          PlayHistory.source).filter(
         PlayHistory.user_id == user_id).all()
-    for tid, when in plays_rows:
+    for tid, when, src in plays_rows:
         a = agg[str(tid)]
         a["plays"] += 1
+        if str(src or "") == "onboarding":
+            a["onboarding_plays"] += 1
         cur = a["last_played"]
         if when and (cur is None or when > cur):
             a["last_played"] = when
-    for (tid,) in db.query(Favorite.track_id).filter(Favorite.user_id == user_id).all():
-        agg[str(tid)]["fav"] = True
+    for tid, fsrc in db.query(Favorite.track_id, Favorite.source).filter(
+            Favorite.user_id == user_id).all():
+        a = agg[str(tid)]
+        a["fav"] = True
+        a["fav_source"] = fsrc
+        if str(fsrc or "") == "onboarding":
+            a["onboarding_fav"] = True
     for row in db.query(TrackDislike).filter(TrackDislike.user_id == user_id).all():
         agg[str(row.track_id)]["dislike"] = True
         agg[str(row.track_id)]["dislike_source"] = row.source
@@ -1369,7 +1380,17 @@ def user_profile(db, user_id: str, top_n: int = 50) -> dict[str, Any]:
         "mobile": mobile_snap,
         "counts": {"likes": len(liked_ids), "dislikes": len(disliked_ids),
                    "banned": len(bans), "events": _count_of("events", PlayEvent),
-                   "plays": _count_of("plays", PlayHistory)},
+                   "plays": _count_of("plays", PlayHistory),
+                   # 0.5.16: сколько из лайков/плеев — синтетика визарда
+                   # холодного старта (source='onboarding').
+                   "onboarding_likes": sum(
+                       1 for _a in agg.values() if _a.get("onboarding_fav")),
+                   "onboarding_plays": sum(
+                       int(_a.get("onboarding_plays") or 0)
+                       for _a in agg.values()),
+                   "real_likes": sum(
+                       1 for _a in agg.values()
+                       if _a.get("fav") and not _a.get("onboarding_fav"))},
     }
     _req_store(db, "profile")[str(user_id)] = full
     _profile_cache_put(str(user_id), full)

@@ -88,6 +88,10 @@ COLUMNS: list[tuple[str, str, str]] = [
     ("recommendation_feedback", "settings_snapshot", "JSON"),
     ("recommendation_feedback", "rebuild_reason", "VARCHAR(128)"),
     ("recommendation_feedback", "id_for_from", "VARCHAR(128)"),
+    # 0.5.16: происхождение favorite/play_history ('onboarding' = синтетика
+    # визарда холодного старта; NULL = реальный сигнал клиента).
+    ("favorites", "source", "VARCHAR(32)"),
+    ("play_history", "source", "VARCHAR(32)"),
 ]
 
 

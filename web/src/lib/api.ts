@@ -798,7 +798,11 @@ export const api = {
       likedSongs: string[]; dislikedSongs: string[]; bannedArtists: string[];
       bannedArtistsDetailed?: { name: string; external_id?: string; reason?: string; created_at?: string | null }[];
       artistDislikeCounts: Record<string, number>;
-      counts: { likes: number; dislikes: number; banned: number; events: number; plays: number };
+      counts: {
+        likes: number; dislikes: number; banned: number; events: number; plays: number;
+        /** 0.5.16: синтетика мастера холодного старта (source='onboarding') — не считается «реальными» лайками волны. */
+        onboarding_likes?: number; onboarding_plays?: number; real_likes?: number;
+      };
     }>(`/api/users/${id}/profile`),
   drift: (id: string, weeks_ago = 4) =>
     http<{
@@ -859,10 +863,22 @@ export const api = {
   }) =>
     http<{
       ok: boolean; user_id: string;
-      tracks: { track_id: string; title: string; artist_name?: string; score: number; reason: string; cover_art_id?: string | null; mood?: string | null }[];
+      tracks: {
+        track_id: string; title: string; artist_name?: string; score: number; reason: string;
+        cover_art_id?: string | null; mood?: string | null;
+        /** 0.5.16: какой канал вытянул трек + топ-3 канала (для чипов «почему»). */
+        channel?: string; top_channels?: string[];
+        score_breakdown?: Record<string, string | number>;
+      }[];
       seeds: string[]; applied: Record<string, number>;
       drift?: { severity: string; consecutive_skips: number; temp_banned_genres: string[] } | null;
       count_requested?: number; count_effective?: number; adaptive?: string | null;
+      /** 0.5.16: состояние opt-in коллаборации (по умолчанию выключена). */
+      collab?: { enabled: boolean; applied: boolean; users: number; min_users: number; reason: string };
+      /** 0.5.16: какие каналы реально собрали пул этой пачки. */
+      pool?: { cold_profile: boolean; recall: boolean; radio_anchor: boolean; collab_tracks: number };
+      /** 0.5.16: распределение треков пачки по ведущему каналу. */
+      channel_mix?: Record<string, number>;
     }>(`/api/wave/continue`, { method: "POST", body: JSON.stringify(body) }),
   /** Каталог готовых волн: карточки-пресеты для веба и плееров. */
   waveCatalog: (user_id: string) => http<{
@@ -931,9 +947,28 @@ export const api = {
   waveSeedGet: (user_id: string) =>
     http<{ ok: boolean; user_id: string; seed: { kind: string; ref: string; label: string; playlist_id?: string | null; created_at?: string | null } | null }>(
       `/api/wave/seed?user_id=${encodeURIComponent(user_id)}`),
-  /** Старт радио по сиду для плеера (кнопок в вебе нет). kind=artist|track. */
-  waveSeedStart: (user_id: string, seed: { kind: "artist"; artist_name: string } | { kind: "track"; track_id: string }) =>
-    http<{ ok: boolean; user_id: string; seed: { kind: string; label: string; playlist_id?: string | null } | null; playlist_id: string; tracks: string[]; similar_artists: string[]; server_used: boolean; pushed?: number | null }>(
+  /** Старт радио по якорю. 0.5.16: artist|track|album|genre|mood|activity|decade.
+   *  Якорь сохраняется на сервере (WaveSeed) и держит вайб следующих докруток. */
+  waveSeedStart: (
+    user_id: string,
+    seed:
+      | { kind: "artist"; artist_name: string }
+      | { kind: "track"; track_id: string }
+      | { kind: "album"; album_name: string; artist_name?: string }
+      | { kind: "genre"; genre: string }
+      | { kind: "mood"; mood: string }
+      | { kind: "activity"; activity: string }
+      | { kind: "decade"; decade: number },
+  ) =>
+    http<{
+      ok: boolean; user_id: string;
+      seed: { kind: string; label: string; playlist_id?: string | null } | null;
+      playlist_id: string; tracks: string[];
+      /** Обогащённые треки для очереди веба (0.5.16): порядок радио как есть. */
+      items?: { track_id: string; title: string; artist_name?: string | null; album_name?: string | null; genre?: string | null; cover_art_id?: string | null; duration_sec?: number | null }[];
+      similar_artists: string[]; similar_artists_2hop?: string[];
+      server_used: boolean; pushed?: number | null;
+    }>(
       `/api/wave/seed`, { method: "POST", body: JSON.stringify({ user_id, ...seed }) }),
   waveSeedClear: (user_id: string) =>
     http<{ ok: boolean }>(`/api/wave/seed?user_id=${encodeURIComponent(user_id)}`, { method: "DELETE" }),

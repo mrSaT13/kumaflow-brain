@@ -253,21 +253,41 @@ def knn(query_ids: list[str], k: int = 300, exclude=frozenset(),
 # ---------------------------------------------------------------------------
 
 _C: dict = {"map": None, "at": 0.0, "loading": False, "pairs": 0, "items": 0}
+# 0.5.16: пер-юзерные карты co-occurrence. Раньше карта была ОДНА на процесс
+# и строилась по PlayEvent ВСЕХ пользователей: «рядом с твоим треком звучало»
+# на самом деле означало «рядом с чужим треком», т.е. скрытый канал чужих
+# сигналов в волне (даже при выключенной коллаборации). Теперь по умолчанию
+# каждый пользователь учится только на своих сессиях; общая карта остаётся
+# только явным cross_user=True (коллаборация с opt-in).
+_CU: dict[str, dict] = {}
 _C_LOCK = threading.Lock()
+_CU_LOCK = threading.Lock()
+_CU_MAX = 32                # сколько пер-юзерных карт держим в RAM
 _SESSION_GAP_SEC = 1800     # без session_id: разрыв >30 мин = новая сессия
 _PAIR_WINDOW = 8            # пары внутри окна 8 треков
 _TOP_NEIGHBORS = 50
 _MAX_EVENTS = 300000
 
 
-def _build_cooccur_sync():
+def _build_cooccur_sync(user_id: str | None = None, *,
+                        with_meta: bool = False):
+    """Карта «что звучало рядом». user_id=None — по всем (cross-user, opt-in).
+
+    user_id задан -> только сессии этого пользователя: личный канал, не
+    зависит от соседей и не тащит их вкусы в волну.
+    Возвращает dict {track_id: [(neighbor, score)]}; with_meta=True ->
+    (dict, pairs, items) для status/фонового обновления (старые вызовы
+    `_build_cooccur_sync()` без аргументов получают dict, как раньше).
+    """
     from app.db.database import session_scope
     from app.db.models import PlayEvent
     with session_scope() as db:
-        rows = db.query(PlayEvent.user_id, PlayEvent.session_id,
-                        PlayEvent.track_id, PlayEvent.created_at).filter(
-            PlayEvent.action.in_(("play", "complete", "like", "replay"))
-        ).order_by(PlayEvent.created_at.desc()).limit(_MAX_EVENTS).all()
+        q = db.query(PlayEvent.user_id, PlayEvent.session_id,
+                     PlayEvent.track_id, PlayEvent.created_at).filter(
+            PlayEvent.action.in_(("play", "complete", "like", "replay")))
+        if user_id is not None:
+            q = q.filter(PlayEvent.user_id == str(user_id))
+        rows = q.order_by(PlayEvent.created_at.desc()).limit(_MAX_EVENTS).all()
     # Группировка по сессиям. Без session_id сессии выводятся по разрывам
     # >30 мин; текущий derived-ключ хранится на юзера, иначе события после
     # разрыва склеились бы с событиями до разрыва (утро + вечер = ложные пары).
@@ -318,42 +338,89 @@ def _build_cooccur_sync():
     for a, lst in neigh.items():
         lst.sort(key=lambda x: x[1], reverse=True)
         out[a] = lst[:_TOP_NEIGHBORS]
-    _C["pairs"] = len(pair_cnt)
-    _C["items"] = len(out)
+    if with_meta:
+        return out, len(pair_cnt), len(out)
     return out
 
 
-def _refresh_cooccur_bg():
+def _refresh_cooccur_bg(user_id: str | None = None):
     def _run():
         try:
-            m = _build_cooccur_sync()
-            with _C_LOCK:
-                _C["map"] = m
-                _C["at"] = time.monotonic()
+            m, pairs, items = _build_cooccur_sync(user_id, with_meta=True)
+            now = time.monotonic()
+            if user_id is None:
+                with _C_LOCK:
+                    _C["map"] = m
+                    _C["pairs"] = pairs
+                    _C["items"] = items
+                    _C["at"] = now
+            else:
+                with _CU_LOCK:
+                    ent = _CU.get(str(user_id))
+                    if ent is None:
+                        ent = {"map": None, "at": 0.0, "loading": False,
+                               "pairs": 0, "items": 0}
+                        _CU[str(user_id)] = ent
+                    ent["map"] = m
+                    ent["pairs"] = pairs
+                    ent["items"] = items
+                    ent["at"] = now
+                    # LRU-подобное ограничение: давно не обновлявшиеся — вон.
+                    if len(_CU) > _CU_MAX:
+                        for k in sorted(_CU, key=lambda x: _CU[x].get("at", 0.0)
+                                        )[:len(_CU) - _CU_MAX]:
+                            if k != str(user_id):
+                                _CU.pop(k, None)
         except Exception:
             pass
         finally:
-            with _C_LOCK:
-                _C["loading"] = False
+            if user_id is None:
+                with _C_LOCK:
+                    _C["loading"] = False
+            else:
+                with _CU_LOCK:
+                    ent = _CU.get(str(user_id))
+                    if ent is not None:
+                        ent["loading"] = False
     threading.Thread(target=_run, daemon=True, name="recall-cooccur").start()
 
 
-def get_cooccur(db=None):
+def get_cooccur(db=None, user_id: str | None = None,
+                cross_user: bool = False):
+    """Карта co-occurrence. По умолчанию (user_id задан, cross_user=False) —
+    ТОЛЬКО сессии этого пользователя. user_id=None или cross_user=True —
+    общая карта по всем (явный opt-in коллаборации)."""
     ttl = float(get_flags(db).get("cooccur_ttl_sec") or 3600)
     now = time.monotonic()
-    with _C_LOCK:
-        if _C["map"] is not None and now - _C["at"] < ttl:
-            return _C["map"]
-        if _C["loading"]:
-            return _C["map"]
-        _C["loading"] = True
-    _refresh_cooccur_bg()
-    return _C["map"]
+    if user_id is None or cross_user:
+        with _C_LOCK:
+            if _C["map"] is not None and now - _C["at"] < ttl:
+                return _C["map"]
+            if _C["loading"]:
+                return _C["map"]
+            _C["loading"] = True
+        _refresh_cooccur_bg(None)
+        return _C["map"]
+    uid = str(user_id)
+    with _CU_LOCK:
+        ent = _CU.get(uid)
+        if ent is None:
+            ent = {"map": None, "at": 0.0, "loading": False,
+                   "pairs": 0, "items": 0}
+            _CU[uid] = ent
+        if ent["map"] is not None and now - ent["at"] < ttl:
+            return ent["map"]
+        if ent["loading"]:
+            return ent["map"]
+        ent["loading"] = True
+    _refresh_cooccur_bg(uid)
+    return ent["map"]
 
 
 def neighbors(query_ids: list[str], k: int = 200, exclude=frozenset(),
-              db=None) -> list[str]:
-    m = get_cooccur(db)
+              db=None, user_id: str | None = None,
+              cross_user: bool = False) -> list[str]:
+    m = get_cooccur(db, user_id=user_id, cross_user=cross_user)
     if not m or not query_ids:
         return []
     exclude = set(exclude or ())
@@ -446,13 +513,19 @@ def _refresh_playable_bg():
 def recall_pool(db, *, seed_ids: list[str], session_ids: list[str] | None,
                 played, dis, limit: int,
                 collab_ids: list[str] | None = None,
-                score_window: int = 800) -> tuple[list[str], dict]:
+                score_window: int = 800,
+                user_id: str | None = None,
+                cross_user: bool = False) -> tuple[list[str], dict]:
     """Кандидаты: k-NN + co-occurrence + коллаборативка + случайная квота.
 
     Возвращает (candidates, stats). НИКОГДА не бросает: при любой проблеме
     ([], {}) — вызывающий код продолжает старым путём. Порядок: целевые
     каналы первыми (они попадают в окно скоринга cand[:score_window]),
     случайный добор — следом.
+
+    0.5.16: co-occurrence по умолчанию пер-юзерный (user_id). Общая карта
+    (все пользователи) — только cross_user=True при включённой коллаборации.
+    Без user_id поведение прежнее (общая карта) — для старых вызовов/тестов.
     """
     t0 = time.monotonic()
     try:
@@ -480,8 +553,11 @@ def recall_pool(db, *, seed_ids: list[str], session_ids: list[str] | None,
             _add(_knn)
 
         _co = neighbors(qids, k=int(flags.get("cooccur") or 200),
-                        exclude=exclude, db=db)
+                        exclude=exclude, db=db,
+                        user_id=user_id, cross_user=bool(cross_user))
         stats["cooccur"] = len(_co)
+        stats["cooccur_scope"] = ("global" if (cross_user or user_id is None)
+                                  else "user")
         _add(_co)
 
         _cb = [str(t) for t in (collab_ids or [])][:int(flags.get("collab") or 150)]
@@ -518,6 +594,9 @@ def invalidate():
         _P["at"] = 0.0
     with _C_LOCK:
         _C["at"] = 0.0
+    with _CU_LOCK:
+        for ent in _CU.values():
+            ent["at"] = 0.0
     _flags_cache["val"] = None
 
 
@@ -551,5 +630,8 @@ def status(db=None, *, load: bool = False) -> dict:
         "cooccur_items": _C.get("items") or 0,
         "cooccur_pairs": _C.get("pairs") or 0,
         "cooccur_loading": bool(_C.get("loading")),
+        # 0.5.16: пер-юзерные карты co-occurrence (строятся лениво, по запросу).
+        "cooccur_users": len(_CU),
+        "cooccur_user_items": sum(int(v.get("items") or 0) for v in _CU.values()),
         "playable_ids": len(_P["ids"] or []),
     }

@@ -269,6 +269,10 @@ class PlayHistory(Base):
     user_id: Mapped[str] = mapped_column(ForeignKey("media_users.id", ondelete="CASCADE"), index=True)
     track_id: Mapped[str] = mapped_column(ForeignKey("tracks.id", ondelete="CASCADE"), index=True)
     played_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    # 0.5.16: происхождение записи. 'onboarding' — синтетика визарда
+    # cold-start (seed-taste), NULL — реальное прослушивание с клиента.
+    # Нужна, чтобы не путать «выбрал жанр в мастере» с настоящим лайком.
+    source: Mapped[str | None] = mapped_column(String(32), nullable=True, default=None)
 
 
 class Favorite(Base):
@@ -281,6 +285,10 @@ class Favorite(Base):
         ForeignKey("tracks.id", ondelete="CASCADE"), primary_key=True
     )
     starred_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    # 0.5.16: 'onboarding' — лайк поставлен визардом cold-start (seed-taste),
+    # NULL — реальный лайк пользователя. Синтетика не должна делать
+    # холодного слушателя «тёплым» по порогу likes_threshold.
+    source: Mapped[str | None] = mapped_column(String(32), nullable=True, default=None)
 
 
 class TrackDislike(Base):

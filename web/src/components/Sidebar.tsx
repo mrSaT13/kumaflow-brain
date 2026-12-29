@@ -4,7 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import clsx from "clsx";
 import useSWR from "swr";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   LayoutDashboard,
   Library,
@@ -14,6 +14,7 @@ import {
   Sparkles,
   Users,
   Settings as Cog,
+  UserRound,
   Activity,
   Radio,
   BarChart3,
@@ -67,6 +68,21 @@ export function Sidebar({ open, onClose }: { open?: boolean; onClose?: () => voi
     shouldRetryOnError: false,
   });
   const verLabel = `brain${ver?.version ? ` · v${ver.version}` : ""}`;
+  // 0.5.16: обычный (не-админ) слушатель тоже должен попасть в свой профиль —
+  // там «Мои токены» (самостоятельная выдача токена) и личные устройства.
+  const { data: whoami } = useSWR("/api/settings/whoami", () => api.whoami().catch(() => null), {
+    refreshInterval: 60000,
+    shouldRetryOnError: false,
+    revalidateOnFocus: false,
+  });
+  const ownerForMe = whoami && !whoami.is_admin && whoami.owner_user_id ? String(whoami.owner_user_id) : null;
+  const navSections = useMemo(() => {
+    if (!ownerForMe) return sections;
+    const me: NavItem = { href: `/users/${ownerForMe}`, label: "Мой профиль", icon: UserRound };
+    return sections.map((sec) => sec.title === "Управление"
+      ? { ...sec, items: [me, ...sec.items] }
+      : sec);
+  }, [ownerForMe]);
   useEffect(() => {
     setMounted(true);
     try {
@@ -122,7 +138,7 @@ export function Sidebar({ open, onClose }: { open?: boolean; onClose?: () => voi
         </button>
       )}
       <nav suppressHydrationWarning className={clsx("flex-1 space-y-3 overflow-y-auto overflow-x-hidden", collapsed ? "px-2" : "px-3")}>
-        {sections.map((sec) => (
+        {navSections.map((sec) => (
           <div key={t(sec.title)}>
             {!collapsed ? (
               <div className="px-3 py-1 text-[10px] uppercase tracking-wider text-muted">{t(sec.title)}</div>
@@ -184,7 +200,7 @@ export function Sidebar({ open, onClose }: { open?: boolean; onClose?: () => voi
               <button onClick={onClose} className="ml-auto kuma-pill text-xs">✕</button>
             </div>
             <nav className="flex-1 px-3 py-4 space-y-4 overflow-y-auto">
-              {sections.map((sec) => (
+              {navSections.map((sec) => (
                 <div key={t(sec.title)}>
                   <div className="px-3 py-1 text-[10px] uppercase tracking-wider text-muted">{t(sec.title)}</div>
                   <div className="space-y-1">
