@@ -139,6 +139,32 @@ def test_backfill_drops_id_duplicate_when_named_ban_exists():
         db.close()
 
 
+def test_backfill_drops_id_duplicate_by_external_id_without_track_map():
+    """ID-дубль без карты треков: именной бан уже есть с тем же external_id."""
+    from app.db.models import ArtistBan
+    from app.services.artist_names import backfill_ban_ids, load_bans
+
+    db, srv, u = _seed_ban_fixture()
+    try:
+        aid = "2xFJooLgqy2aDMjHrsm0Gw"
+        uid = str(u.id)
+        # Трека с таким artist_external_id нет — карта треков пустая.
+        db.add(ArtistBan(user_id=uid, artist_name="Tony Bennett", reason="manual",
+                         artist_external_id=aid))
+        db.add(ArtistBan(user_id=uid, artist_name=aid,
+                         artist_external_id=aid, reason="mobile"))
+        db.flush()
+        n = backfill_ban_ids(db, uid)
+        assert n >= 1
+        rows = db.query(ArtistBan).filter_by(user_id=uid).all()
+        assert sorted(r.artist_name for r in rows) == ["Tony Bennett"]
+        names, ids = load_bans(db, uid)
+        assert names == {"Tony Bennett"} and ids == {aid}
+    finally:
+        db.rollback()
+        db.close()
+
+
 def test_ban_endpoint_resolves_raw_id_name_to_artist_name():
     from app.api.users import ban_artist
     from app.db.models import ArtistBan

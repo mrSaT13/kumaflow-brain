@@ -223,6 +223,17 @@ def _repair_ban_rows(db, rows, id_to_name: dict[str, str],
         return 0
     existing = {str(getattr(r, "artist_name", "") or "").strip().lower()
                 for r in rows}
+    # external_id всех НЕ-ID-банов: если ID-бан дублирует уже существующий
+    # именной бан того же артиста, удаляем его даже без карты треков (бывает,
+    # что в Brain у треков этого артиста нет artist_external_id).
+    named_ext: set[str] = set()
+    for r in rows:
+        nm = str(getattr(r, "artist_name", "") or "").strip()
+        if not nm or nm.lower().startswith("name:") or looks_like_artist_id(nm):
+            continue
+        ext0 = str(getattr(r, "artist_external_id", "") or "").strip()
+        if ext0:
+            named_ext.add(ext0)
     for r in list(rows):
         try:
             cur = str(r.artist_name or "").strip()
@@ -232,6 +243,16 @@ def _repair_ban_rows(db, rows, id_to_name: dict[str, str],
                 cur = cur[5:].strip()
             ext = str(getattr(r, "artist_external_id", "") or "").strip()
             low = cur.lower()
+            if looks_like_artist_id(cur):
+                if (ext or cur) in named_ext:
+                    # Именной дубль уже есть — сырую ID-строку убираем.
+                    try:
+                        db.delete(r)
+                        existing.discard(low)
+                        changed += 1
+                    except Exception:
+                        pass
+                    continue
             if cur in id_to_name or (looks_like_artist_id(cur) and ext and cur == ext and cur in id_to_name):
                 real = id_to_name.get(cur) or ""
                 if real:
