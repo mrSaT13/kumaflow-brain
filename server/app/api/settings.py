@@ -1420,6 +1420,56 @@ def heavy_replay_baseline(payload: dict | None = None,
     return {"ok": True, "status": st}
 
 
+@router.get("/heavy/wave-eval")
+def heavy_wave_eval_status(db: Session = Depends(get_db)):
+    """0.5.20: последняя оффлайн-оценка волны (Recall@10/20, nDCG@10, AUC), baseline и Δ."""
+    from app.services import wave_eval_job as _we
+
+    return _we.status(db)
+
+
+@router.post("/heavy/wave-eval")
+def heavy_wave_eval_run(payload: dict | None = None, db: Session = Depends(get_db)):
+    """Посчитать метрики волны по RecommendationFeedback (read-only).
+
+    ``{days, limit, user_id, save_baseline}``. Расчёт по 20–50k строк быстрый,
+    поэтому синхронный; statement_timeout поднят на случай медленной БД.
+    """
+    from app.db.database import allow_long_statements
+    from app.services import wave_eval_job as _we
+
+    body = payload or {}
+    try:
+        days = int(body.get("days") or 30)
+    except (TypeError, ValueError):
+        days = 30
+    try:
+        limit = int(body.get("limit") or 50000)
+    except (TypeError, ValueError):
+        limit = 50000
+    user_id = str(body.get("user_id") or "").strip() or None
+    allow_long_statements(db, 120000)
+    res = _we.run_sync(db, days=days, limit=limit, user_id=user_id,
+                       save_baseline=bool(body.get("save_baseline")))
+    return {"ok": True, "result": res, "status": _we.status(db)}
+
+
+@router.post("/heavy/wave-eval/baseline")
+def heavy_wave_eval_baseline(payload: dict | None = None,
+                             db: Session = Depends(get_db)):
+    """Сохранить последний расчёт как baseline или сбросить (``clear:true``)."""
+    from app.services import wave_eval_job as _we
+
+    body = payload or {}
+    try:
+        st = _we.set_baseline(db, clear=bool(body.get("clear")))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, f"wave-eval baseline: {str(e)[:200]}")
+    return {"ok": True, "status": st}
+
+
 @router.get("/heavy/verify")
 def heavy_verify(db: Session = Depends(get_db)):
     """Лёгкая read-only проверка готовности — без загрузки матрицы и обучения.

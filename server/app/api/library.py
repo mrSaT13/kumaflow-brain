@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import threading
+import time as _time
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import func
+from sqlalchemy import and_, case, func
 from sqlalchemy.orm import Session
 
 from app.core.logging import get_logger
@@ -69,110 +71,171 @@ def _server_similar_songs(seed_external_id: str, count: int = 20) -> list[dict] 
 
 router = APIRouter(dependencies=[Depends(require_brain_auth)])
 
+# 0.5.20: короткий TTL-кэш для тяжёлых read-only отчётов библиотеки. Веб/панель
+# опрашивают overview каждые 10 с, а под нагрузкой (скан/перелив/анализ) COUNT'ы
+# по 88k+ треков и 112k+ feedback упирались в statement_timeout=30s и отдавали
+# 500. Кэш на процесс API: при ошибке отдаём последнее удачное значение.
+_READ_CACHE: dict[str, tuple[float, object]] = {}
+_READ_CACHE_LOCK = threading.Lock()
+
+
+def _cached_read(key: str, ttl: float, fn):
+    now = _time.time()
+    with _READ_CACHE_LOCK:
+        hit = _READ_CACHE.get(key)
+        if hit is not None and (now - hit[0]) < ttl:
+            return hit[1]
+    try:
+        val = fn()
+    except Exception:
+        with _READ_CACHE_LOCK:
+            hit = _READ_CACHE.get(key)
+        if hit is not None:
+            logger.warning("library read cache: {} — отдаю прошлый результат", key)
+            return hit[1]
+        raise
+    with _READ_CACHE_LOCK:
+        _READ_CACHE[key] = (_time.time(), val)
+    return val
+
+
+def invalidate_read_caches(prefix: str | None = None) -> None:
+    """Сбросить кэш тяжёлых read-only отчётов (весь или по префиксу ключа)."""
+    with _READ_CACHE_LOCK:
+        if not prefix:
+            _READ_CACHE.clear()
+            return
+        for k in list(_READ_CACHE):
+            if k.startswith(prefix):
+                _READ_CACHE.pop(k, None)
+
 
 @router.get("/overview")
 def overview(db: Session = Depends(get_db)):
-    from app.services.media_server import get_media_server_config
+    def _compute():
+        from app.db.database import allow_long_statements
+        from app.services.media_server import get_media_server_config
 
-    cfg = get_media_server_config(db)
-    real_url = cfg.get("url") if cfg.get("url") not in ("", "http://localhost", "https://localhost") else None
-    active = None
-    if real_url:
-        srv = db.query(MediaServer).filter(MediaServer.url == real_url).first()
-        if srv:
-            active = srv.url
-    # Итоги — по ВСЕЙ базе (Navidrome + диск + демо), иначе файлы с диска
-    # на другой строке media_servers пропадали из счётчиков.
-    total_tracks = db.query(Track).count()
-    disk_tracks = db.query(Track).filter(Track.external_id.like("disk:%")).count()
-    navidrome_tracks = db.query(Track).filter(
-        ~Track.external_id.like("disk:%"), ~Track.external_id.like("demo-%")
-    ).count()
-    analyzed = db.query(TrackFeatures).filter(TrackFeatures.skip_reason.is_(None)).count()
-    skipped = db.query(TrackFeatures).filter(TrackFeatures.skip_reason.is_not(None)).count()
-    emb = {
-        str(model): int(n or 0)
-        for model, n in db.query(TrackEmbedding.model, func.count())
-        .group_by(TrackEmbedding.model)
-        .all()
-    }
-    fb_outcomes = {
-        str(outcome): int(n or 0)
-        for outcome, n in db.query(RecommendationFeedback.outcome, func.count())
-        .filter(RecommendationFeedback.outcome.isnot(None))
-        .group_by(RecommendationFeedback.outcome)
-        .all()
-    }
-    fb_decided = sum(fb_outcomes.values())
-    fb_early = int(fb_outcomes.get("early_skip", 0)) + int(fb_outcomes.get("disliked", 0))
-    fb_total = db.query(RecommendationFeedback).count()
-    return {
-        "tracks": total_tracks,
-        "albums": db.query(Album).count(),
-        "artists": db.query(Artist).count(),
-        "users": db.query(MediaUser).count(),
-        "servers": db.query(MediaServer).count(),
-        "active_server": active,
-        "disk_tracks": disk_tracks,
-        "navidrome_tracks": navidrome_tracks,
-        "analyzed_tracks": analyzed,
-        "skipped_tracks": skipped,
-        "pending_analysis": max(0, total_tracks - analyzed - skipped),
-        "clap_text_tracks": emb.get("clap_text", 0),
-        "clap_audio_tracks": emb.get("clap_audio", 0),
-        "feedback_total": fb_total,
-        "feedback_decided": fb_decided,
-        "feedback_early_skip": fb_early,
-        "ranker_ready": fb_decided >= 1500 and fb_early >= 150,
-    }
+        # Под нагрузкой один COUNT может идти дольше глобальных 30 с — не 500.
+        allow_long_statements(db, 120000)
+        cfg = get_media_server_config(db)
+        real_url = cfg.get("url") if cfg.get("url") not in ("", "http://localhost", "https://localhost") else None
+        active = None
+        if real_url:
+            srv = db.query(MediaServer).filter(MediaServer.url == real_url).first()
+            if srv:
+                active = srv.url
+        # Итоги — по ВСЕЙ базе (Navidrome + диск + демо), иначе файлы с диска
+        # на другой строке media_servers пропадали из счётчиков.
+        # 0.5.20: три COUNT'а по tracks объединены в один проход (условные SUM).
+        src_row = db.query(
+            func.count(Track.id),
+            func.coalesce(func.sum(case((Track.external_id.like("disk:%"), 1), else_=0)), 0),
+            func.coalesce(func.sum(case((
+                and_(~Track.external_id.like("disk:%"), ~Track.external_id.like("demo-%")), 1
+            ), else_=0)), 0),
+        ).one()
+        total_tracks = int(src_row[0] or 0)
+        disk_tracks = int(src_row[1] or 0)
+        navidrome_tracks = int(src_row[2] or 0)
+        feat_row = db.query(
+            func.coalesce(func.sum(case((TrackFeatures.skip_reason.is_(None), 1), else_=0)), 0),
+            func.coalesce(func.sum(case((TrackFeatures.skip_reason.is_not(None), 1), else_=0)), 0),
+        ).one()
+        analyzed = int(feat_row[0] or 0)
+        skipped = int(feat_row[1] or 0)
+        emb = {
+            str(model): int(n or 0)
+            for model, n in db.query(TrackEmbedding.model, func.count())
+            .group_by(TrackEmbedding.model)
+            .all()
+        }
+        # Один GROUP BY по outcome (включая NULL) вместо двух запросов.
+        fb_raw = db.query(RecommendationFeedback.outcome, func.count()).group_by(
+            RecommendationFeedback.outcome).all()
+        fb_total = 0
+        fb_outcomes: dict[str, int] = {}
+        for outcome, n in fb_raw:
+            cnt = int(n or 0)
+            fb_total += cnt
+            if outcome is not None:
+                fb_outcomes[str(outcome)] = cnt
+        fb_decided = sum(fb_outcomes.values())
+        fb_early = int(fb_outcomes.get("early_skip", 0)) + int(fb_outcomes.get("disliked", 0))
+        return {
+            "tracks": total_tracks,
+            "albums": db.query(Album).count(),
+            "artists": db.query(Artist).count(),
+            "users": db.query(MediaUser).count(),
+            "servers": db.query(MediaServer).count(),
+            "active_server": active,
+            "disk_tracks": disk_tracks,
+            "navidrome_tracks": navidrome_tracks,
+            "analyzed_tracks": analyzed,
+            "skipped_tracks": skipped,
+            "pending_analysis": max(0, total_tracks - analyzed - skipped),
+            "clap_text_tracks": emb.get("clap_text", 0),
+            "clap_audio_tracks": emb.get("clap_audio", 0),
+            "feedback_total": fb_total,
+            "feedback_decided": fb_decided,
+            "feedback_early_skip": fb_early,
+            "ranker_ready": fb_decided >= 1500 and fb_early >= 150,
+        }
+
+    return _cached_read("overview", 8.0, _compute)
 
 
 @router.get("/health")
 def library_health(db: Session = Depends(get_db)):
     """Здоровье библиотеки: что чинить (битрейт, обложки, тексты, анализ, дубли, жанры)."""
-    from sqlalchemy import or_
+    def _compute():
+        from sqlalchemy import or_
 
-    from app.db.models import Lyrics
-    from app.services import dedup as _dd
+        from app.db.database import allow_long_statements
+        from app.db.models import Lyrics
+        from app.services import dedup as _dd
 
-    total = db.query(Track).count()
-    low_bitrate = db.query(Track).filter(
-        Track.bitrate.is_not(None), Track.bitrate < 192).count()
-    no_cover = db.query(Track).filter(
-        or_(Track.cover_art_id.is_(None), Track.cover_art_id == "")).count()
-    with_lyrics = db.query(Lyrics.track_id).distinct().count()
-    analyzed = db.query(TrackFeatures).filter(TrackFeatures.skip_reason.is_(None)).count()
-    skipped = db.query(TrackFeatures).filter(TrackFeatures.skip_reason.is_not(None)).count()
-    no_genre = db.query(Track).filter(
-        or_(Track.genre.is_(None), Track.genre == "")).count()
-    groups = _dd.find_duplicate_groups(db, limit_groups=10000)
-    dup_tracks = sum(len(g["tracks"]) - 1 for g in groups)
+        allow_long_statements(db, 180000)
+        total = db.query(Track).count()
+        low_bitrate = db.query(Track).filter(
+            Track.bitrate.is_not(None), Track.bitrate < 192).count()
+        no_cover = db.query(Track).filter(
+            or_(Track.cover_art_id.is_(None), Track.cover_art_id == "")).count()
+        with_lyrics = db.query(Lyrics.track_id).distinct().count()
+        analyzed = db.query(TrackFeatures).filter(TrackFeatures.skip_reason.is_(None)).count()
+        skipped = db.query(TrackFeatures).filter(TrackFeatures.skip_reason.is_not(None)).count()
+        no_genre = db.query(Track).filter(
+            or_(Track.genre.is_(None), Track.genre == "")).count()
+        groups = _dd.find_duplicate_groups(db, limit_groups=10000)
+        dup_tracks = sum(len(g["tracks"]) - 1 for g in groups)
 
-    def _brief(rows):
-        return [{"track_id": str(t.id), "title": t.title,
-                 "artist_name": t.artist_name} for t in rows]
+        def _brief(rows):
+            return [{"track_id": str(t.id), "title": t.title,
+                     "artist_name": t.artist_name} for t in rows]
 
-    low_br_sample = _brief(db.query(Track).filter(
-        Track.bitrate.is_not(None), Track.bitrate < 192).limit(5).all())
-    no_lyr_sample = _brief(db.query(Track).outerjoin(
-        Lyrics, Lyrics.track_id == Track.id).filter(
-        Lyrics.track_id.is_(None)).limit(5).all())
+        low_br_sample = _brief(db.query(Track).filter(
+            Track.bitrate.is_not(None), Track.bitrate < 192).limit(5).all())
+        no_lyr_sample = _brief(db.query(Track).outerjoin(
+            Lyrics, Lyrics.track_id == Track.id).filter(
+            Lyrics.track_id.is_(None)).limit(5).all())
 
-    return {
-        "ok": True, "total": total,
-        "low_bitrate": low_bitrate,
-        "no_cover": no_cover,
-        "no_lyrics": max(0, total - with_lyrics),
-        "not_analyzed": max(0, total - analyzed - skipped),
-        "skipped_analysis": skipped,
-        "no_genre": no_genre,
-        "duplicate_groups": len(groups),
-        "duplicate_tracks": dup_tracks,
-        "samples": {
-            "low_bitrate": low_br_sample,
-            "no_lyrics": no_lyr_sample,
-        },
-    }
+        return {
+            "ok": True, "total": total,
+            "low_bitrate": low_bitrate,
+            "no_cover": no_cover,
+            "no_lyrics": max(0, total - with_lyrics),
+            "not_analyzed": max(0, total - analyzed - skipped),
+            "skipped_analysis": skipped,
+            "no_genre": no_genre,
+            "duplicate_groups": len(groups),
+            "duplicate_tracks": dup_tracks,
+            "samples": {
+                "low_bitrate": low_br_sample,
+                "no_lyrics": no_lyr_sample,
+            },
+        }
+
+    return _cached_read("health", 30.0, _compute)
 
 
 @router.get("/servers")
@@ -710,11 +773,16 @@ def list_duplicates(limit: int = Query(200, le=1000), db: Session = Depends(get_
     keep_id — кого оставить. Приоритет: трек Navidrome важнее локального файла
     (иначе плейлист потеряет его при выгрузке), затем прослушивания/starred/возраст.
     """
-    from app.services import dedup as _dd
+    def _compute():
+        from app.db.database import allow_long_statements
+        from app.services import dedup as _dd
 
-    groups = _dd.find_duplicate_groups(db, limit_groups=limit)
-    dup_tracks = sum(len(g["tracks"]) - 1 for g in groups)
-    return {"groups": groups, "group_count": len(groups), "duplicate_tracks": dup_tracks}
+        allow_long_statements(db, 120000)
+        groups = _dd.find_duplicate_groups(db, limit_groups=limit)
+        dup_tracks = sum(len(g["tracks"]) - 1 for g in groups)
+        return {"groups": groups, "group_count": len(groups), "duplicate_tracks": dup_tracks}
+
+    return _cached_read(f"duplicates:{int(limit)}", 30.0, _compute)
 
 
 @router.get("/source-report")
@@ -725,21 +793,24 @@ def library_source_report(db: Session = Depends(get_db)):
     (их можно слить без потерь — фичи переедут) и сколько существуют без
     двойника (такие трогать нельзя, иначе песня исчезнет из мозга).
     """
-    from app.db.database import allow_long_statements
-    from app.services import dedup as _dd
+    def _compute():
+        from app.db.database import allow_long_statements
+        from app.services import dedup as _dd
 
-    allow_long_statements(db, 600000)
-    rep = _dd.source_report(db)
-    # Сколько файлов сканер теперь не будет создавать повторно: строки слиты,
-    # а аудио-фичи живут на треках Navidrome. Ноль после слияния означал бы,
-    # что учёт не записался и дубли вернутся при следующем сканировании.
-    try:
-        from app.db.models import LocalFileLink
+        allow_long_statements(db, 600000)
+        rep = _dd.source_report(db)
+        # Сколько файлов сканер теперь не будет создавать повторно: строки слиты,
+        # а аудио-фичи живут на треках Navidrome. Ноль после слияния означал бы,
+        # что учёт не записался и дубли вернутся при следующем сканировании.
+        try:
+            from app.db.models import LocalFileLink
 
-        rep["linked_files"] = db.query(LocalFileLink).count()
-    except Exception:
-        rep["linked_files"] = None
-    return rep
+            rep["linked_files"] = db.query(LocalFileLink).count()
+        except Exception:
+            rep["linked_files"] = None
+        return rep
+
+    return _cached_read("source_report", 30.0, _compute)
 
 
 @router.post("/linked-files/reset", dependencies=[Depends(require_admin)])
@@ -759,6 +830,7 @@ def reset_linked_files(payload: dict | None = None, db: Session = Depends(get_db
         return {"ok": True, "dry_run": True, "would_delete": total}
     db.query(LocalFileLink).delete()
     db.commit()
+    invalidate_read_caches()
     return {"ok": True, "dry_run": False, "deleted": total,
             "hint": "запустите сканирование библиотеки — файлы вернутся как disk: треки"}
 
@@ -767,14 +839,17 @@ def reset_linked_files(payload: dict | None = None, db: Session = Depends(get_db
 def recannonicalize(payload: dict | None = None, db: Session = Depends(get_db)):
     """Слить дубли в пользу Navidrome: {dry_run=true} по умолчанию.
 
-    dry_run — только план (что и куда переедет), база не меняется. На
-    150k треков план может считаться дольше 30 секунд, поэтому веб держит
-    для него отдельный увеличенный таймаут (см. web/src/lib/api.ts).
+    0.5.20: dry_run — тоже фоновая задача (ScanRun phase=recanonicalize_plan,
+    только чтение): клиент получает run_id сразу, опрашивает
+    GET /api/scan/runs/{id}; готовый план лежит в ``run.result``. Ничего в
+    БД не меняется, задачу можно отменить, вкладку — закрыть. Старый
+    синхронный ответ для скриптов: {dry_run:true, sync:true}.
+    (Раньше dry_run был синхронным HTTP на минуты и под нагрузкой ронял
+    /api/library/overview в 500.)
 
-    Без dry_run — запускает фоновую задачу (ScanRun phase=recanonicalize):
-    аудио-фичи, эмбеддинги, лайки и плейлисты переезжают в Navidrome-треки,
-    трек начинает выгружаться в плеер. Прогресс — в /api/scan/runs/{id},
-    задача переживает закрытие вкладки и браузерный таймаут.
+    Без dry_run — фоновый перелив (phase=recanonicalize): аудио-фичи,
+    эмбеддинги, лайки и плейлисты переезжают в Navidrome-треки, трек
+    начинает выгружаться в плеер.
     """
     from app.api.scan import _start_run
     from app.services import dedup as _dd
@@ -782,13 +857,30 @@ def recannonicalize(payload: dict | None = None, db: Session = Depends(get_db)):
 
     body = payload or {}
     dry = bool(body.get("dry_run", True))
-    if dry:
+    if dry and bool(body.get("sync")):
         from app.db.database import allow_long_statements
 
         # План читает всю библиотеку (150k+ треков) и на i3 может идти
         # минуты; глобальный statement_timeout=30s иначе роняет его в 500.
         allow_long_statements(db, 600000)
         return _dd.recannonicalize(db, dry_run=True)
+    if dry:
+        run = _start_run(
+            "recanonicalize_plan",
+            recannonicalize_job,
+            db,
+            total=4,
+            job_timeout=3600,
+            job_kwargs={"dry_run": True},
+        )
+        return {
+            "queued": True,
+            "dry_run": True,
+            "run_id": str(run.id),
+            "phase": run.phase,
+            "status": run.status,
+            "total_items": run.total_items,
+        }
 
     try:
         expected = max(0, min(10_000_000, int(body.get("expected_tracks") or 0)))
@@ -833,6 +925,7 @@ def merge_duplicates(payload: dict, db: Session = Depends(get_db)):
         raise _HE(400, "drop_ids required")
     out = _dd.merge_tracks(db, keep_id, drop_ids)
     invalidate_moods_cache()
+    invalidate_read_caches()
     return out
 
 
@@ -846,20 +939,24 @@ def auto_merge_duplicates(db: Session = Depends(get_db)):
 
     out = {"ok": True, **_dd.auto_merge_exact(db)}
     invalidate_moods_cache()
+    invalidate_read_caches()
     return out
 
 
 @router.get("/duplicates/fingerprint")
 def list_fingerprint_duplicates(threshold: float = 0.985, db: Session = Depends(get_db)):
     """Группы аудио-дублей по фингерпринту (mfcc+chroma+tempo+key). threshold 0.9..0.999."""
-    from app.db.database import allow_long_statements
-    from app.services import dedup_fingerprint as _fp
+    def _compute():
+        from app.db.database import allow_long_statements
+        from app.services import dedup_fingerprint as _fp
 
-    allow_long_statements(db, 300000)
-    groups = _fp.find_fingerprint_groups(db, threshold=threshold)
-    dup_tracks = sum(len(g["tracks"]) - 1 for g in groups)
-    return {"groups": groups, "group_count": len(groups), "duplicate_tracks": dup_tracks,
-            "threshold": threshold}
+        allow_long_statements(db, 300000)
+        groups = _fp.find_fingerprint_groups(db, threshold=threshold)
+        dup_tracks = sum(len(g["tracks"]) - 1 for g in groups)
+        return {"groups": groups, "group_count": len(groups), "duplicate_tracks": dup_tracks,
+                "threshold": threshold}
+
+    return _cached_read(f"fingerprint:{threshold:.4f}", 30.0, _compute)
 
 
 @router.post("/duplicates/auto-fingerprint", dependencies=[Depends(require_admin)])
@@ -884,6 +981,7 @@ def auto_merge_fingerprint(payload: dict, db: Session = Depends(get_db)):
         except Exception:
             continue
     invalidate_moods_cache()
+    invalidate_read_caches()
     return {"ok": True, "groups": len(groups), "merged": merged}
 
 

@@ -7,7 +7,7 @@ import { ChevronLeft, ChevronRight, Database, RefreshCw } from "lucide-react";
 import { Badge, Button, EmptyState, Input, PageHeader, Section } from "@/components/ui";
 import { useConfirm } from "@/components/dialog";
 import { useToast, fmtErr } from "@/components/toasts";
-import { api, type Track } from "@/lib/api";
+import { api, type Track, type RecannonicalizePlan } from "@/lib/api";
 import { useIsAdmin } from "@/lib/useIsAdmin";
 import { warmCovers } from "@/lib/coverWarm";
 import { fmtDuration } from "@/lib/format";
@@ -451,14 +451,16 @@ function DuplicatesSection({ refreshTracks }: { refreshTracks: () => void }) {
   const { data: current, mutate: refreshCurrent } = useSWR("/api/scan/runs/current", () => api.currentRun(), { refreshInterval: 2000 });
   const [busy, setBusy] = useState(false);
   const [showAll, setShowAll] = useState(false);
-  const [planLoading, setPlanLoading] = useState(false);
   // План починки: сколько треков переедет на Navidrome-версию и сколько
   // локальных копий останутся нетронутыми (у них нет двойника — это единственные
   // носители файла, стирать их нельзя).
-  const [plan, setPlan] = useState<Awaited<ReturnType<typeof api.recannonicalizePlan>> | null>(null);
+  const [plan, setPlan] = useState<RecannonicalizePlan | null>(null);
   // Перелив идёт фоновой задачей (ScanRun): после запуска опрашиваем её статус.
   const [recanRunId, setRecanRunId] = useState<string | null>(null);
   const recanNotified = useRef<string | null>(null);
+  // 0.5.20: «Показать план» тоже фоновая задача (phase=recanonicalize_plan).
+  const [planRunId, setPlanRunId] = useState<string | null>(null);
+  const planNotified = useRef<string | null>(null);
 
   // Подхватить уже идущий перелив после перезагрузки страницы или запуска
   // из «Задач и логов» (там та же фаза recanonicalize).
@@ -468,6 +470,61 @@ function DuplicatesSection({ refreshTracks }: { refreshTracks: () => void }) {
       setRecanRunId(cur.id);
     }
   }, [current, recanRunId]);
+
+  // 0.5.20: фоновая задача плана — опрос статуса и подхват после перезагрузки.
+  const { data: planData } = useSWR(
+    planRunId ? ["plan-run", planRunId] : null,
+    () => api.getRun(planRunId as string),
+    {
+      refreshInterval: (latest) => {
+        const st = latest?.run?.status;
+        return st === "queued" || st === "running" ? 1500 : 0;
+      },
+    },
+  );
+  const planRun = planData?.run ?? null;
+  const activePlanFromCurrent =
+    current?.current?.phase === "recanonicalize_plan" &&
+    (current.current.status === "queued" || current.current.status === "running")
+      ? current.current
+      : null;
+  const planView = planRun ?? activePlanFromCurrent;
+  const planActive = planView?.status === "queued" || planView?.status === "running";
+  const planBusy = planActive || (planRunId !== null && !planRun);
+  useEffect(() => {
+    const cur = current?.current;
+    if (cur?.phase === "recanonicalize_plan" && (cur.status === "queued" || cur.status === "running") && !planRunId) {
+      setPlanRunId(cur.id);
+    }
+  }, [current, planRunId]);
+  useEffect(() => {
+    if (!planRunId || !planRun) return;
+    const st = planRun.status;
+    if (st !== "success" && st !== "failure" && st !== "partial") return;
+    if (planNotified.current === planRunId) return;
+    planNotified.current = planRunId;
+    if (st === "success") {
+      const res = planRun.result as unknown as RecannonicalizePlan | undefined;
+      if (res && res.dry_run) {
+        setPlan(res);
+        toast(
+          `План: ${res.groups} групп, перелить треков ${res.tracks_to_merge ?? 0}` +
+          `${res.same_file ? `, по одному файлу ${res.same_file}` : ""}.`,
+          "info",
+        );
+      } else {
+        toast("План готов, но результат пуст — смотри логи задачи.", "err");
+      }
+    } else if (st === "failure") {
+      const err = planRun.error ?? "";
+      if (err.includes("Отменено")) toast("Построение плана остановлено.", "info");
+      else toast(`План не удался: ${err || "смотри логи задачи"}`, "err");
+    } else {
+      toast("Построение плана остановлено.", "info");
+    }
+    refreshCurrent();
+    setPlanRunId(null);
+  }, [planRunId, planRun, refreshCurrent, toast]);
 
   const { data: recanData } = useSWR(
     recanRunId ? ["recanon-run", recanRunId] : null,
@@ -611,21 +668,29 @@ function DuplicatesSection({ refreshTracks }: { refreshTracks: () => void }) {
 
   async function previewFix() {
     setBusy(true);
-    setPlanLoading(true);
     try {
+      // 0.5.20: план считается в фоне (phase=recanonicalize_plan), ответ — run_id.
       const r = await api.recannonicalizePlan();
-      setPlan(r);
-      toast(
-        `План: ${r.groups} групп, перелить треков ${r.tracks_to_merge ?? 0}` +
-        `${r.same_file ? `, по одному файлу ${r.same_file}` : ""}` +
-        `${r.recannonicalize ? `, из них ${r.recannonicalize} с неверным каноническим` : ""}.`,
-        "info",
-      );
+      planNotified.current = null;
+      setPlanRunId(r.run_id);
+      refreshCurrent();
+      toast("План строится в фоне (только чтение). Прогресс — ниже, вкладку можно закрыть.", "info");
     } catch (e: unknown) {
       toast(fmtErr(e), "err");
     } finally {
       setBusy(false);
-      setPlanLoading(false);
+    }
+  }
+
+  async function cancelPlan() {
+    const rid = planRunId || activePlanFromCurrent?.id || null;
+    if (!rid) return;
+    try {
+      await api.cancelRun(rid);
+      toast("Остановка построения плана запрошена.", "info");
+      refreshCurrent();
+    } catch (e: unknown) {
+      toast(fmtErr(e), "err");
     }
   }
 
@@ -802,25 +867,39 @@ function DuplicatesSection({ refreshTracks }: { refreshTracks: () => void }) {
       {isAdmin && (
         <div className="mb-3 rounded-lg border border-line p-4 text-sm">
           <div className="flex items-center gap-2 flex-wrap">
-            <button className="kuma-pill hover:text-text" onClick={previewFix} disabled={busy || recanActive}>
-              {planLoading ? "Строю план…" : plan ? "Пересчитать план" : "Показать план"}
+            <button className="kuma-pill hover:text-text" onClick={previewFix} disabled={busy || recanActive || planBusy}>
+              {planBusy ? "Строю план…" : plan ? "Пересчитать план" : "Показать план"}
             </button>
             {plan?.dry_run && (
               <button
                 className="kuma-pill hover:text-text"
                 onClick={applyFix}
-                disabled={busy || recanLocked || !(plan.tracks_to_merge ?? 0)}
+                disabled={busy || recanLocked || planBusy || !(plan.tracks_to_merge ?? 0)}
               >
                 {recanLocked ? "Перелив уже идёт…" : `Перелить ${(plan.tracks_to_merge ?? 0).toLocaleString("ru-RU")} треков`}
+              </button>
+            )}
+            {planActive && (
+              <button className="kuma-pill hover:text-rose-600 !border-rose-300" onClick={cancelPlan}>
+                Остановить план
               </button>
             )}
             {recanActive && (
               <span className="text-xs text-muted">Перелив идёт в фоне — прогресс в карточке выше.</span>
             )}
           </div>
-          {planLoading && (
+          {planBusy && (
             <div className="mt-2 text-xs text-muted">
-              Считаю план по всей библиотеке (только чтение). На 150 тыс. треков это может занять пару минут — страница не зависла.
+              {planView && planView.total_items > 0
+                ? `Строю план в фоне (только чтение): шаг ${planView.processed_items} из ${planView.total_items} — ` +
+                  (planView.processed_items >= 4
+                    ? "готово."
+                    : planView.processed_items >= 3
+                      ? "ищу дубли по одинаковому пути…"
+                      : planView.processed_items >= 2
+                        ? "считаю пары для перелива…"
+                        : "поиск кандидатов по библиотеке…")
+                : "План строится в фоне (только чтение). Вкладку можно закрыть — результат подхватится при возврате."}
             </div>
           )}
           {plan?.dry_run && (

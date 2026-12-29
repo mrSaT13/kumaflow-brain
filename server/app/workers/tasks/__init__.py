@@ -1366,13 +1366,47 @@ def recannonicalize_job(run_id: str, *args, **kwargs) -> dict:
     ``dedup.recannonicalize``: задачу можно отменить или прервать, уже
     слитые пары остаются в БД, а повторный запуск доберёт остаток (они
     больше не попадут в план). Прогресс и логи идут в ScanRun.
+
+    0.5.20: ``dry_run=True`` — фоновый «Показать план» (фаза
+    ``recanonicalize_plan``): read-only проход по всей библиотеке с этапами
+    candidates → plan → paths → done; готовый план кладётся в
+    ``ScanRun.metadata_extra['result']`` (его читает веб через
+    ``GET /api/scan/runs/{id}``), ничего в БД не меняется.
     """
     from app.services import dedup as _dedup
 
-    _append_log(run_id, "info", "Перелив дублей в Navidrome запущен")
+    dry_run = bool(kwargs.get("dry_run", False))
+    _append_log(
+        run_id, "info",
+        ("Построение плана перелива (только чтение) запущено" if dry_run
+         else "Перелив дублей в Navidrome запущен"),
+    )
     last_log = {"done": 0, "at": time.monotonic()}
+    last_stage = {"name": ""}
+    plan_steps = {
+        "candidates": (1, "Поиск кандидатов по библиотеке…"),
+        "plan": (2, "Считаю пары для перелива…"),
+        "paths": (3, "Ищу дубли по одинаковому пути…"),
+        "done": (4, "План готов"),
+    }
 
     def _progress(stage: str, done: int, total: int) -> None:
+        if dry_run:
+            step, title = plan_steps.get(stage, (None, ""))
+            if step is None:
+                return
+            try:
+                with session_scope() as db:
+                    r = db.get(ScanRun, run_id)
+                    if r is not None:
+                        r.total_items = len(plan_steps)
+                        r.processed_items = step
+            except Exception:
+                pass
+            if last_stage["name"] != stage:
+                last_stage["name"] = stage
+                _append_log(run_id, "info", title)
+            return
         try:
             with session_scope() as db:
                 r = db.get(ScanRun, run_id)
@@ -1406,14 +1440,47 @@ def recannonicalize_job(run_id: str, *args, **kwargs) -> dict:
                 pass
             res = _dedup.recannonicalize(
                 db,
-                dry_run=False,
+                dry_run=dry_run,
                 progress=_progress,
                 should_stop=lambda: _is_cancelled(run_id),
             )
+        if dry_run:
+            stopped = bool(res.get("stopped"))
+            if stopped:
+                _append_log(run_id, "warn", "Построение плана остановлено")
+                _finish_run(run_id, "partial", "Остановлено до завершения")
+                return {"status": "partial", **res}
+            try:
+                with session_scope() as db:
+                    r = db.get(ScanRun, run_id)
+                    if r is not None:
+                        r.metadata_extra = dict(r.metadata_extra or {}) | {
+                            "result": res, "dry_run": True,
+                        }
+            except Exception:
+                pass
+            _append_log(
+                run_id, "info",
+                f"План готов: групп {int(res.get('groups', 0) or 0)}, "
+                f"слить треков {int(res.get('tracks_to_merge', 0) or 0)}, "
+                f"перенести фич {int(res.get('features_to_move', 0) or 0)}, "
+                f"требует решения {int(res.get('needs_review', 0) or 0)}, "
+                f"сирот {int(res.get('local_orphans', 0) or 0)}",
+            )
+            _finish_run(run_id, "success")
+            return {"status": "success", **res}
         try:
             from app.api.library import invalidate_moods_cache
 
             invalidate_moods_cache()
+        except Exception:
+            pass
+        # Перелив меняет число локальных строк/каталог — сбрасываем кэш
+        # тяжёлых read-only отчётов (overview/source-report/health).
+        try:
+            from app.api.library import invalidate_read_caches
+
+            invalidate_read_caches()
         except Exception:
             pass
         failed = int(res.get("failed", 0) or 0)
@@ -1841,7 +1908,11 @@ def sonic_analysis(run_id: str, *args, **kwargs) -> dict:
                     if _srv_id:
                         db.add(ScanRun(id=_new_id, server_id=_srv_id, phase="analysis",
                                        status="running", total_items=remaining, processed_items=0,
-                                       started_at=datetime.utcnow()))
+                                       started_at=datetime.utcnow(),
+                                       # 0.5.20: цепочка — иначе каждый чанк по 10 треков
+                                       # висел в истории отдельной строкой «Sonic-анализ 10/10».
+                                       metadata_extra={"chained_from": str(run_id),
+                                                       "job_kwargs": {"force": force, "limit": 0}}))
                 _job = _enq(sonic_analysis, _new_id, job_timeout=job_timeout, force=force, limit=0)
                 with session_scope() as db:
                     _nr = db.get(ScanRun, _new_id)
@@ -1849,7 +1920,7 @@ def sonic_analysis(run_id: str, *args, **kwargs) -> dict:
                         try:
                             _nr.metadata_extra = dict(_nr.metadata_extra or {}) | {"job_id": _job}
                         except Exception:
-                            _nr.metadata_extra = {"job_id": _job}
+                            _nr.metadata_extra = {"job_id": _job, "chained_from": str(run_id)}
                         db.add(ScanLog(id=str(uuid.uuid4()), run_id=_new_id, level="info",
                                        message=f"Автопродолжение анализа: осталось {remaining} (job {_job})"))
                 _append_log(run_id, "info", f"Поставлен следующий чанк: осталось {remaining} (run {_new_id[:8]})")
@@ -1875,7 +1946,9 @@ def sonic_analysis(run_id: str, *args, **kwargs) -> dict:
                     if _srv_id:
                         db.add(ScanRun(id=_new_id, server_id=_srv_id, phase="analysis",
                                        status="running", total_items=0, processed_items=0,
-                                       started_at=datetime.utcnow()))
+                                       started_at=datetime.utcnow(),
+                                       metadata_extra={"chained_from": str(run_id),
+                                                       "job_kwargs": {"force": force, "limit": 0}}))
                 _job = _enq2(sonic_analysis, _new_id, job_timeout=job_timeout, force=force, limit=0)
                 _append_log(_new_id, "info", f"Перезапуск после таймаута (прошлый run {run_id[:8]}, job {_job})")
         except Exception as _ce2:  # noqa: BLE001
@@ -2940,7 +3013,14 @@ def sonar_enroll(*args, **kwargs) -> dict:
         from app.services.content_guard import music_only_filter as _music_only
         from app.services.media_server import get_media_server_config
 
+        from app.db.database import allow_long_statements
+
         with session_scope() as db:
+            # 0.5.20: подсчёты с music_only_filter (42 LIKE) + EXISTS по
+            # audio_fingerprints (3.6M+ строк) на i3 шли дольше глобальных
+            # statement_timeout=30s и валили пачку после обработки
+            # («QueryCanceled ... statement timeout»). Даём запас времени.
+            allow_long_statements(db, 600000)
             run = db.get(ScanRun, run_id) if run_id else None
             cfg = get_media_server_config(db)
             db.commit()
@@ -3077,6 +3157,7 @@ def sonar_enroll(*args, **kwargs) -> dict:
                     _append_log(run_id, "info",
                                 f"Sonar {done_base + idx + 1}/{total} ok:{ok} fail:{fail}")
             with session_scope() as _db:
+                allow_long_statements(_db, 600000)
                 r = _db.get(ScanRun, run_id) if run_id else None
                 if r:
                     r.processed_items = done_base + len(todos)
@@ -3086,21 +3167,22 @@ def sonar_enroll(*args, **kwargs) -> dict:
                         r.total_items = total
                 from app.db.models import AudioFingerprint as _AF2, SonarFailure as _SF2
 
-                _music2 = _music_only(Track)
-                _fp_exists2 = _db.query(_AF2.track_id).filter(
-                    _AF2.track_id == Track.id).exists()
-                _done_now = _db.query(Track).filter(
-                    _music2, _fp_exists2).count()
+                # 0.5.20: раньше здесь гонялись ещё 3 тяжёлых COUNT'а с
+                # music_only_filter + EXISTS (именно они ловили timeout и
+                # роняли уже обработанную пачку). Считаем без них:
+                #   после пачки с печатями = было + ok;
+                #   осталось в очереди = было до пачки - ok;
+                #   заблокированные = по маленькой таблице sonar_failures.
+                _done_now = have_count + ok
                 remaining = max(0, total - _done_now)
-                _blocked2 = _db.query(_SF2.track_id).filter(
-                    _SF2.track_id == Track.id,
-                    _SF2.attempts >= SONAR_MAX_FAIL_ATTEMPTS,
-                    _SF2.last_failed_at >= (datetime.utcnow() - timedelta(
-                        hours=SONAR_FAIL_RETRY_HOURS))).exists()
-                pending_now = _db.query(Track).filter(
-                    _music2, ~_fp_exists2, ~_blocked2).count()
-                blocked_now = _db.query(Track).filter(
-                    _music2, ~_fp_exists2, _blocked2).count()
+                pending_now = max(0, missing_before - ok)
+                try:
+                    blocked_now = int(_db.query(_SF2.track_id).filter(
+                        _SF2.attempts >= SONAR_MAX_FAIL_ATTEMPTS,
+                        _SF2.last_failed_at >= (datetime.utcnow() - timedelta(
+                            hours=SONAR_FAIL_RETRY_HOURS))).count() or 0)
+                except Exception:
+                    blocked_now = 0
         _append_log(run_id, "info",
                     f"Sonar пачка готова ok:{ok} fail:{fail} skip:{skipped}, "
                     f"осталось без печатей: {remaining}/{total} "

@@ -52,6 +52,7 @@ export const PHASE_LABELS: Record<string, string> = {
   library: "Сканирование библиотеки",
   navidrome_reconcile: "Сверка ID Navidrome",
   recanonicalize: "Перелив дублей в Navidrome",
+  recanonicalize_plan: "План перелива (только чтение)",
   analysis: "Sonic-анализ",
   lyrics: "Тексты и AI-настроение",
   clusters: "Кластеризация",

@@ -117,10 +117,10 @@ export type RecannonicalizePlan = {
   note?: string;
 };
 
-/** Ответ запуска фонового перелива (dry_run=false). */
+/** Ответ запуска фоновой задачи перелива (dry_run=false) или плана (dry_run=true). */
 export type RecannonicalizeQueued = {
   queued: boolean;
-  dry_run: false;
+  dry_run: boolean;
   run_id: string;
   phase: string;
   status?: string;
@@ -1234,11 +1234,12 @@ export const api = {
       orphan_samples: { id: string; title: string; artist_name: string }[];
       note: string;
     }>(`/api/library/source-report`, { timeoutMs: RECANON_PLAN_TIMEOUT_MS }),
+  // 0.5.20: «Показать план» — фоновая задача (phase=recanonicalize_plan):
+  // ответ сразу с run_id, готовый план лежит в run.result (RecannonicalizePlan).
   recannonicalizePlan: () =>
-    http<RecannonicalizePlan>(`/api/library/recannonicalize`, {
+    http<RecannonicalizeQueued>(`/api/library/recannonicalize`, {
       method: "POST",
       body: JSON.stringify({ dry_run: true }),
-      timeoutMs: RECANON_PLAN_TIMEOUT_MS,
     }),
   recannonicalizeApply: (expected_tracks?: number) =>
     http<RecannonicalizeQueued>(`/api/library/recannonicalize`, {

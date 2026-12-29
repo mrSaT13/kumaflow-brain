@@ -81,6 +81,43 @@ def _group_runs(rows: list[ScanRun]) -> list[dict]:
     """
     by_id = {str(r.id): r for r in rows}
 
+    # 0.5.20: до фикса автопродолжение sonic-анализа создавало ScanRun без
+    # chained_from — история забивалась десятками строк «Sonic-анализ 10/10».
+    # Подряд идущие analysis-раны, где следующий стартовал сразу после финиша
+    # предыдущего, считаем одной цепочкой (для новых ранов chained_from уже есть).
+    synth_parent: dict[str, str] = {}
+    try:
+        ordered = sorted(rows, key=lambda x: (x.started_at or datetime.min))
+        prev_a = None
+        for r in ordered:
+            if str(getattr(r, "phase", "") or "") != "analysis":
+                prev_a = None
+                continue
+            try:
+                meta_r = dict(r.metadata_extra or {})
+            except Exception:
+                meta_r = {}
+            if prev_a is not None and not meta_r.get("chained_from"):
+                try:
+                    a, b = prev_a.finished_at, r.started_at
+                    if a is not None and b is not None and abs((b - a).total_seconds()) <= 180.0:
+                        synth_parent[str(r.id)] = str(prev_a.id)
+                except Exception:
+                    pass
+            prev_a = r
+    except Exception:
+        synth_parent = {}
+
+    def _parent_id(r: ScanRun) -> str | None:
+        try:
+            pid = (r.metadata_extra or {}).get("chained_from")
+        except Exception:
+            pid = None
+        pid = str(pid) if pid else None
+        if not pid:
+            pid = synth_parent.get(str(r.id))
+        return pid or None
+
     def root_of(r: ScanRun) -> str:
         seen: set[str] = set()
         cur = r
@@ -89,11 +126,7 @@ def _group_runs(rows: list[ScanRun]) -> list[dict]:
             if cid in seen:
                 break
             seen.add(cid)
-            try:
-                pid = (cur.metadata_extra or {}).get("chained_from")
-            except Exception:
-                pid = None
-            pid = str(pid) if pid else None
+            pid = _parent_id(cur)
             if not pid or pid not in by_id:
                 break
             cur = by_id[pid]
@@ -308,7 +341,10 @@ def _phase_spec(phase: str):
     if phase == "navidrome_reconcile":
         return navidrome_reconcile, 14400, {}
     if phase == "recanonicalize":
-        return recannonicalize_job, 14400, {}
+        return recannonicalize_job, 14400, {"dry_run": False}
+    if phase == "recanonicalize_plan":
+        # 0.5.20: фоновый «Показать план» — read-only, можно отменить/повторить.
+        return recannonicalize_job, 3600, {"dry_run": True}
     if phase == "clusters":
         return cluster_build, 3600, {}
     if phase == "collab":

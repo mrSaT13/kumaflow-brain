@@ -1325,6 +1325,8 @@ def recannonicalize(
     # длительность — мягкая проверка. Старый путь через find_duplicate_groups
     # искал бакетом длительности по 5 секунд и на живых данных нашёл 204
     # совпадения из ~76 тысяч локальных файлов, то есть практически ничего.
+    if progress is not None:
+        progress("candidates", 0, 1)
     cands = find_cross_source_candidates(db)
     feat_ids: set[str] = set()
     try:
@@ -1336,7 +1338,25 @@ def recannonicalize(
 
     plan: list[dict] = []
     review: list[dict] = []
-    for p in cands["pairs"]:
+    _pairs_total = max(1, len(cands["pairs"]))
+    if progress is not None:
+        progress("plan", 0, _pairs_total)
+
+    def _dry_stopped() -> dict:
+        # Отмена/стоп фонового «Показать план»: частичный план не отдаём.
+        return {
+            "dry_run": True, "stopped": True, "groups": 0, "recannonicalize": 0,
+            "drop_local": 0, "same_file": 0, "tracks_to_merge": 0,
+            "features_to_move": 0, "by_tier": {}, "needs_review": 0,
+            "review_sample": [], "local_orphans": 0, "unmatchable": 0,
+            "unmatchable_samples": [], "plan": [],
+        }
+
+    for idx, p in enumerate(cands["pairs"], 1):
+        if should_stop is not None and idx % 2000 == 0 and should_stop():
+            return _dry_stopped()
+        if progress is not None and idx % 2000 == 0:
+            progress("plan", idx, _pairs_total)
         # Мягкие и пустые уровни — в отчёт, НЕ сливаются: склейка необратима.
         if p.get("tier") not in AUTO_MERGE_TIERS or not p.get("nav_id"):
             review.append({
@@ -1365,6 +1385,10 @@ def recannonicalize(
             "action": "drop_local",
         })
 
+    if should_stop is not None and should_stop():
+        return _dry_stopped()
+    if progress is not None:
+        progress("paths", 0, 1)
     # Stable file identity is a separate, stronger signal than mutable tags.
     # It recovers local + Navidrome copies and old + new Navidrome ids after a
     # rescan even when artist/title changed. File path + server must match.
@@ -1392,6 +1416,8 @@ def recannonicalize(
         already_kept.add(keep_id)
 
     if dry_run:
+        if progress is not None:
+            progress("done", len(plan), max(1, len(plan)))
         return {
             "dry_run": True,
             "groups": len(plan),
