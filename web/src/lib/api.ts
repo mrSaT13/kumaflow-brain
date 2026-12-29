@@ -482,9 +482,10 @@ function authHeaders(): Record<string, string> {
 // backend это упал, перезапускается или просто не слушает.
 // Долгие AI-эндпоинты (генерация плейлистов и т.п.) передают timeoutMs явно.
 const HTTP_TIMEOUT_MS = 30000;
-// План перелива (dry_run) читает всю библиотеку и на 150k треков/i3 может
-// считаться минутами — это read-only, поэтому ждём до 5 минут. Сам перелив
-// (dry_run=false) уходит в фоновую задачу и отвечает сразу.
+// Разбор источников (source-report) и план перелива (dry_run) читают всю
+// библиотеку и на 150k треков/i3 могут считаться минутами — это read-only,
+// поэтому ждём до 5 минут. Сам перелив (dry_run=false) уходит в фоновую
+// задачу и отвечает сразу.
 const RECANON_PLAN_TIMEOUT_MS = 300000;
 
 async function http<T>(path: string, init?: RequestInit & { timeoutMs?: number }): Promise<T> {
@@ -1094,7 +1095,7 @@ export const api = {
       with_features: number;
       orphan_samples: { id: string; title: string; artist_name: string }[];
       note: string;
-    }>(`/api/library/source-report`),
+    }>(`/api/library/source-report`, { timeoutMs: RECANON_PLAN_TIMEOUT_MS }),
   recannonicalizePlan: () =>
     http<RecannonicalizePlan>(`/api/library/recannonicalize`, {
       method: "POST",

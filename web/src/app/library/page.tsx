@@ -430,7 +430,12 @@ function DuplicatesSection({ refreshTracks }: { refreshTracks: () => void }) {
   const { data, mutate } = useSWR("/api/library/duplicates", () => api.duplicates());
   const { data: fp, mutate: mutateFp } = useSWR("/api/library/duplicates/fingerprint", () => api.fingerprintDuplicates(0.985));
   const { data: settings, mutate: mutateSettings } = useSWR("/api/library/dedup-settings", () => api.getDedupSettings());
-  const { data: src, mutate: mutateSrc } = useSWR("/api/library/source-report", () => api.sourceReport());
+  const {
+    data: src,
+    error: srcError,
+    isLoading: srcLoading,
+    mutate: mutateSrc,
+  } = useSWR("/api/library/source-report", () => api.sourceReport());
   const { data: current, mutate: refreshCurrent } = useSWR("/api/scan/runs/current", () => api.currentRun(), { refreshInterval: 2000 });
   const [busy, setBusy] = useState(false);
   const [showAll, setShowAll] = useState(false);
@@ -759,22 +764,46 @@ function DuplicatesSection({ refreshTracks }: { refreshTracks: () => void }) {
               )}
             </div>
           )}
+        </div>
+      )}
+      {!src && (
+        <div className="mb-3 rounded-lg border border-line p-4 text-sm">
+          {srcError ? (
+            <div className="flex items-center gap-3 flex-wrap">
+              <span className="text-rose-600">
+                Не удалось загрузить разбор источников: {fmtErr(srcError)}
+              </span>
+              <button className="kuma-pill hover:text-text" onClick={() => mutateSrc()}>
+                Повторить
+              </button>
+            </div>
+          ) : (
+            <div className="text-muted">
+              {srcLoading ? "Считаю разбор источников…" : "Разбор источников пока не загружен."}
+              <span className="block text-xs mt-1">
+                Это read-only проход по всей библиотеке; на 150 тыс. треков может занять пару минут. Кнопка «Показать план» уже доступна ниже.
+              </span>
+            </div>
+          )}
+        </div>
+      )}
+      {isAdmin && (
+        <div className="mb-3 rounded-lg border border-line p-4 text-sm">
           <div className="flex items-center gap-2 flex-wrap">
-            {isAdmin && (
-              <>
-                <button className="kuma-pill hover:text-text" onClick={previewFix} disabled={busy || recanActive}>
-                  {planLoading ? "Строю план…" : plan ? "Пересчитать план" : "Показать план"}
-                </button>
-                {plan?.dry_run && (
-                  <button
-                    className="kuma-pill hover:text-text"
-                    onClick={applyFix}
-                    disabled={busy || recanLocked || !(plan.tracks_to_merge ?? 0)}
-                  >
-                    {recanLocked ? "Перелив уже идёт…" : `Перелить ${(plan.tracks_to_merge ?? 0).toLocaleString("ru-RU")} треков`}
-                  </button>
-                )}
-              </>
+            <button className="kuma-pill hover:text-text" onClick={previewFix} disabled={busy || recanActive}>
+              {planLoading ? "Строю план…" : plan ? "Пересчитать план" : "Показать план"}
+            </button>
+            {plan?.dry_run && (
+              <button
+                className="kuma-pill hover:text-text"
+                onClick={applyFix}
+                disabled={busy || recanLocked || !(plan.tracks_to_merge ?? 0)}
+              >
+                {recanLocked ? "Перелив уже идёт…" : `Перелить ${(plan.tracks_to_merge ?? 0).toLocaleString("ru-RU")} треков`}
+              </button>
+            )}
+            {recanActive && (
+              <span className="text-xs text-muted">Перелив идёт в фоне — прогресс в карточке выше.</span>
             )}
           </div>
           {planLoading && (
