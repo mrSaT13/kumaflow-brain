@@ -51,6 +51,7 @@ export function fmtProgress(value?: number | null, total?: number | null) {
 export const PHASE_LABELS: Record<string, string> = {
   library: "Сканирование библиотеки",
   navidrome_reconcile: "Сверка ID Navidrome",
+  recanonicalize: "Перелив дублей в Navidrome",
   analysis: "Sonic-анализ",
   lyrics: "Тексты и AI-настроение",
   clusters: "Кластеризация",

@@ -765,17 +765,43 @@ def reset_linked_files(payload: dict | None = None, db: Session = Depends(get_db
 def recannonicalize(payload: dict | None = None, db: Session = Depends(get_db)):
     """Слить дубли в пользу Navidrome: {dry_run=true} по умолчанию.
 
-    dry_run — только план (что и куда переедет), база не меняется.
-    Без dry_run — переливает локальные копии в Navidrome-треки: аудио-фичи,
-    эмбеддинги, лайки и плейлисты переезжают, трек начинает выгружаться в плеер.
-    """
-    from app.services import dedup as _dd
+    dry_run — только план (что и куда переедет), база не меняется. На
+    150k треков план может считаться дольше 30 секунд, поэтому веб держит
+    для него отдельный увеличенный таймаут (см. web/src/lib/api.ts).
 
-    dry = bool((payload or {}).get("dry_run", True))
-    out = _dd.recannonicalize(db, dry_run=dry)
-    if not dry:
-        invalidate_moods_cache()
-    return out
+    Без dry_run — запускает фоновую задачу (ScanRun phase=recanonicalize):
+    аудио-фичи, эмбеддинги, лайки и плейлисты переезжают в Navidrome-треки,
+    трек начинает выгружаться в плеер. Прогресс — в /api/scan/runs/{id},
+    задача переживает закрытие вкладки и браузерный таймаут.
+    """
+    from app.api.scan import _start_run
+    from app.services import dedup as _dd
+    from app.workers.tasks import recannonicalize_job
+
+    body = payload or {}
+    dry = bool(body.get("dry_run", True))
+    if dry:
+        return _dd.recannonicalize(db, dry_run=True)
+
+    try:
+        expected = max(0, min(10_000_000, int(body.get("expected_tracks") or 0)))
+    except (TypeError, ValueError):
+        expected = 0
+    run = _start_run(
+        "recanonicalize",
+        recannonicalize_job,
+        db,
+        total=expected,
+        job_timeout=14400,
+    )
+    return {
+        "queued": True,
+        "dry_run": False,
+        "run_id": str(run.id),
+        "phase": run.phase,
+        "status": run.status,
+        "total_items": run.total_items,
+    }
 
 
 @router.post("/duplicates/merge", dependencies=[Depends(require_admin)])

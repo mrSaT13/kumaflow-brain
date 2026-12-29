@@ -23,6 +23,7 @@ from app.workers.tasks import (
     SONAR_CHUNK,
     library_scan,
     navidrome_reconcile,
+    recannonicalize_job,
     sonic_analysis,
     lyrics_fetch,
     cluster_build,
@@ -56,6 +57,9 @@ def _run_to_dict(r: ScanRun) -> dict:
         "error": r.error,
         "job_id": job_id,
         "chained_from": meta.get("chained_from"),
+        # Итог фоновой задачи (сейчас пишет recannonicalize_job) — чтобы UI
+        # после завершения показал «сшито N» без чтения логов.
+        "result": meta.get("result"),
         "cancellable": r.status in ("queued", "running"),
     }
 
@@ -297,6 +301,8 @@ def _phase_spec(phase: str):
         return library_scan, 7200, {}
     if phase == "navidrome_reconcile":
         return navidrome_reconcile, 14400, {}
+    if phase == "recanonicalize":
+        return recannonicalize_job, 14400, {}
     if phase == "clusters":
         return cluster_build, 3600, {}
     if phase == "collab":
@@ -495,6 +501,19 @@ def current_run(db: Session = Depends(get_db)):
         .first()
     )
     return {"current": _run_to_dict(r) if r else None}
+
+
+@router.get("/runs/{run_id}")
+def get_run(run_id: str, db: Session = Depends(get_db)):
+    """Статус одной задачи (для опроса фонового перелива дублей)."""
+    try:
+        uuid.UUID(run_id)
+    except ValueError:
+        raise HTTPException(400, "invalid run_id")
+    r = db.get(ScanRun, run_id)
+    if not r:
+        raise HTTPException(404, "not found")
+    return {"run": _run_to_dict(r)}
 
 
 @router.post("/runs/{run_id}/cancel", dependencies=[Depends(require_admin)])

@@ -2,9 +2,9 @@
 
 import Link from "next/link";
 import useSWR from "swr";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, Database, RefreshCw } from "lucide-react";
-import { Button, EmptyState, Input, PageHeader, Section } from "@/components/ui";
+import { Badge, Button, EmptyState, Input, PageHeader, Section } from "@/components/ui";
 import { useConfirm } from "@/components/dialog";
 import { useToast, fmtErr } from "@/components/toasts";
 import { api, type Track } from "@/lib/api";
@@ -40,6 +40,9 @@ export default function LibraryPage() {
   const [country, setCountry] = useState<string>("");
   const [source, setSource] = useState<string>("");
   const [page, setPage] = useState(0);
+  // Дубли/перелив вынесены в отдельную вкладку: треки и разбор двух
+  // источников — разные задачи, и раньше перелив прятался под длинным списком.
+  const [tab, setTab] = useState<"tracks" | "duplicates">("tracks");
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -90,11 +93,17 @@ export default function LibraryPage() {
   const { data: media } = useSWR("/api/settings/media-server", () => api.getMediaServer());
   // Счётчики обзора — единственное, что меняется при сканировании. Раньше
   // оба висели без интервала: прогресс шёл, а «Треков: N» стоял на месте.
-  const { data: overview } = useSWR("/api/library/overview", () => api.overview(), { refreshInterval: 30000 });
-  const { data: health } = useSWR("/api/library/health", () => api.libraryHealth(), { refreshInterval: 30000 });
+  const { data: overview, mutate: mutateOverview } = useSWR("/api/library/overview", () => api.overview(), { refreshInterval: 30000 });
+  const { data: health, mutate: mutateHealth } = useSWR("/api/library/health", () => api.libraryHealth(), { refreshInterval: 30000 });
 
   const isReal = Boolean(media?.url && media.url !== "http://localhost" && media.url !== "https://localhost" && media.url.trim() !== "");
   const [busy, setBusy] = useState(false);
+  // После перелива/слияний обновляем и счётчики шапки, и здоровье, и список.
+  function refreshLibrary() {
+    mutate();
+    mutateOverview();
+    mutateHealth();
+  }
   // POST /scan/library и все dedup-мутации — require_admin, отчёт виден всем.
   const { isAdmin } = useIsAdmin();
 
@@ -162,6 +171,7 @@ export default function LibraryPage() {
             : `Все треки вашей коллекции — ${overview?.tracks ?? 0} (файлы: ${overview?.disk_tracks ?? "—"})`
         }
         actions={
+          tab === "tracks" ? (
           <>
             <Input
               className="w-64 kuma-input-inline"
@@ -229,9 +239,28 @@ export default function LibraryPage() {
               </Button>
             ))}
           </>
+          ) : undefined
         }
       />
 
+      <div className="flex gap-1 mb-5 border-b border-border">
+        {(["tracks", "duplicates"] as const).map((t) => (
+          <button
+            key={t}
+            onClick={() => setTab(t)}
+            className={`px-4 py-2 text-sm border-b-2 -mb-px ${
+              tab === t ? "border-accent text-text" : "border-transparent text-muted hover:text-text"
+            }`}
+          >
+            {t === "tracks"
+              ? `Треки${overview?.tracks != null ? ` · ${overview.tracks.toLocaleString("ru-RU")}` : ""}`
+              : "Дубли и перелив"}
+          </button>
+        ))}
+      </div>
+
+      {tab === "tracks" && (
+        <>
       {health && (
         <Section title="Здоровье библиотеки">
           <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 kuma-fade-in">
@@ -386,7 +415,9 @@ export default function LibraryPage() {
           </div>
         )}
       </Section>
-      <DuplicatesSection refreshTracks={mutate} />
+        </>
+      )}
+      {tab === "duplicates" && <DuplicatesSection refreshTracks={refreshLibrary} />}
     </>
   );
 }
@@ -399,9 +430,100 @@ function DuplicatesSection({ refreshTracks }: { refreshTracks: () => void }) {
   const { data, mutate } = useSWR("/api/library/duplicates", () => api.duplicates());
   const { data: fp, mutate: mutateFp } = useSWR("/api/library/duplicates/fingerprint", () => api.fingerprintDuplicates(0.985));
   const { data: settings, mutate: mutateSettings } = useSWR("/api/library/dedup-settings", () => api.getDedupSettings());
-  const { data: src } = useSWR("/api/library/source-report", () => api.sourceReport());
+  const { data: src, mutate: mutateSrc } = useSWR("/api/library/source-report", () => api.sourceReport());
+  const { data: current, mutate: refreshCurrent } = useSWR("/api/scan/runs/current", () => api.currentRun(), { refreshInterval: 2000 });
   const [busy, setBusy] = useState(false);
   const [showAll, setShowAll] = useState(false);
+  const [planLoading, setPlanLoading] = useState(false);
+  // План починки: сколько треков переедет на Navidrome-версию и сколько
+  // локальных копий останутся нетронутыми (у них нет двойника — это единственные
+  // носители файла, стирать их нельзя).
+  const [plan, setPlan] = useState<Awaited<ReturnType<typeof api.recannonicalizePlan>> | null>(null);
+  // Перелив идёт фоновой задачей (ScanRun): после запуска опрашиваем её статус.
+  const [recanRunId, setRecanRunId] = useState<string | null>(null);
+  const recanNotified = useRef<string | null>(null);
+
+  // Подхватить уже идущий перелив после перезагрузки страницы или запуска
+  // из «Задач и логов» (там та же фаза recanonicalize).
+  useEffect(() => {
+    const cur = current?.current;
+    if (cur?.phase === "recanonicalize" && (cur.status === "queued" || cur.status === "running") && !recanRunId) {
+      setRecanRunId(cur.id);
+    }
+  }, [current, recanRunId]);
+
+  const { data: recanData } = useSWR(
+    recanRunId ? ["recanon-run", recanRunId] : null,
+    () => api.getRun(recanRunId as string),
+    {
+      refreshInterval: (latest) => {
+        const st = latest?.run?.status;
+        return st === "queued" || st === "running" ? 2000 : 0;
+      },
+    },
+  );
+  const recanRun = recanData?.run ?? null;
+  const activeFromCurrent =
+    current?.current?.phase === "recanonicalize" && (current.current.status === "queued" || current.current.status === "running")
+      ? current.current
+      : null;
+  const recanView = recanRun ?? activeFromCurrent;
+  const recanActive = recanView?.status === "queued" || recanView?.status === "running";
+  // Пока после запуска не пришёл первый статус — кнопку «Перелить» уже не жмём.
+  const recanLocked = recanActive || (recanRunId !== null && !recanRun);
+  const recanStatus = recanRun?.status;
+
+  useEffect(() => {
+    if (!recanRunId || !recanStatus) return;
+    if (recanStatus !== "success" && recanStatus !== "failure" && recanStatus !== "partial") return;
+    if (recanNotified.current === recanRunId) return;
+    recanNotified.current = recanRunId;
+    const res = recanRun?.result;
+    if (recanStatus === "success") {
+      toast(
+        `Перелив завершён: сшито ${(res?.tracks_merged ?? 0).toLocaleString("ru-RU")} треков` +
+        `${res?.features_moved ? `, перенесено фич ${res.features_moved.toLocaleString("ru-RU")}` : ""}.`,
+        "ok",
+      );
+    } else if (recanStatus === "failure") {
+      const err = recanRun?.error ?? "";
+      if (err.includes("Отменено")) {
+        toast("Перелив остановлен. Уже слитые пары сохранены — при повторном запуске остаток доберётся.", "info");
+      } else {
+        toast(`Перелив не удался: ${err || "смотри логи задачи"}`, "err");
+      }
+    } else {
+      toast(
+        `Перелив завершён частично: сшито ${(res?.tracks_merged ?? 0).toLocaleString("ru-RU")}` +
+        `${res?.failed ? `, ошибок ${res.failed}` : ""}.`,
+        "info",
+      );
+    }
+    setPlan(null);
+    mutate();
+    mutateFp();
+    mutateSrc();
+    refreshTracks();
+    refreshCurrent();
+    setRecanRunId(null);
+  }, [recanRunId, recanStatus, recanRun, mutate, mutateFp, mutateSrc, refreshTracks, refreshCurrent, toast]);
+
+  async function cancelRecan() {
+    if (!recanRunId) return;
+    if (!(await confirm({
+      title: "Остановить перелив дублей?",
+      message: "Воркер завершит текущую пару и остановится. Уже слитые треки останутся слитыми — повторный запуск продолжит с остатка.",
+      confirmText: "Остановить",
+      danger: true,
+    }))) return;
+    try {
+      await api.cancelRun(recanRunId);
+      toast("Остановка запрошена — прогресс сохранится.", "info");
+      refreshCurrent();
+    } catch (e: unknown) {
+      toast(fmtErr(e), "err");
+    }
+  }
 
   async function mergeGroup(keep_id: string, ids: string[]) {
     if (!(await confirm({ title: `Сшить ${ids.length} дубля в один?`, message: "Статистика и лайки переедут.", confirmText: "Сшить", danger: true }))) return;
@@ -419,14 +541,21 @@ function DuplicatesSection({ refreshTracks }: { refreshTracks: () => void }) {
     }
   }
 
+  function startRecan(runId: string) {
+    recanNotified.current = null;
+    setRecanRunId(runId);
+    refreshCurrent();
+    toast("Перелив запущен в фоне. Прогресс — в карточке выше, можно закрыть вкладку.", "info");
+  }
+
   async function autoAll() {
-    if (!(await confirm({ title: "Сшить ВСЕ точные дубли?", message: "Live/remix-версии не тронутся.", confirmText: "Сшить все", danger: true }))) return;
+    if (!(await confirm({ title: "Сшить ВСЕ точные дубли?", message: "Точные совпадения (артист + название + длительность) сольются в фоне в пользу Navidrome. Live/remix-версии не тронутся.", confirmText: "Сшить все", danger: true }))) return;
     setBusy(true);
     try {
-      const r = await api.autoMergeDuplicates();
-      toast(`Групп: ${r.groups}, сшито треков: ${r.merged}${r.features_moved != null ? `, фич переехало: ${r.features_moved}` : ""}${r.needs_review ? `, на проверку: ${r.needs_review}` : ""}`, "ok");
-      mutate();
-      refreshTracks();
+      // Тот же массовый путь, что и «Перелить», но сразу без плана — и тоже
+      // фоновой задачей: на 65k пар синхронный HTTP всё равно не успевал.
+      const r = await api.recannonicalizeApply(plan?.tracks_to_merge);
+      startRecan(r.run_id);
     } catch (e: unknown) {
       toast(fmtErr(e), "err");
     } finally {
@@ -463,15 +592,11 @@ function DuplicatesSection({ refreshTracks }: { refreshTracks: () => void }) {
   const shown = showAll ? groups : groups.slice(0, 10);
   const fpGroups = fp?.groups ?? [];
 
-  // План починки: сколько треков переедет на Navidrome-версию и сколько
-  // локальных копий останутся нетронутыми (у них нет двойника — это единственные
-  // носители файла, стирать их нельзя).
-  const [plan, setPlan] = useState<Awaited<ReturnType<typeof api.recannonicalize>> | null>(null);
-
   async function previewFix() {
     setBusy(true);
+    setPlanLoading(true);
     try {
-      const r = await api.recannonicalize(true);
+      const r = await api.recannonicalizePlan();
       setPlan(r);
       toast(
         `План: ${r.groups} групп, перелить треков ${r.tracks_to_merge ?? 0}` +
@@ -483,24 +608,24 @@ function DuplicatesSection({ refreshTracks }: { refreshTracks: () => void }) {
       toast(fmtErr(e), "err");
     } finally {
       setBusy(false);
+      setPlanLoading(false);
     }
   }
 
   async function applyFix() {
     if (!(await confirm({
       title: "Перелить дубли в Navidrome-треки?",
-      message: "Аудио-фичи, лайки, история и плейлисты переедут на треки, которые видит плеер. Локальные копии без двойника в Navidrome останутся на месте.",
+      message: "Аудио-фичи, лайки, история и плейлисты переедут на треки, которые видит плеер. Локальные копии без двойника в Navidrome останутся на месте. Перелив идёт в фоне: можно закрыть вкладку, прогресс будет виден здесь и в «Задачах».",
       confirmText: "Перелить",
       danger: true,
     }))) return;
     setBusy(true);
     try {
-      const r = await api.recannonicalize(false);
-      toast(`Готово: сшито треков ${r.tracks_merged ?? 0}${r.recannonicalize ? `, из них исправлено канонических ${r.recannonicalize}` : ""}.`, "ok");
-      setPlan(null);
-      mutate();
-      mutateFp();
-      refreshTracks();
+      const r = await api.recannonicalizeApply(plan?.tracks_to_merge);
+      recanNotified.current = null;
+      setRecanRunId(r.run_id);
+      refreshCurrent();
+      toast("Перелив запущен в фоне. Прогресс — в карточке выше, можно закрыть вкладку.", "info");
     } catch (e: unknown) {
       toast(fmtErr(e), "err");
     } finally {
@@ -522,13 +647,61 @@ function DuplicatesSection({ refreshTracks }: { refreshTracks: () => void }) {
             <input type="checkbox" checked={settings?.auto_merge ?? false} onChange={(e) => toggleAuto(e.target.checked)} />
             автоматом после сканирования
           </label>
-          <button className="kuma-pill hover:text-text" onClick={autoAll} disabled={busy || groups.length === 0}>
+          <button className="kuma-pill hover:text-text" onClick={autoAll} disabled={busy || recanLocked || groups.length === 0}>
             Сшить все точные
           </button>
         </div>
         ) : undefined
       }
     >
+      {recanView && (
+        <div className="kuma-card p-4 mb-3">
+          <div className="flex items-center gap-2 flex-wrap text-sm">
+            <span className="font-medium">Перелив дублей в Navidrome</span>
+            <Badge
+              tone={
+                recanView.status === "success" ? "ok"
+                  : recanView.status === "failure" ? "err"
+                    : recanView.status === "partial" ? "warn"
+                      : "info"
+              }
+            >
+              {recanView.status === "queued" ? "в очереди"
+                : recanView.status === "running" ? "выполняется"
+                  : recanView.status === "success" ? "готово"
+                    : recanView.status === "failure" ? "остановлен"
+                      : "частично"}
+            </Badge>
+            <span className="flex-1" />
+            {isAdmin && recanActive && (
+              <button className="kuma-pill hover:text-rose-600 !border-rose-300" onClick={cancelRecan}>
+                Остановить
+              </button>
+            )}
+          </div>
+          <div className="mt-3 h-2 w-full rounded-full bg-border overflow-hidden">
+            <div
+              className="h-full bg-accent transition-all"
+              style={{
+                width: `${
+                  recanView.total_items > 0
+                    ? Math.min(100, Math.round((recanView.processed_items / recanView.total_items) * 100))
+                    : 0
+                }%`,
+              }}
+            />
+          </div>
+          <div className="mt-1.5 text-xs text-muted">
+            {recanView.total_items > 0
+              ? `Сшито ${recanView.processed_items.toLocaleString("ru-RU")} из ${recanView.total_items.toLocaleString("ru-RU")} треков`
+              : recanView.status === "queued"
+                ? "В очереди…"
+                : "Строю план по библиотеке…"}
+            <span> · задача идёт на сервере, вкладку можно закрыть.</span>
+          </div>
+          {recanView.error && <div className="mt-1 text-xs text-rose-600">{recanView.error}</div>}
+        </div>
+      )}
       {/* Блок виден всегда, когда отчёт загружен — без условий на числа.
           Условие «показывать, только если что-то найдено» прятало блок ровно
           тогда, когда он был нужнее всего (нули вместо ожидаемых тысяч). */}
@@ -589,22 +762,60 @@ function DuplicatesSection({ refreshTracks }: { refreshTracks: () => void }) {
           <div className="flex items-center gap-2 flex-wrap">
             {isAdmin && (
               <>
-            <button className="kuma-pill hover:text-text" onClick={previewFix} disabled={busy}>
-              Показать план
-            </button>
-            {plan?.dry_run && (
-              <>
-                <span className="text-muted self-center">
-                  same_file: {plan.same_file ?? 0} · tracks_to_merge: {plan.tracks_to_merge ?? 0} · groups: {plan.groups}
-                </span>
-                <button className="kuma-pill hover:text-text" onClick={applyFix} disabled={busy || !(plan.tracks_to_merge ?? 0)}>
-                  Перелить {plan.tracks_to_merge ?? 0} треков
+                <button className="kuma-pill hover:text-text" onClick={previewFix} disabled={busy || recanActive}>
+                  {planLoading ? "Строю план…" : plan ? "Пересчитать план" : "Показать план"}
                 </button>
-              </>
-            )}
+                {plan?.dry_run && (
+                  <button
+                    className="kuma-pill hover:text-text"
+                    onClick={applyFix}
+                    disabled={busy || recanLocked || !(plan.tracks_to_merge ?? 0)}
+                  >
+                    {recanLocked ? "Перелив уже идёт…" : `Перелить ${(plan.tracks_to_merge ?? 0).toLocaleString("ru-RU")} треков`}
+                  </button>
+                )}
               </>
             )}
           </div>
+          {planLoading && (
+            <div className="mt-2 text-xs text-muted">
+              Считаю план по всей библиотеке (только чтение). На 150 тыс. треков это может занять пару минут — страница не зависла.
+            </div>
+          )}
+          {plan?.dry_run && (
+            <div className="mt-3 rounded border border-line p-3 text-xs">
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+                <div><span className="text-muted">Групп: </span>{(plan.groups ?? 0).toLocaleString("ru-RU")}</div>
+                <div><span className="text-muted">Слить треков: </span>{(plan.tracks_to_merge ?? 0).toLocaleString("ru-RU")}</div>
+                <div><span className="text-muted">Перенести фич: </span>{(plan.features_to_move ?? 0).toLocaleString("ru-RU")}</div>
+                <div><span className="text-muted">Требует решения: </span>{(plan.needs_review ?? 0).toLocaleString("ru-RU")}</div>
+              </div>
+              <div className="mt-1.5 text-muted">
+                По одному файлу (same_file): {(plan.same_file ?? 0).toLocaleString("ru-RU")} ·
+                локальные копии (drop_local): {(plan.drop_local ?? 0).toLocaleString("ru-RU")} ·
+                сирот не трогаем: {(plan.local_orphans ?? 0).toLocaleString("ru-RU")}
+                {plan.by_tier
+                  ? ` · точных ${(plan.by_tier.exact_meta ?? 0).toLocaleString("ru-RU")}, близких ${(plan.by_tier.norm_meta ?? 0).toLocaleString("ru-RU")}`
+                  : ""}.
+              </div>
+              {(plan.plan ?? []).length > 0 && (
+                <details className="mt-2">
+                  <summary className="cursor-pointer text-muted hover:text-text">
+                    Первые {Math.min(plan.plan.length, 20)} пар из плана (всего в плане {plan.groups.toLocaleString("ru-RU")} групп)
+                  </summary>
+                  <div className="mt-1.5 space-y-1">
+                    {plan.plan.slice(0, 20).map((p, i) => (
+                      <div key={`${p.keep_id ?? "keep"}-${i}`} className="flex items-center gap-2 flex-wrap">
+                        <span className="text-text truncate">{p.artist_name ?? "—"} — {p.title ?? "—"}</span>
+                        <span className="kuma-pill">{p.tier ?? p.action ?? "merge"}</span>
+                        {(p.drop_count ?? 1) > 1 && <span className="text-muted">−{p.drop_count}</span>}
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              )}
+            </div>
+          )}
         </div>
       )}
       {groups.length === 0 ? (

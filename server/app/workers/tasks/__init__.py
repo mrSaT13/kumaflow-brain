@@ -1306,6 +1306,101 @@ def navidrome_reconcile(run_id: str, *args, **kwargs) -> dict:
         return {"status": "failure", "error": _detail}
 
 
+def recannonicalize_job(run_id: str, *args, **kwargs) -> dict:
+    """Фоновый перелив локальных дублей в Navidrome-треки.
+
+    Каждая группа сливается отдельным commit'ом внутри
+    ``dedup.recannonicalize``: задачу можно отменить или прервать, уже
+    слитые пары остаются в БД, а повторный запуск доберёт остаток (они
+    больше не попадут в план). Прогресс и логи идут в ScanRun.
+    """
+    from app.services import dedup as _dedup
+
+    _append_log(run_id, "info", "Перелив дублей в Navidrome запущен")
+    last_log = {"done": 0, "at": time.monotonic()}
+
+    def _progress(stage: str, done: int, total: int) -> None:
+        try:
+            with session_scope() as db:
+                r = db.get(ScanRun, run_id)
+                if r is not None:
+                    r.total_items = int(total or 0)
+                    r.processed_items = int(done or 0)
+        except Exception:
+            pass
+        if stage == "plan":
+            last_log["at"] = time.monotonic()
+            _append_log(run_id, "info", f"План готов: к переливу {int(total or 0)} треков")
+        elif stage == "merge":
+            now = time.monotonic()
+            if (
+                done >= total
+                or done - last_log["done"] >= 500
+                or now - last_log["at"] >= 60.0
+            ):
+                if done != last_log["done"] or done >= total:
+                    last_log["done"] = done
+                    last_log["at"] = now
+                    _append_log(run_id, "info", f"Перелив: {done} / {total} треков")
+
+    try:
+        with session_scope() as db:
+            res = _dedup.recannonicalize(
+                db,
+                dry_run=False,
+                progress=_progress,
+                should_stop=lambda: _is_cancelled(run_id),
+            )
+        try:
+            from app.api.library import invalidate_moods_cache
+
+            invalidate_moods_cache()
+        except Exception:
+            pass
+        failed = int(res.get("failed", 0) or 0)
+        stopped = bool(res.get("stopped"))
+        summary = {
+            "groups": int(res.get("groups", 0) or 0),
+            "groups_done": int(res.get("groups_done", 0) or 0),
+            "tracks_to_merge": int(res.get("tracks_to_merge", 0) or 0),
+            "tracks_merged": int(res.get("tracks_merged", 0) or 0),
+            "features_moved": int(res.get("features_moved", 0) or 0),
+            "failed": failed,
+            "stopped": stopped,
+        }
+        try:
+            with session_scope() as db:
+                r = db.get(ScanRun, run_id)
+                if r is not None:
+                    r.metadata_extra = dict(r.metadata_extra or {}) | {"result": summary}
+        except Exception:
+            pass
+        _append_log(
+            run_id, "info",
+            f"Перелив завершён: сшито {summary['tracks_merged']} треков, "
+            f"перенесено фич {summary['features_moved']}, ошибок {failed}"
+            + (", остановлен до завершения" if stopped else ""),
+        )
+        if stopped:
+            status, error = "partial", "Остановлено до завершения"
+        elif failed:
+            status, error = "partial", f"Не удалось слить групп: {failed}"
+        else:
+            status, error = "success", None
+        _finish_run(run_id, status, error)
+        return {"status": status, **res}
+    except Exception as e:  # noqa: BLE001
+        if _is_cancelled(run_id):
+            reason = _cancel_reason(run_id)
+            _append_log(run_id, "warn", f"Перелив остановлен: {reason}")
+            return {"status": "failure", "error": reason}
+        logger.exception("recannonicalize_job failed: {}", e)
+        detail = _err_text(e)
+        _append_log(run_id, "error", f"Перелив упал: {detail}")
+        _finish_run(run_id, "failure", detail)
+        return {"status": "failure", "error": detail}
+
+
 def sonic_analysis(run_id: str, *args, **kwargs) -> dict:
     """Настоящий sonic-анализ: читает реальные аудиофайлы и считает признаки.
 

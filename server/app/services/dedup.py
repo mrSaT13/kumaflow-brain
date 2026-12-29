@@ -1066,7 +1066,13 @@ def reconcile_navidrome_snapshot(
     }
 
 
-def recannonicalize(db, dry_run: bool = True, limit_groups: int = 10000) -> dict:
+def recannonicalize(
+    db,
+    dry_run: bool = True,
+    limit_groups: int = 10000,
+    progress: Callable[[str, int, int], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
+) -> dict:
     """Пересобрать канонические треки в пользу Navidrome (repair, не только plan).
 
     Что делает. Находит группы, где смешаны оба источника, и если каноническим
@@ -1085,6 +1091,12 @@ def recannonicalize(db, dry_run: bool = True, limit_groups: int = 10000) -> dict
     причина вообще сканировать диск) переедут на неё.
 
     dry_run=True (по умолчанию) — только план, ничего не меняет.
+
+    ``progress(stage, done, total)`` вызывается для фоновой задачи:
+    stage="plan" — план готов (total = сколько треков слить),
+    stage="merge" — обработано done треков из total (каждые 25 групп).
+    ``should_stop()`` проверяется перед началом и каждые 20 групп; при True
+    цикл останавливается, уже слитые пары сохранены (commit на каждую пару).
     """
     # Поиск пар идёт через find_cross_source_candidates: артист + название,
     # длительность — мягкая проверка. Старый путь через find_duplicate_groups
@@ -1181,26 +1193,50 @@ def recannonicalize(db, dry_run: bool = True, limit_groups: int = 10000) -> dict
                      "commit: можно остановить, состояние останется целым."),
         }
 
-    merged = feats = 0
-    for p in plan:
+    total_tracks = sum(int(p.get("drop_count", 0) or 0) for p in plan)
+    if progress is not None:
+        progress("plan", 0, total_tracks)
+
+    merged = feats = failed = groups_done = 0
+    stopped = False
+    for idx, p in enumerate(plan, 1):
+        # Проверка отмены — раз в 20 групп, чтобы не открывать сессию БД на
+        # каждую пару (65k пар = 65k лишних SELECT'ов).
+        if idx % 20 == 1 and should_stop is not None and should_stop():
+            stopped = True
+            break
         try:
             res = merge_tracks(db, p["keep_id"], p["drop_ids"])
             if res.get("ok"):
-                merged += res["merged"]
-                feats += p.get("features_moving", 0)
+                merged += int(res.get("merged", 0) or 0)
+                feats += int(p.get("features_moving", 0) or 0)
+            else:
+                failed += 1
         except Exception as e:  # noqa: BLE001 — одна битая пара не валит всё
+            failed += 1
             logger.warning("recannonicalize {} failed: {}", p["key"], e)
             db.rollback()
-    logger.info("recannonicalize: {} pairs, {} tracks merged, {} features moved",
-                len(plan), merged, feats)
+        groups_done = idx
+        if progress is not None and (idx % 25 == 0 or idx == len(plan)):
+            progress("merge", merged, total_tracks)
+    if progress is not None and (groups_done == 0 or groups_done % 25 != 0):
+        progress("merge", merged, total_tracks)
+    logger.info(
+        "recannonicalize: {} pairs, {} tracks merged, {} features moved, {} failed, stopped={}",
+        len(plan), merged, feats, failed, stopped,
+    )
     return {
         "dry_run": False,
         "groups": len(plan),
         "recannonicalize": 0,
         "drop_local": sum(1 for p in plan if p.get("action") == "drop_local"),
         "same_file": sum(1 for p in plan if p.get("action") == "merge_same_file"),
+        "tracks_to_merge": total_tracks,
         "tracks_merged": merged,
         "features_moved": feats,
+        "failed": failed,
+        "groups_done": groups_done,
+        "stopped": stopped,
         "needs_review": len(review),
         "unmatchable": len(cands["unmatchable"]),
     }

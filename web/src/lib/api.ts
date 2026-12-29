@@ -67,6 +67,64 @@ export type ScanRun = {
   /** Сколько пачек автопродолжения свёрнуто в эту строку истории. */
   batches?: number;
   chain_root?: string;
+  /** Итог фоновой задачи (например, перелива дублей). */
+  result?: RunResult | null;
+};
+
+export type RunResult = {
+  groups?: number;
+  groups_done?: number;
+  tracks_to_merge?: number;
+  tracks_merged?: number;
+  features_moved?: number;
+  failed?: number;
+  stopped?: boolean;
+};
+
+/** План перелива локальных дублей в Navidrome-треки (dry_run=true). */
+export type RecannonicalizePlan = {
+  dry_run: true;
+  groups: number;
+  recannonicalize: number;
+  drop_local: number;
+  same_file: number;
+  tracks_to_merge: number;
+  features_to_move: number;
+  by_tier: Record<string, number>;
+  needs_review: number;
+  review_sample: {
+    title?: string | null;
+    artist_name?: string | null;
+    local_dur?: number | null;
+    nav_dur?: number | null;
+    tier?: string | null;
+    reason?: string | null;
+  }[];
+  local_orphans: number;
+  unmatchable: number;
+  unmatchable_samples: { id: string; title?: string | null; artist_name?: string | null }[];
+  plan: {
+    key?: string;
+    title?: string | null;
+    artist_name?: string | null;
+    tier?: string | null;
+    action?: string | null;
+    keep_id?: string;
+    drop_ids?: string[];
+    drop_count?: number;
+    features_moving?: number;
+  }[];
+  note?: string;
+};
+
+/** Ответ запуска фонового перелива (dry_run=false). */
+export type RecannonicalizeQueued = {
+  queued: boolean;
+  dry_run: false;
+  run_id: string;
+  phase: string;
+  status?: string;
+  total_items?: number;
 };
 
 export type LogLine = {
@@ -424,6 +482,10 @@ function authHeaders(): Record<string, string> {
 // backend это упал, перезапускается или просто не слушает.
 // Долгие AI-эндпоинты (генерация плейлистов и т.п.) передают timeoutMs явно.
 const HTTP_TIMEOUT_MS = 30000;
+// План перелива (dry_run) читает всю библиотеку и на 150k треков/i3 может
+// считаться минутами — это read-only, поэтому ждём до 5 минут. Сам перелив
+// (dry_run=false) уходит в фоновую задачу и отвечает сразу.
+const RECANON_PLAN_TIMEOUT_MS = 300000;
 
 async function http<T>(path: string, init?: RequestInit & { timeoutMs?: number }): Promise<T> {
   const timeoutMs = init?.timeoutMs ?? HTTP_TIMEOUT_MS;
@@ -632,6 +694,7 @@ export const api = {
   clearUserHistory: (id: string) => http<{ ok: boolean }>(`/api/users/${id}/history`, { method: "DELETE" }),
   listRuns: () => http<{ runs: ScanRun[] }>(`/api/scan/runs`),
   currentRun: () => http<{ current: ScanRun | null }>(`/api/scan/runs/current`),
+  getRun: (id: string) => http<{ run: ScanRun }>(`/api/scan/runs/${id}`),
   runLogs: (id: string, chain = true) =>
     http<{ logs: LogLine[] }>(`/api/scan/runs/${id}/logs${chain ? "?chain=true" : ""}`),
   cancelRun: (id: string) =>
@@ -1032,16 +1095,17 @@ export const api = {
       orphan_samples: { id: string; title: string; artist_name: string }[];
       note: string;
     }>(`/api/library/source-report`),
-  recannonicalize: (dry_run: boolean) =>
-    http<{
-      dry_run: boolean;
-      groups: number;
-      recannonicalize: number;
-      drop_local?: number;
-      same_file?: number;
-      tracks_to_merge?: number;
-      tracks_merged?: number;
-    }>(`/api/library/recannonicalize`, { method: "POST", body: JSON.stringify({ dry_run }) }),
+  recannonicalizePlan: () =>
+    http<RecannonicalizePlan>(`/api/library/recannonicalize`, {
+      method: "POST",
+      body: JSON.stringify({ dry_run: true }),
+      timeoutMs: RECANON_PLAN_TIMEOUT_MS,
+    }),
+  recannonicalizeApply: (expected_tracks?: number) =>
+    http<RecannonicalizeQueued>(`/api/library/recannonicalize`, {
+      method: "POST",
+      body: JSON.stringify({ dry_run: false, expected_tracks }),
+    }),
   getDedupSettings: () => http<{ auto_merge: boolean }>(`/api/library/dedup-settings`),
   saveDedupSettings: (auto_merge: boolean) =>
     http<{ ok: boolean }>(`/api/library/dedup-settings`, { method: "POST", body: JSON.stringify({ auto_merge }) }),
