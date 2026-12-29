@@ -14,6 +14,7 @@ import os
 import re
 import unicodedata
 from collections import defaultdict
+from functools import lru_cache
 from typing import Callable
 
 from app.core.logging import get_logger
@@ -69,7 +70,12 @@ def _source_rank(external_id: str | None) -> int:
     return 1 if is_local_source(external_id) else 0
 
 
+@lru_cache(maxsize=131072)
 def norm_text(s: str | None) -> str:
+    # Кэш: на 150k треков артисты/названия/альбомы многократно повторяются,
+    # а norm_text вызывается и при построении ключей, и в match_tier для
+    # каждой пары. Без кэша план/разбор источников тратили десятки секунд
+    # CPU на одни и те же regex-нормализации.
     if not s:
         return ""
     s = unicodedata.normalize("NFKC", s).lower()
@@ -736,6 +742,30 @@ def source_report(db) -> dict:
     }
 
 
+@lru_cache(maxsize=1)
+def _music_path_roots() -> tuple[str, ...]:
+    """Нормализованные известные корни музыки (считаются один раз на процесс)."""
+    raw_roots = ["/music", os.getenv("MUSIC_DIR", "")]
+    try:
+        from app.core.config import get_settings
+
+        raw_roots.append(get_settings().music_dir or "")
+    except Exception:
+        pass
+    out: list[str] = []
+    for root in raw_roots:
+        if not root:
+            continue
+        root = root.strip().replace("\\", "/")
+        try:
+            root = os.path.normpath(root).replace("\\", "/").rstrip("/")
+        except (OSError, ValueError):
+            root = root.rstrip("/")
+        if root and root not in out:
+            out.append(root)
+    return tuple(out)
+
+
 def _norm_file_path(value: str | None) -> str:
     """Stable comparison key for a file path, independent of tag metadata."""
     if not value:
@@ -750,23 +780,7 @@ def _norm_file_path(value: str | None) -> str:
     # Navidrome reports paths relative to its music root, while _scan_disk_music
     # stores absolute paths inside the shared mount. Canonicalize both to the
     # library-relative path only when an *actual known root* is a prefix.
-    roots = ["/music", os.getenv("MUSIC_DIR", "")]
-    try:
-        from app.core.config import get_settings
-
-        roots.append(get_settings().music_dir or "")
-    except Exception:
-        pass
-    for root in roots:
-        if not root:
-            continue
-        root = root.strip().replace("\\", "/")
-        try:
-            root = os.path.normpath(root).replace("\\", "/").rstrip("/")
-        except (OSError, ValueError):
-            root = root.rstrip("/")
-        if not root:
-            continue
+    for root in _music_path_roots():
         prefix = root + "/"
         if s.casefold().startswith(prefix.casefold()):
             s = s[len(prefix):].lstrip("/")
@@ -807,7 +821,24 @@ def find_path_duplicate_groups(
     Navidrome library-relative and disk absolute paths under a known shared
     music root are canonicalized. Artist/title is never sufficient.
     """
-    query = db.query(Track).filter(Track.path.isnot(None), Track.path != "")
+    # Колонки, а не ORM-объекты Track: на 150k строк гидратация 150k ORM-
+    # объектов занимала десятки секунд и сотни мегабайт, из-за чего план
+    # перелива упирался в statement_timeout/память. Для сравнения путей и
+    # выбора keep нужны только эти поля.
+    query = db.query(
+        Track.id,
+        Track.server_id,
+        Track.external_id,
+        Track.path,
+        Track.title,
+        Track.artist_name,
+        Track.album_name,
+        Track.duration_sec,
+        Track.play_count,
+        Track.starred,
+        Track.created_at,
+        Track.updated_at,
+    ).filter(Track.path.isnot(None), Track.path != "")
     if server_id:
         query = query.filter(Track.server_id == server_id)
 

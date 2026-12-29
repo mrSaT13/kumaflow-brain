@@ -1064,11 +1064,12 @@ export const api = {
   fingerprintDuplicates: (threshold = 0.985) =>
     http<{ groups: { type: string; score: number; keep_id: string; drop_ids: string[]; tracks: { id: string; title: string; artist_name?: string; duration_sec?: number }[] }[]; group_count: number; duplicate_tracks: number; threshold: number }>(
       `/api/library/duplicates/fingerprint?threshold=${threshold}`,
+      { timeoutMs: RECANON_PLAN_TIMEOUT_MS },
     ),
   autoMergeFingerprint: (threshold = 0.985, dry_run = false) =>
     http<{ ok: boolean; groups: number; merged?: number; tracks?: number }>(
       `/api/library/duplicates/auto-fingerprint`,
-      { method: "POST", body: JSON.stringify({ threshold, dry_run }) },
+      { method: "POST", body: JSON.stringify({ threshold, dry_run }), timeoutMs: RECANON_PLAN_TIMEOUT_MS },
     ),
   mergeDuplicates: (keep_id: string, drop_ids: string[]) =>
     http<{ ok: boolean; merged?: number; error?: string }>(

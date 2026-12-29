@@ -1345,6 +1345,12 @@ def recannonicalize_job(run_id: str, *args, **kwargs) -> dict:
 
     try:
         with session_scope() as db:
+            try:
+                from app.db.database import allow_long_statements
+
+                allow_long_statements(db, 600000)
+            except Exception:
+                pass
             res = _dedup.recannonicalize(
                 db,
                 dry_run=False,

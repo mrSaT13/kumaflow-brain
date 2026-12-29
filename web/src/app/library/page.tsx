@@ -428,7 +428,19 @@ function DuplicatesSection({ refreshTracks }: { refreshTracks: () => void }) {
   // Все мутации дедупа — require_admin, отчёт виден всем.
   const { isAdmin } = useIsAdmin();
   const { data, mutate } = useSWR("/api/library/duplicates", () => api.duplicates());
-  const { data: fp, mutate: mutateFp } = useSWR("/api/library/duplicates/fingerprint", () => api.fingerprintDuplicates(0.985));
+  // Аудио-дубли — тяжёлый проход по фичам всей библиотеки. Раньше он
+  // запускался сам при каждом открытии вкладки с таймаутом 30с: браузер
+  // обрывал запрос, сервер продолжал считать, SWR повторял — и несколько
+  // таких запросов подряд вешали backend на минуты. Теперь только по кнопке.
+  const [showFp, setShowFp] = useState(false);
+  const {
+    data: fp,
+    error: fpError,
+    isLoading: fpLoading,
+    mutate: mutateFp,
+  } = useSWR(showFp ? "/api/library/duplicates/fingerprint" : null, () => api.fingerprintDuplicates(0.985), {
+    revalidateOnFocus: false,
+  });
   const { data: settings, mutate: mutateSettings } = useSWR("/api/library/dedup-settings", () => api.getDedupSettings());
   const {
     data: src,
@@ -896,16 +908,34 @@ function DuplicatesSection({ refreshTracks }: { refreshTracks: () => void }) {
       )}
     </Section>
     <Section
-      title={`Аудио-дубли · групп ${fp?.group_count ?? 0} (фингерпринт ≥0.985)`}
+      title={`Аудио-дубли${fp ? ` · групп ${fp.group_count}` : ""} (фингерпринт ≥0.985)`}
       action={
-        isAdmin ? (
+        isAdmin && fp ? (
         <button className="kuma-pill hover:text-text text-xs" onClick={autoFp} disabled={busy || fpGroups.length === 0}>
           Сшить аудио-дубли
         </button>
         ) : undefined
       }
     >
-      {fpGroups.length === 0 ? (
+      {!showFp ? (
+        <div className="kuma-card p-4 text-sm flex items-center gap-3 flex-wrap">
+          <span className="text-muted">
+            Проверка по звуковому отпечатку (mfcc/chroma) идёт по всей библиотеке и на слабом CPU может занять время.
+          </span>
+          <button className="kuma-pill hover:text-text" onClick={() => setShowFp(true)}>
+            Проверить аудио-дубли
+          </button>
+        </div>
+      ) : fpError ? (
+        <div className="kuma-card p-4 text-sm flex items-center gap-3 flex-wrap">
+          <span className="text-rose-600">Не удалось проверить аудио-дубли: {fmtErr(fpError)}</span>
+          <button className="kuma-pill hover:text-text" onClick={() => mutateFp()}>Повторить</button>
+        </div>
+      ) : fpLoading && !fp ? (
+        <div className="kuma-card p-4 text-sm text-muted">
+          Считаю аудио-дубли по всей библиотеке… Это read-only, может занять минуту.
+        </div>
+      ) : fpGroups.length === 0 ? (
         <div className="kuma-card p-5 text-sm text-muted">Аудио-дублей не найдено. Нужен sonic-анализ (mfcc/chroma) — без него сравнивать нечего.</div>
       ) : (
         <div className="space-y-2">

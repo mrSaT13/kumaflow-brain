@@ -476,6 +476,28 @@ def reset_engine(url: str):
     return engine
 
 
+def allow_long_statements(db: Session, timeout_ms: int = 300000) -> None:
+    """Поднять statement_timeout для тяжёлой read-only операции (только PostgreSQL).
+
+    Глобальный ``statement_timeout=30000`` в ``_connect_options`` — страховка
+    от убежавших запросов, но разбор источников / план перелива / фингерпринт
+    легитимно читают всю библиотеку на 150k+ треков и на слабом CPU могут
+    идти дольше 30 секунд. Без этого Postgres обрывает SELECT, и API отдаёт
+    500. ``SET LOCAL`` действует только до конца текущей транзакции и после
+    первого commit снова возвращается к глобальному лимиту.
+    """
+    try:
+        bind = db.get_bind()
+        if bind is None or bind.dialect.name != "postgresql":
+            return
+        ms = max(1000, int(timeout_ms))
+        db.execute(text(f"SET LOCAL statement_timeout = {ms}"))
+        db.execute(text(f"SET LOCAL idle_in_transaction_session_timeout = {ms}"))
+    except Exception:
+        # sqlite в тестах / неожиданный bind — просто работаем без override
+        pass
+
+
 def get_db() -> Iterator[Session]:
     db = SessionLocal()
     try:

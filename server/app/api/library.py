@@ -725,8 +725,10 @@ def library_source_report(db: Session = Depends(get_db)):
     (их можно слить без потерь — фичи переедут) и сколько существуют без
     двойника (такие трогать нельзя, иначе песня исчезнет из мозга).
     """
+    from app.db.database import allow_long_statements
     from app.services import dedup as _dd
 
+    allow_long_statements(db, 600000)
     rep = _dd.source_report(db)
     # Сколько файлов сканер теперь не будет создавать повторно: строки слиты,
     # а аудио-фичи живут на треках Navidrome. Ноль после слияния означал бы,
@@ -781,6 +783,11 @@ def recannonicalize(payload: dict | None = None, db: Session = Depends(get_db)):
     body = payload or {}
     dry = bool(body.get("dry_run", True))
     if dry:
+        from app.db.database import allow_long_statements
+
+        # План читает всю библиотеку (150k+ треков) и на i3 может идти
+        # минуты; глобальный statement_timeout=30s иначе роняет его в 500.
+        allow_long_statements(db, 600000)
         return _dd.recannonicalize(db, dry_run=True)
 
     try:
@@ -845,8 +852,10 @@ def auto_merge_duplicates(db: Session = Depends(get_db)):
 @router.get("/duplicates/fingerprint")
 def list_fingerprint_duplicates(threshold: float = 0.985, db: Session = Depends(get_db)):
     """Группы аудио-дублей по фингерпринту (mfcc+chroma+tempo+key). threshold 0.9..0.999."""
+    from app.db.database import allow_long_statements
     from app.services import dedup_fingerprint as _fp
 
+    allow_long_statements(db, 300000)
     groups = _fp.find_fingerprint_groups(db, threshold=threshold)
     dup_tracks = sum(len(g["tracks"]) - 1 for g in groups)
     return {"groups": groups, "group_count": len(groups), "duplicate_tracks": dup_tracks,
@@ -856,9 +865,11 @@ def list_fingerprint_duplicates(threshold: float = 0.985, db: Session = Depends(
 @router.post("/duplicates/auto-fingerprint", dependencies=[Depends(require_admin)])
 def auto_merge_fingerprint(payload: dict, db: Session = Depends(get_db)):
     """Автослияние аудио-дублей: {threshold=0.985, dry_run=false}. Сшивает через merge_tracks."""
+    from app.db.database import allow_long_statements
     from app.services import dedup as _dd
     from app.services import dedup_fingerprint as _fp
 
+    allow_long_statements(db, 600000)
     threshold = float((payload or {}).get("threshold") or 0.985)
     dry_run = bool((payload or {}).get("dry_run", False))
     groups = _fp.find_fingerprint_groups(db, threshold=threshold)
