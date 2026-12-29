@@ -3449,6 +3449,10 @@ def select_diverse(ranked: list[dict], n: int, *, artist_cap: int = 2,
     best = _score(base[0]) if base else 0.0
     thr = _score(base[-1]) if base else 0.0
     floor = max(thr * 0.9, best - 0.25)
+    # 0.5.20: насколько можно «просесть» по скору, чтобы найти альтернативу
+    # под капом артиста за пределами топ-окна. Ниже этого порога разнообразие
+    # уже вредит качеству (тест «Same 0.9 vs Other 0.05» — берём Same).
+    alt_floor = max(0.0, floor * 0.55)
     window = ranked[:max(n * 8, 60)]
     pool = [r for r in window if _score(r) >= floor] or window[:n]
 
@@ -3457,17 +3461,29 @@ def select_diverse(ranked: list[dict], n: int, *, artist_cap: int = 2,
     # used_artists — артисты из уже выданной очереди (сквозь refill'ы).
     # Без него кап сбрасывался на каждую пачку, и волна крутила одних и тех
     # же 5-6 артистов, даже когда пользователь просил «незнакомое».
-    used_a: Counter = Counter(used_artists or {})
+    def _akey(v) -> str:
+        # 0.5.20: «MrClaps» / « mrclaps » — один артист; раньше кап сравнивал
+        # сырую строку и разные регистр/пробелы в тегах обходили лимит.
+        return str(v or '').strip().lower()
+
+    used_a: Counter = Counter()
+    for _k, _v in (used_artists or {}).items():
+        _kk = _akey(_k)
+        if _kk:
+            used_a[_kk] += int(_v or 0)
     used_g: Counter = Counter()
     used_m: Counter = Counter()
     chosen_vecs: list[dict[str, float]] = []
 
+    def _violates_artist(r: dict) -> bool:
+        a = _akey(r.get('artist_name'))
+        return bool(a and used_a[a] >= artist_cap)
+
     def _violates(r: dict) -> bool:
-        a = str(r.get('artist_name') or '')
+        if _violates_artist(r):
+            return True
         g = str(r.get('genre') or '').strip().lower()
         m = str(r.get('mood_code') or '')
-        if a and used_a[a] >= artist_cap:
-            return True
         if g and used_g[g] >= genre_cap:
             return True
         if mood_cap and m and used_m[m] >= mood_cap:
@@ -3497,7 +3513,7 @@ def select_diverse(ranked: list[dict], n: int, *, artist_cap: int = 2,
     def _take(r: dict) -> None:
         chosen.append(r)
         seen.add(id(r))
-        a = str(r.get('artist_name') or '')
+        a = _akey(r.get('artist_name'))
         g = str(r.get('genre') or '').strip().lower()
         m = str(r.get('mood_code') or '')
         if a:
@@ -3527,7 +3543,7 @@ def select_diverse(ranked: list[dict], n: int, *, artist_cap: int = 2,
                 return 0.0
 
         def _mmr_sim(r: dict) -> float:
-            a = str(r.get('artist_name') or '')
+            a = _akey(r.get('artist_name'))
             g = str(r.get('genre') or '').strip().lower()
             m = str(r.get('mood_code') or '')
             tid = str(r.get('track_id') or '')
@@ -3535,7 +3551,7 @@ def select_diverse(ranked: list[dict], n: int, *, artist_cap: int = 2,
             s = 0.0
             for c in chosen:
                 v = 0.0
-                if a and a == str(c.get('artist_name') or ''):
+                if a and a == _akey(c.get('artist_name')):
                     v += 0.5
                 if g and g == str(c.get('genre') or '').strip().lower():
                     v += 0.3
@@ -3551,19 +3567,21 @@ def select_diverse(ranked: list[dict], n: int, *, artist_cap: int = 2,
                     s = v
             return s
 
-        remaining = list(pool)
+        # 0.5.20: если в топ-пуле кап артиста не даёт добрать пачку (один
+        # артист забил всё окно), ищем альтернативы дальше по ranked, а не
+        # нарушаем кап. Кап уступает только когда альтернатив нет вовсе.
+        _pool_ids = {id(x) for x in pool}
+        remaining = list(pool) + [r for r in ranked[:max(n * 40, 300)]
+                                  if id(r) not in _pool_ids and _score(r) >= alt_floor]
         while len(chosen) < n and remaining:
+            _ok = [r for r in remaining if not (_violates(r) or _too_close(r))]
+            if not _ok:
+                # жанр/настроение/spread уступают раньше, чем кап артиста
+                _ok = [r for r in remaining if not _violates_artist(r)]
+            scan = _ok or remaining
             best: dict | None = None
-            best_val = 0.0
-            for r in remaining:
-                if _violates(r) or _too_close(r):
-                    need = n - len(chosen) - 1
-                    if need <= 0:
-                        pass
-                    elif sum(1 for r2 in remaining
-                             if r2 is not r and not _violates(r2)
-                             and not _too_close(r2)) >= need:
-                        continue
+            best_val = -1e18
+            for r in scan:
                 val = _score(r) - _lam * _mmr_sim(r)
                 if best is None or val > best_val:
                     best, best_val = r, val
@@ -3572,15 +3590,55 @@ def select_diverse(ranked: list[dict], n: int, *, artist_cap: int = 2,
             remaining.remove(best)
             _take(best)
     else:
-        for i, r in enumerate(pool):
+        # 0.5.20: кап артиста/жанра — жёсткий, пока в ranked есть хоть какая-то
+        # альтернатива. Раньше «страховка от тупика» смотрела только внутрь
+        # узкого окна pool (score ≥ floor) и при перекосе скоринга в одного
+        # артиста (MrClaps ×4 из 5 в очереди) молча брала нарушителей подряд.
+        _scan_limit = max(n * 40, 300)
+
+        def _has_alt_anywhere() -> bool:
+            # Есть ли во всей выборке (не только в узком pool) трек, который
+            # проходит капы и не хуже alt_floor. Раньше проверяли только pool
+            # до floor — и при перекосе топа в одного артиста (MrClaps)
+            # брали нарушителей, хотя альтернативы были чуть ниже в ranked.
+            for r2 in ranked[:_scan_limit]:
+                if id(r2) in seen:
+                    continue
+                if _violates(r2) or _too_close(r2):
+                    continue
+                if _score(r2) < alt_floor:
+                    continue
+                return True
+            return False
+
+        for r in pool:
             if len(chosen) >= n:
                 break
+            if id(r) in seen:
+                continue
             if _violates(r) or _too_close(r):
-                need = n - len(chosen) - 1
-                if need > 0 and _alts(i + 1, need) >= need:
+                # Нарушителя берём только если замены нет во всей выборке
+                # (или он сам — качественный топ, а замены ниже alt_floor).
+                if _has_alt_anywhere():
                     continue
             _take(r)
+        if len(chosen) < n:
+            # Добираем альтернативы из ranked (в т.ч. ниже floor, но не ниже
+            # alt_floor), сохраняя капы. Порядок — по скору, как в ranked.
+            for r in ranked[:_scan_limit]:
+                if len(chosen) >= n:
+                    break
+                if id(r) in seen:
+                    continue
+                if _violates(r) or _too_close(r):
+                    continue
+                if _score(r) < alt_floor:
+                    continue
+                _take(r)
     if len(chosen) < n:
+        # Последний резерв: во всей выборке не осталось кандидатов, проходящих
+        # капы (например, библиотека из одного артиста) — добираем как есть,
+        # чтобы не отдать пустую/неполную волну.
         for r in ranked:
             if len(chosen) >= n:
                 break

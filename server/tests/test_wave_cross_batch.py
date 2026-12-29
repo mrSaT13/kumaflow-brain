@@ -61,3 +61,59 @@ def test_recent_events_add_artists_and_ignore_skips():
         assert counts["Artist A"] == 1
         assert counts["Artist C"] == 1
         assert counts["Artist B"] == 0
+
+
+def _dominated_ranked(n_dom=80, n_alt=10):
+    """Топ скоринга забит одним артистом (как MrClaps ×4 из 5 в очереди)."""
+    rows = []
+    for i in range(n_dom):
+        rows.append({"track_id": f"mc{i}", "artist_name": "MrClaps",
+                     "genre": "electronic", "score": 1.0})
+    for i in range(n_alt):
+        rows.append({"track_id": f"alt{i}", "artist_name": f"Other {i}",
+                     "genre": "rock", "score": 0.5})
+    return rows
+
+
+def test_artist_cap_holds_when_top_window_dominated_by_one_artist():
+    # Раньше «страховка от тупика» смотрела только внутрь узкого pool и
+    # отдавала 5 из 5 одним артистом. Теперь альтернативы ищутся по ranked.
+    top = select_diverse(_dominated_ranked(), 5, artist_cap=2, genre_cap=100)
+    assert len(top) == 5
+    assert sum(r["artist_name"] == "MrClaps" for r in top) == 2
+    assert len({r["artist_name"] for r in top}) == 4
+
+
+def test_artist_cap_normalizes_case_and_spaces():
+    rows = [
+        {"track_id": "a1", "artist_name": "MrClaps", "genre": "rock", "score": 1.0},
+        {"track_id": "a2", "artist_name": " mrclaps ", "genre": "rock", "score": 0.99},
+        {"track_id": "a3", "artist_name": "MRCLAPS", "genre": "rock", "score": 0.98},
+        {"track_id": "b1", "artist_name": "Other 1", "genre": "rock", "score": 0.9},
+        {"track_id": "b2", "artist_name": "Other 2", "genre": "rock", "score": 0.9},
+        {"track_id": "b3", "artist_name": "Other 3", "genre": "rock", "score": 0.9},
+    ]
+    top = select_diverse(rows, 4, artist_cap=2, genre_cap=100)
+    assert len(top) == 4
+    assert sum(str(r["artist_name"]).strip().lower() == "mrclaps" for r in top) <= 2
+
+
+def test_artist_cap_with_cross_batch_history_beats_top_score():
+    rows = [
+        {"track_id": "m1", "artist_name": "MrClaps", "genre": "rock", "score": 1.0},
+        {"track_id": "m2", "artist_name": "MrClaps", "genre": "rock", "score": 0.99},
+        {"track_id": "o1", "artist_name": "Other 1", "genre": "rock", "score": 0.8},
+        {"track_id": "o2", "artist_name": "Other 2", "genre": "rock", "score": 0.8},
+    ]
+    top = select_diverse(rows, 2, artist_cap=2, genre_cap=100,
+                         used_artists={"mrclaps": 2})
+    assert [r["artist_name"] for r in top] == ["Other 1", "Other 2"]
+
+
+def test_single_artist_library_still_fills_batch():
+    # Если альтернатив нет вообще — волна не должна остаться пустой/короткой.
+    rows = [{"track_id": f"x{i}", "artist_name": "Only One",
+             "genre": "rock", "score": 1.0 - i * 0.01} for i in range(6)]
+    top = select_diverse(rows, 4, artist_cap=2, genre_cap=100)
+    assert len(top) == 4
+    assert all(r["artist_name"] == "Only One" for r in top)
