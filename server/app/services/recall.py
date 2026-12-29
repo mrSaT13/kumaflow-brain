@@ -248,6 +248,185 @@ def knn(query_ids: list[str], k: int = 300, exclude=frozenset(),
     return out
 
 
+def _matrix_for_model(model: str, wait: float = 0.0):
+    """0.5.17: матрица конкретной модели эмбеддингов для якорного kNN.
+
+    В отличие от get_matrix(), умеет синхронно дождаться первой загрузки
+    (`wait` секунд): радио по якорю не должно в первый раз молча остаться
+    без CLAP-соседей только потому, что матрица ещё не в RAM. Никогда не
+    бросает: нет numpy/модели/данных -> None (вызывающий откатится на fallback).
+    """
+    np = _np()
+    if np is None:
+        return None
+    try:
+        deadline = time.monotonic() + max(0.0, float(wait or 0.0))
+        while True:
+            with _M_LOCK:
+                if _M["matrix"] is not None and _M["model"] == model:
+                    return _M["ids"], _M["matrix"], _M["row_of"]
+                loading = bool(_M["loading"])
+                if not loading and float(wait or 0.0) <= 0.0:
+                    return None
+                do_load = not loading
+                if do_load:
+                    _M["loading"] = True
+            if do_load:
+                try:
+                    res = _load_matrix_sync(model)
+                    with _M_LOCK:
+                        if res is not None:
+                            _M["ids"], _M["matrix"], _M["row_of"] = res
+                            _M["model"] = model
+                            _M["at"] = time.monotonic()
+                            _M["none_at"] = 0.0
+                        else:
+                            _M["none_at"] = time.monotonic()
+                finally:
+                    with _M_LOCK:
+                        _M["loading"] = False
+                with _M_LOCK:
+                    if _M["matrix"] is not None and _M["model"] == model:
+                        return _M["ids"], _M["matrix"], _M["row_of"]
+                return None
+            # Матрицу грузит другой поток — ждём до дедлайна.
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.05)
+    except Exception:
+        return None
+
+
+def _embedding_models(preferred: str | None, db=None) -> list[str]:
+    try:
+        pref = str(preferred or get_flags(db).get("model") or "clap_audio")
+    except Exception:
+        pref = str(preferred or "clap_audio")
+    out = [pref]
+    if pref != "clap_text":
+        out.append("clap_text")
+    return out
+
+
+def anchor_knn(query_ids: list[str], k: int = 200, exclude=frozenset(),
+               db=None, model: str | None = None, wait: float = 2.5
+               ) -> tuple[list[tuple[str, float]], str]:
+    """0.5.17: CLAP kNN от якоря с оценками сходства (для anchor-движка).
+
+    Сначала пробуем основную модель recall (clap_audio), если её матрицы нет
+    или она пуста — clap_text. Возвращает ([(track_id, cos)], модель).
+    Ошибка/нет матрицы -> ([], "") — вызывающий откатится на старый добор.
+    """
+    np = _np()
+    try:
+        qids = [str(q) for q in (query_ids or []) if q]
+    except Exception:
+        qids = []
+    if np is None or not qids:
+        return [], ""
+    got = None
+    used = ""
+    for mname in _embedding_models(model, db):
+        got = _matrix_for_model(mname, wait=wait)
+        if got is not None:
+            used = mname
+            break
+    if got is None:
+        return [], ""
+    try:
+        ids, M, row_of = got
+        exclude_set = {str(x) for x in (exclude or ())}
+        qrows: list[int] = []
+        for q in qids:
+            ri = row_of.get(q)
+            if ri is not None and ri not in qrows:
+                qrows.append(ri)
+        if not qrows:
+            return [], used
+        kk_req = max(1, min(int(k), 2000))
+        per_q = max(8, kk_req // len(qrows) + 4)
+        best: dict[str, float] = {}
+        for ri in qrows[:8]:
+            q = M[ri]
+            sims = M @ q
+            kk = min(per_q, sims.shape[0] - 1)
+            if kk <= 0:
+                continue
+            top = np.argpartition(-sims, kk)[:kk + 1]
+            for j in top:
+                j = int(j)
+                tid = ids[j]
+                if tid in exclude_set or j == ri:
+                    continue
+                s = float(sims[j])
+                if s > best.get(tid, -2.0):
+                    best[tid] = s
+        out = sorted(best.items(), key=lambda kv: kv[1], reverse=True)[:kk_req]
+        return out, used
+    except Exception:
+        return [], ""
+
+
+def text_knn(db, text: str, k: int = 100, exclude=frozenset(),
+             model: str | None = None, wait: float = 2.0
+             ) -> tuple[list[tuple[str, float]], str]:
+    """0.5.17: zero-shot текстовый запрос → аудио-эмбеддинги CLAP (kNN в RAM).
+
+    Нужен, чтобы радио по настроению/занятию/десятилетию находило треки «по
+    смыслу» даже там, где нет жанра/фич или они врут. Только настоящий CLAP
+    текст (ONNX+токенизатор): хеш-фолбэк дал бы случайные соседей.
+    """
+    np = _np()
+    qtext = str(text or "").strip()
+    if np is None or not qtext:
+        return [], ""
+    got = None
+    used = ""
+    for mname in _embedding_models(model, db):
+        got = _matrix_for_model(mname, wait=wait)
+        if got is not None:
+            used = mname
+            break
+    if got is None:
+        return [], ""
+    try:
+        ids, M, row_of = got
+        from app.services import clap as _clap
+
+        if not _clap.text_semantic_available():
+            return [], ""
+        vec = _clap.get_text_embedding(qtext, dim=int(M.shape[1]))
+        if not vec:
+            return [], ""
+        qv = np.asarray(vec, dtype=np.float32)
+        nq = float(np.linalg.norm(qv))
+        if nq <= 0 or qv.shape[0] != M.shape[1]:
+            return [], ""
+        qv = qv / nq
+        sims = M @ qv
+        exclude_set = {str(x) for x in (exclude or ())}
+        kk_req = max(1, min(int(k), 2000))
+        kk = min(kk_req + len(exclude_set), sims.shape[0] - 1)
+        if kk <= 0:
+            return [], used
+        top = np.argpartition(-sims, kk)[:kk + 1]
+        top = sorted((int(i) for i in top), key=lambda i: float(sims[i]), reverse=True)
+        out: list[tuple[str, float]] = []
+        for i in top:
+            s = float(sims[i])
+            if s <= 0.0:
+                break
+            tid = ids[i]
+            if tid in exclude_set:
+                continue
+            out.append((tid, s))
+            if len(out) >= kk_req:
+                break
+        return out, used
+    except Exception:
+        return [], ""
+
+
 # ---------------------------------------------------------------------------
 # Co-occurrence: «что звучало рядом» из PlayEvent (обучаемый канал на своих данных)
 # ---------------------------------------------------------------------------

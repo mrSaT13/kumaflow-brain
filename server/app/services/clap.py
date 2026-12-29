@@ -73,6 +73,18 @@ def is_available() -> bool:
     return bool(p and p.exists() and p.stat().st_size > 1024)
 
 
+def text_semantic_available() -> bool:
+    """0.5.17: true, только если текстовый эмбеддинг будет НАСТОЯЩИМ (ONNX +
+    токенизатор). Иначе get_text_embedding() вернёт хеш-вектор без семантики:
+    для zero-shot тегов/поиска по смыслу он бесполезен и только врёт."""
+    try:
+        if not is_available():
+            return False
+        return _get_text_session() is not None and _get_tokenizer() is not None
+    except Exception:
+        return False
+
+
 def _get_tokenizer():
     global _tokenizer
     if _tokenizer is not None:

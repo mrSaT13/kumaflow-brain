@@ -604,6 +604,20 @@ def track_radio(db, user_id: str, track_ref: str, n: int = 30) -> dict:
             if tid != seed_id and tid not in base:
                 base.append(tid)
 
+    # 0.5.17: соседи якоря по CLAP kNN (в RAM) / тегам — главный сигнал
+    # сходства. Добавляем до кластера/вектора, чтобы они не отсеклись
+    # лимитом base[:n*3] и попали в окно скоринга.
+    _tr_anchor_scores: dict[str, float] = {}
+    try:
+        _clap_ids, _tr_anchor_scores, _clap_src = _anchor_clap(
+            db, user_id, [seed_id], limit=None, exclude=set(base) | {seed_id},
+            wait=1.2)
+        for tid in _clap_ids:
+            if tid != seed_id and tid not in base:
+                base.append(tid)
+    except Exception:
+        _tr_anchor_scores = {}
+
     # Резервный пул, если основной путь не дал почти ничего. Без этого «волна
     # по треку» могла вернуть 3–10 треков вместо 30, и непонятно было почему.
     if len(base) < n:
@@ -662,11 +676,15 @@ def track_radio(db, user_id: str, track_ref: str, n: int = 30) -> dict:
         except Exception:
             recent_events = []
             drift = None
+        _tr_pool_set = set(base)
+        _tr_scores = {k: v for k, v in _tr_anchor_scores.items()
+                      if k in _tr_pool_set} or None
         ranked = _wave.score_candidates(
             db, user_id, base, [seed_id], settings,
             recent_events=recent_events,
             drift=drift,
             jitter_seed=f"{user_id}:seed:{seed_id}",
+            anchor_scores=_tr_scores,
         )
         got = [str(r.get("track_id") or r.get("id")) for r in ranked]
         got = [x for x in got if x]
@@ -686,7 +704,8 @@ def track_radio(db, user_id: str, track_ref: str, n: int = 30) -> dict:
     tracks = [seed_id] + [t_ for t_ in ordered if t_ != seed_id]
     return {"tracks": tracks[: max(n, 1)], "label": label,
             "seed_track_id": seed_id, "server_used": server_used,
-            "pool_size": len(base)}
+            "pool_size": len(base),
+            "anchor_source": (_clap_src if _tr_anchor_scores else "")}
 
 
 def _tuning_int(db, user_id: str | None, key: str, default: int,
@@ -889,6 +908,18 @@ def artist_radio(db, user_id: str, artist_name: str, n: int = 30) -> dict:
     except Exception:
         pass
 
+    # 0.5.17: соседи якоря по CLAP kNN/тегам (главный сигнал сходства).
+    _ar_anchor_scores: dict[str, float] = {}
+    try:
+        _ar_clap_ids, _ar_anchor_scores, _clap_src = _anchor_clap(
+            db, user_id, seed_ids, limit=None, exclude=seen, wait=1.2)
+        for tid in _ar_clap_ids:
+            if tid not in seen:
+                seen.add(tid)
+                pool.append(tid)
+    except Exception:
+        _ar_anchor_scores = {}
+
     server_used = False
     seed_ext: str | None = None
     for t in own:
@@ -946,11 +977,15 @@ def artist_radio(db, user_id: str, artist_name: str, n: int = 30) -> dict:
     except Exception:
         recent_events = []
         drift = None
+    _ar_pool_set = set(pool)
+    _ar_scores = {k: v for k, v in _ar_anchor_scores.items()
+                  if k in _ar_pool_set} or None
     ranked = _wave.score_candidates(
         db, user_id, pool, seed_ids, settings,
         recent_events=recent_events,
         drift=drift,
         jitter_seed=f"{user_id}:seed:{artist_name}",
+        anchor_scores=_ar_scores,
     )
     # Скоринг может отсеять часть пула (баны/дизлайки/фильтры): добиваем
     # тем, что он не видел, иначе при рваных жанрах очередь короче заказа.
@@ -1032,6 +1067,7 @@ def artist_radio(db, user_id: str, artist_name: str, n: int = 30) -> dict:
         "bridge_similar_artists": bridge_similar,
         "server_used": server_used,
         "label": artist_name,
+        "anchor_source": (_clap_src if _ar_anchor_scores else ""),
     }
 
 
@@ -1039,8 +1075,56 @@ def artist_radio(db, user_id: str, artist_name: str, n: int = 30) -> dict:
 # 0.5.16: единый движок радио по якорям (album | genre | mood | activity | decade)
 # ---------------------------------------------------------------------------
 
+def _anchor_clap(db, user_id: str | None, seed_ids: list[str] | None, *,
+                 kind: str | None = None, ref: str | None = None,
+                 exclude: set[str] | None = None, limit: int | None = None,
+                 wait: float = 1.2) -> tuple[list[str], dict[str, float], str]:
+    """0.5.17: соседи якоря по CLAP kNN / тексту / тегам.
+
+    Возвращает (track_ids, {track_id: sim}, source). Ошибка/выключено -> [].
+    """
+    try:
+        from app.services import clap_tags as _ct
+        k = (int(limit) if limit is not None else
+             _tuning_int(db, user_id, "radio_clap", 120, 0, 500))
+        if k <= 0:
+            return [], {}, ""
+        pairs, src = _ct.anchor_neighbors(
+            db, seed_ids=seed_ids, kind=kind, ref=ref,
+            k=k, exclude=set(exclude or ()), wait=wait)
+        ids: list[str] = []
+        scores: dict[str, float] = {}
+        for tid, sim in pairs:
+            if not tid:
+                continue
+            ids.append(tid)
+            try:
+                scores[tid] = max(0.0, min(1.0, float(sim)))
+            except (TypeError, ValueError):
+                scores[tid] = 0.0
+        return ids, scores, src
+    except Exception:
+        return [], {}, ""
+
+
+def _anchor_scores_for(db, user_id: str | None, pool: list[str],
+                       seed_ids: list[str]) -> dict[str, float]:
+    """Сходство с якорем только для уже собранного пула (порядок не меняет)."""
+    if not pool or not seed_ids:
+        return {}
+    try:
+        _ids, scores, _src = _anchor_clap(
+            db, user_id, seed_ids[:5], limit=min(max(len(pool) + 20, 40), 1500),
+            wait=1.2)
+        pset = set(str(p) for p in pool)
+        return {k: v for k, v in scores.items() if k in pset}
+    except Exception:
+        return {}
+
+
 def _anchor_rank(db, user_id: str, pool: list[str], seed_ids: list[str],
-                 cache_key: str, n: int) -> list[str]:
+                 cache_key: str, n: int, *,
+                 anchor_scores: dict[str, float] | None = None) -> list[str]:
     """Отранжировать пул якоря общим скорингом волны от его сидов.
 
     Учитывает opt-in коллаборации (collab_on) так же, как wave_continue:
@@ -1082,11 +1166,14 @@ def _anchor_rank(db, user_id: str, pool: list[str], seed_ids: list[str],
         except Exception:
             recent_events = []
             drift = None
+        if anchor_scores is None:
+            anchor_scores = _anchor_scores_for(db, user_id, pool, seed_ids)
         ranked = _wave.score_candidates(
             db, user_id, pool, seed_ids, settings,
             recent_events=recent_events, drift=drift,
             jitter_seed=f"{user_id}:anchor:{cache_key}",
             collab_on=_cb_on,
+            anchor_scores=anchor_scores or None,
         )
         got = [str(r.get("track_id") or r.get("id")) for r in ranked]
         got = [x for x in got if x]
@@ -1130,10 +1217,13 @@ def _genre_radio(db, user_id: str, genre: str, n: int = 30) -> dict:
         pool = pool + [t for t in _vec if t not in set(pool)]
     except Exception:
         pass
-    ordered = _anchor_rank(db, user_id, pool, seeds, f"genre:{gnorm}", n)
+    _gr_scores = _anchor_scores_for(db, user_id, pool, seeds)
+    ordered = _anchor_rank(db, user_id, pool, seeds, f"genre:{gnorm}", n,
+                           anchor_scores=_gr_scores or None)
     return {"tracks": ordered[:n], "seed_ids": seeds,
             "seed_track_id": seeds[0], "label": str(genre).strip(),
-            "server_used": False, "pool_size": len(pool)}
+            "server_used": False, "pool_size": len(pool),
+            "anchor_source": ("clap:pool" if _gr_scores else "")}
 
 
 def _album_radio(db, user_id: str, album: str, artist: str | None = None,
@@ -1162,6 +1252,14 @@ def _album_radio(db, user_id: str, album: str, artist: str | None = None,
     # а после него — соседи по звуку/артисту, отранжированные волной.
     seeds = list(album_ids[:5])
     neigh: list[str] = []
+    _alb_scores: dict[str, float] = {}
+    try:
+        _alb_clap_ids, _alb_scores, _clap_src = _anchor_clap(
+            db, user_id, seeds, limit=None,
+            exclude=set(album_ids) | set(neigh), wait=1.2)
+        neigh += [t for t in _alb_clap_ids if t not in set(album_ids)]
+    except Exception:
+        _alb_scores = {}
     try:
         neigh += _vector_neighbor_pool(db, seeds, limit=60,
                                        exclude=set(album_ids))
@@ -1182,14 +1280,17 @@ def _album_radio(db, user_id: str, album: str, artist: str | None = None,
         tail_pool = _wnm.drop_non_music_tracks(db, tail_pool)
     except Exception:
         pass
-    tail = _anchor_rank(db, user_id, tail_pool, seeds, f"album:{al.lower()}", n) \
+    tail = _anchor_rank(db, user_id, tail_pool, seeds, f"album:{al.lower()}", n,
+                        anchor_scores={k: v for k, v in _alb_scores.items()
+                                       if k in set(tail_pool)} or None) \
         if tail_pool else []
     aset = set(album_ids)
     ordered = list(album_ids) + [t for t in tail if t not in aset]
     label = (f"{ar} — {al}".strip(" —")) if ar else al
     return {"tracks": ordered[:n], "seed_ids": seeds,
             "seed_track_id": seeds[0], "label": label,
-            "server_used": False, "pool_size": len(album_ids) + len(tail)}
+            "server_used": False, "pool_size": len(album_ids) + len(tail),
+            "anchor_source": (_clap_src if _alb_scores else "")}
 
 
 def _setting_anchor_radio(db, user_id: str, kind: str, ref: str,
@@ -1225,11 +1326,23 @@ def _setting_anchor_radio(db, user_id: str, kind: str, ref: str,
         label = f"{dv}-е"
     else:
         return {"tracks": [], "error": f"unknown anchor kind: {kind}"}
+    # 0.5.17: zero-shot пул по смыслу/тегам (CLAP text kNN → теги) как
+    # extra_pool; сходство с якорем получает главный вес в скоринге, а
+    # привычные фильтры волны (mood/activity/decade) остаются сверху.
+    _sem_pool: list[str] = []
+    _sem_scores: dict[str, float] = {}
+    _sem_src = ""
+    try:
+        _sem_pool, _sem_scores, _sem_src = _anchor_clap(
+            db, user_id, None, kind=kind, ref=ref_s, wait=1.2)
+    except Exception:
+        _sem_pool, _sem_scores, _sem_src = [], {}, ""
     try:
         res = _wave.wave_continue(
             db, str(user_id), queue=[], count=max(5, min(100, int(n or 30))),
             settings=settings, decade=decade, dry_run=True,
-            ignore_radio_anchor=True, rebuild_reason="radio_seed")
+            ignore_radio_anchor=True, rebuild_reason="radio_seed",
+            extra_pool=_sem_pool or None, extra_scores=_sem_scores or None)
     except Exception as e:  # noqa: BLE001
         _log_warning("anchor_radio[{}]: wave_continue упал: {}", kind, e)
         return {"tracks": [], "error": str(e)[:120]}
@@ -1241,7 +1354,8 @@ def _setting_anchor_radio(db, user_id: str, kind: str, ref: str,
     return {"tracks": tids[:n], "seed_ids": seeds,
             "seed_track_id": tids[0], "label": label,
             "server_used": False, "pool_size": len(tids),
-            "seed_kind": kind, "seed_ref": ref_s}
+            "seed_kind": kind, "seed_ref": ref_s,
+            "anchor_source": _sem_src}
 
 
 def anchor_radio(db, user_id: str, kind: str, ref: Any, *,

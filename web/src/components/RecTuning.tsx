@@ -105,6 +105,7 @@ const GROUPS: { id: string; title: string; desc: string; fields: F[] }[] = [
     desc: "Веса холодной/тёплой волны, случайность, осторожность к скипам, мелкие бонусы. Коллаборация выключена → её вес (collab) отбрасывается, остальные перенормируются в сумме 1; включена → доля collab зажата в коридоре из группы «Коллаборация».",
     fields: [
       { key: "likes_threshold", label: "Лайков до «тёплой» волны", kind: "int" },
+      { key: "onboarding_like_weight", label: "Вес стартовых лайков мастера", hint: "0–1: стартовые лайки ускоряют прогрев, но не заменяют реальные (0.25 = 20 стартовых как 5 реальных)", kind: "float" },
       { key: "weights_cold", label: "Веса холодной", kind: "weights" },
       { key: "weights_warm", label: "Веса тёплой", kind: "weights" },
       { key: "jitter", label: "Случайность", kind: "float" },
@@ -198,6 +199,8 @@ const GROUPS: { id: string; title: string; desc: string; fields: F[] }[] = [
       { key: "radio_second_hop", label: "Радио: 2-й хоп с каждого", hint: "похожие на похожих", kind: "int" },
       { key: "radio_bridge_similar", label: "Радио: похожие из моста", hint: "добавка после локальных, 0 = как раньше; нужны синхронизированные метаданные", kind: "int" },
       { key: "radio_vector", label: "Радио: соседей по звуку", hint: "добор по тембру и 9-D вектору", kind: "int" },
+      { key: "radio_clap", label: "Радио: соседей по CLAP", hint: "kNN по CLAP-матрице в RAM / тегам якоря; 0 = выключить", kind: "int" },
+      { key: "anchor_weight", label: "Радио: вес сходства с якорем", hint: "сходство с якорем — главный сигнал радио, вкус — добор (0–0.85); 0 = только вкус", kind: "float" },
       { key: "mmr_lambda", label: "MMR: торг за разнообразие", hint: "0 выкл, выше — непохожее выигрывает у сильного дубля", kind: "float" },
       { key: "radio_cluster_pool", label: "Радио: соседей сида в пул", hint: "стиль держится после очереди радио", kind: "int" },
     ],

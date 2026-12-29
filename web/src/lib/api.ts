@@ -195,12 +195,39 @@ export type HeavyFeatureGroup = {
   dry_run_unsupported?: boolean;
 };
 
+export type HeavyTagsGroup = HeavyFeatureGroup & {
+  prompt_count?: number;
+  prompt_ready?: boolean;
+  prompt_error?: string;
+  embeddings?: number;
+  tagged?: number;
+  coverage_pct?: number;
+  avg_tags?: number;
+  running?: boolean;
+  last?: Record<string, unknown> | null;
+  categories?: Record<string, number>;
+  index_rows?: number;
+};
+
 export type HeavyFeatures = {
   ok: boolean;
   defaults_off: boolean;
   recall: HeavyFeatureGroup;
   ranker: HeavyFeatureGroup;
   warm: HeavyFeatureGroup;
+  /** 0.5.17: zero-shot CLAP-теги (жанр/настроение/инструменты/вокал/энергия/эпоха). */
+  tags?: HeavyTagsGroup;
+};
+
+export type WarmProgress = {
+  /** 0..1 — доля прогрева от холодной волны к тёплой. */
+  ramp: number;
+  effective_likes: number;
+  real_likes: number;
+  onboarding_likes: number;
+  threshold: number;
+  onboarding_weight: number;
+  stage: "cold" | "warming" | "warm" | string;
 };
 
 export type ClapSelftest = {
@@ -228,6 +255,14 @@ export type HeavyVerify = {
     ranker_min_pos: number;
   };
   redis: { ok: boolean; ping_ms?: number; error?: string };
+  /** 0.5.17: состояние zero-shot CLAP-тегов. */
+  tags?: {
+    model?: string; prompt_count?: number; prompt_ready?: boolean;
+    prompt_error?: string; embeddings?: number; tagged?: number;
+    coverage_pct?: number; avg_tags?: number; running?: boolean;
+    last?: Record<string, unknown> | null; error?: string;
+    categories?: Record<string, number>;
+  };
   warnings: string[];
 };
 
@@ -802,6 +837,8 @@ export const api = {
         likes: number; dislikes: number; banned: number; events: number; plays: number;
         /** 0.5.16: синтетика мастера холодного старта (source='onboarding') — не считается «реальными» лайками волны. */
         onboarding_likes?: number; onboarding_plays?: number; real_likes?: number;
+        /** 0.5.17: плавный прогрев cold→warm (ramp/effective_likes/stage). */
+        warm?: WarmProgress;
       };
     }>(`/api/users/${id}/profile`),
   drift: (id: string, weeks_ago = 4) =>
@@ -1187,6 +1224,11 @@ export const api = {
       body: "{}",
     }),
   verifyHeavy: () => http<HeavyVerify>(`/api/settings/heavy/verify`),
+  backfillClapTags: (body: { limit?: number; force?: boolean; sync?: boolean } = {}) =>
+    http<{ ok: boolean; started: boolean; result?: Record<string, unknown>; status?: Record<string, unknown> }>(
+      `/api/settings/heavy/tags/backfill`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
   saveMediaServer: (body: Record<string, string>) =>
     http<{ ok: boolean; saved?: Record<string, string>; error?: string }>(`/api/settings/media-server`, {
       method: "POST",

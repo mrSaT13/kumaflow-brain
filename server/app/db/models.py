@@ -1097,3 +1097,24 @@ class ClapAudioFailure(Base):
     attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     last_failed_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class TrackTag(Base):
+    """0.5.17: zero-shot CLAP-теги трека (жанр/настроение/инструменты/вокал/
+    энергия/эпоха), посчитанные из уже готового аудио-эмбеддинга без
+    повторного декодирования аудио.
+
+    tags — компактный список [["genre:rock", "genre", "рок", 0.31], ...],
+    отсортированный по убыванию score (top-N); при чтении превращается в
+    [{key, cat, label, score}]. Новая таблица: create_all создаёт её сам,
+    schema_patch не нужен.
+    """
+
+    __tablename__ = "track_tags"
+
+    track_id: Mapped[str] = mapped_column(
+        ForeignKey("tracks.id", ondelete="CASCADE"), primary_key=True
+    )
+    model: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tags: Mapped[list] = mapped_column(JSONCol(), nullable=False, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)

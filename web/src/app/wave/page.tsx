@@ -14,8 +14,11 @@ import { moodLook } from "@/lib/moodStyle";
 type WaveComp = {
   audio?: number; genre?: number; artist?: number;
   behavior?: number; collab?: number; novelty?: number;
-  timbre?: number; knn?: number; clap?: number;
+  timbre?: number; knn?: number; clap?: number; anchor_sim?: number;
 };
+
+/** 0.5.17: zero-shot CLAP-тег трека (жанр/настроение/инструмент/…). */
+type WaveTag = { key: string; cat: string; label: string; score: number };
 
 type WaveTrack = {
   track_id: string; title: string; artist_name?: string; score: number; reason: string;
@@ -24,11 +27,24 @@ type WaveTrack = {
   /** 0.5.16: ведущий канал скоринга + топ-3 канала и их веса (чипы «почему»). */
   channel?: string; top_channels?: string[]; channels?: Record<string, number>;
   score_breakdown?: Record<string, string | number>;
+  /** 0.5.17: CLAP-теги для чипов «почему». */
+  tags?: WaveTag[];
 };
 
 type WaveCollabMeta = { enabled: boolean; applied: boolean; users: number; min_users: number; reason: string };
-type WavePoolMeta = { cold_profile: boolean; recall: boolean; radio_anchor: boolean; collab_tracks: number };
-type WaveMeta = { collab?: WaveCollabMeta; pool?: WavePoolMeta; channel_mix?: Record<string, number> };
+type WavePoolMeta = {
+  cold_profile: boolean; recall: boolean; radio_anchor: boolean; collab_tracks: number;
+  /** 0.5.17: сколько соседей якоря по CLAP / смысловых кандидатов / оценок сходства. */
+  clap_anchor?: number; extra_pool?: number; anchor_scores?: number;
+};
+type WaveWarmMeta = {
+  ramp: number; effective_likes: number; real_likes: number; onboarding_likes: number;
+  threshold: number; onboarding_weight: number; stage: string;
+};
+type WaveMeta = {
+  collab?: WaveCollabMeta; pool?: WavePoolMeta; channel_mix?: Record<string, number>;
+  warm?: WaveWarmMeta;
+};
 type SeedKind = "artist" | "album" | "track" | "genre" | "mood" | "activity" | "decade";
 
 type WaveEvent = { track_id: string; action: string; position_sec?: number };
@@ -105,13 +121,14 @@ const COMP_LABELS: { key: keyof WaveComp; label: string }[] = [
   { key: "timbre", label: "тембр" },
   { key: "knn", label: "k-NN" },
   { key: "clap", label: "clap" },
+  { key: "anchor_sim", label: "сходство с якорем" },
 ];
 
 // 0.5.16: человекочитаемые названия каналов скоринга (channel / top_channels / channel_mix).
 const CHANNEL_LABEL: Record<string, string> = {
   audio: "аудио", genre: "жанр", artist: "артист", behavior: "поведение",
   collab: "коллаб", novelty: "новизна", explore: "разведка",
-  timbre: "тембр", knn: "k-NN", clap: "clap",
+  timbre: "тембр", knn: "k-NN", clap: "clap", anchor_sim: "сходство с якорем",
 };
 
 const SEED_KIND_LABEL: Record<string, string> = {
@@ -301,8 +318,8 @@ export default function WavePage() {
   }
 
   function noteMeta(r: WaveMeta) {
-    if (r && (r.collab || r.pool || r.channel_mix)) {
-      setMeta({ collab: r.collab, pool: r.pool, channel_mix: r.channel_mix });
+    if (r && (r.collab || r.pool || r.channel_mix || r.warm)) {
+      setMeta({ collab: r.collab, pool: r.pool, channel_mix: r.channel_mix, warm: r.warm });
     }
   }
 
@@ -729,11 +746,37 @@ export default function WavePage() {
             <span>
               Вкус обучен мастером холодного старта: <b>{profile?.counts?.onboarding_likes ?? 0}</b> стартовых лайков помечены как <code>onboarding</code> и не считаются «реальными» для тёплого порога
               ({(profile?.counts?.real_likes ?? 0) === 0 ? "настоящих лайков пока 0" : `настоящих: ${profile?.counts?.real_likes}`}).
-              Волна опирается на жанры и артистов из мастера (вес ×0.5) и теплеет по мере реальных прослушиваний.
+              Волна опирается на жанры и артистов из мастера (вес ×0.5) и теплеет по мере реальных прослушиваний — плавно, без ступеньки на пороге.
             </span>
           </div>
         </Card>
       )}
+
+      {(() => {
+        const w = profile?.counts?.warm;
+        if (!w || w.ramp >= 0.999) return null;
+        const pct = Math.max(0, Math.min(100, Math.round(w.ramp * 100)));
+        const stageLabel = w.stage === "cold" ? "холодная волна" : w.stage === "warm" ? "тёплая волна" : "прогрев";
+        return (
+          <Card className="!py-3 mb-3">
+            <div className="flex items-center justify-between gap-3 text-xs mb-1.5">
+              <span className="inline-flex items-center gap-1.5 font-medium">
+                <Sparkles className="w-4 h-4" /> Прогрев вкуса: {stageLabel} · {pct}%
+              </span>
+              <span className="text-muted tabular-nums">
+                {w.effective_likes.toFixed(1)} / {w.threshold} условных лайков
+              </span>
+            </div>
+            <div className="h-1.5 rounded-full bg-border overflow-hidden" title="Плавный переход весов от холодной волны к тёплой">
+              <div className="h-full rounded-full bg-accent transition-all" style={{ width: `${Math.max(3, pct)}%` }} />
+            </div>
+            <div className="text-[11px] text-muted mt-1.5">
+              реальные лайки: <b>{w.real_likes}</b> + стартовые: <b>{w.onboarding_likes}</b> × {w.onboarding_weight} (вес мастера) = <b>{w.effective_likes.toFixed(1)}</b>.
+              На {w.threshold} веса становятся полностью тёплыми; до этого холодные и тёплые веса смешиваются пропорционально.
+            </div>
+          </Card>
+        );
+      })()}
 
       <Section title="Радио по якорю">
         <Card className="!py-3">
@@ -902,6 +945,19 @@ export default function WavePage() {
                   <div className="text-[11px] text-muted truncate" title={queueReason(cur.reason)}>
                     {queueReason(cur.reason)} · скор {cur.score?.toFixed(2)}
                   </div>
+                  {(cur.tags?.length ?? 0) > 0 && (
+                    <div className="mt-1 flex flex-wrap gap-1">
+                      {(cur.tags ?? []).slice(0, 5).map((tg) => (
+                        <span
+                          key={`cur-tag-${tg.key || tg.label}`}
+                          className="rounded-full border border-border/70 bg-surface px-1.5 py-0.5 text-[10px] text-muted"
+                          title={`CLAP-тег · ${tg.cat} · ${Number(tg.score).toFixed(2)}`}
+                        >
+                          {tg.label}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </button>
               <span
@@ -992,6 +1048,22 @@ export default function WavePage() {
                   title="В пуле есть соседи активного якоря радио"
                 >
                   пул: якорь радио
+                </span>
+              )}
+              {(meta.pool?.clap_anchor ?? 0) > 0 && (
+                <span
+                  className="text-[11px] rounded-full border border-violet-300 px-2 py-0.5 text-violet-700 dark:text-violet-300"
+                  title="Соседи активного якоря по CLAP kNN / тегам — главный сигнал сходства в радио"
+                >
+                  CLAP-якорь ×{meta.pool?.clap_anchor}
+                </span>
+              )}
+              {(meta.pool?.extra_pool ?? 0) > 0 && (
+                <span
+                  className="text-[11px] rounded-full border border-sky-300 px-2 py-0.5 text-sky-700 dark:text-sky-300"
+                  title="Смысловой добор (настроение/занятие/эпоха) по CLAP-тексту или тегам"
+                >
+                  смысловой пул ×{meta.pool?.extra_pool}
                 </span>
               )}
               {(meta.pool?.collab_tracks ?? 0) > 0 && (
@@ -1133,6 +1205,19 @@ export default function WavePage() {
                               <span className="text-[10px] tabular-nums text-muted">{t.score?.toFixed(2)}</span>
                             </div>
                           </div>
+                          {(t.tags?.length ?? 0) > 0 && (
+                            <div className="mt-1 flex flex-wrap gap-1">
+                              {(t.tags ?? []).slice(0, active ? 5 : 3).map((tg) => (
+                                <span
+                                  key={`tag-${t.track_id}-${tg.key || tg.label}`}
+                                  className="rounded-full border border-border/70 bg-surface px-1.5 py-0.5 text-[10px] text-muted"
+                                  title={`CLAP-тег · ${tg.cat} · ${Number(tg.score).toFixed(2)}`}
+                                >
+                                  {tg.label}
+                                </span>
+                              ))}
+                            </div>
+                          )}
                           {active && t.comp ? (
                             <div className="mt-1 flex flex-wrap gap-1">
                               {(t.top_channels ?? []).slice(0, 4).map((c) => (

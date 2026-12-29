@@ -1097,6 +1097,87 @@ def reconcile_navidrome_snapshot(
     }
 
 
+def prune_orphan_local_catalog(db, server_id: str | None = None) -> dict:
+    """0.5.17: подчистить осиротевшие строки локального каталога после перелива.
+
+    `merge_tracks` сливает только Track и переносит ссылки на канонический
+    трек Navidrome. Но при сканировании диска создаются ещё и строки
+    artists/albums с external_id `dartist:...` / `dalbum:...`. После перелива
+    на них никто не ссылается, и они остаются в каталоге (счётчики
+    «артистов/альбомов» в библиотеке выглядят задублированными), пока не
+    пройдёт следующий reconcile со снимком Navidrome.
+
+    Здесь удаляем ТОЛЬКО локальные (`dartist:`/`dalbum:`) записи без ссылок
+    из треков/альбомов; строки Navidrome и всё, на что есть ссылка, не
+    трогаем. Подписанные (starred) артисты остаются. Возвращает счётчики.
+    """
+    from app.db.models import Album, Artist, Track
+
+    out = {"albums": 0, "artists": 0}
+    try:
+        album_refs = {str(r[0]) for r in db.query(Track.album_external_id)
+                      .filter(Track.album_external_id.isnot(None)).distinct().all()
+                      if r[0]}
+        artist_refs = {str(r[0]) for r in db.query(Track.artist_external_id)
+                       .filter(Track.artist_external_id.isnot(None)).distinct().all()
+                       if r[0]}
+        aq = db.query(Album.external_id, Album.artist_external_id).filter(
+            Album.external_id.like("dalbum:%"))
+        if server_id:
+            aq = aq.filter(Album.server_id == server_id)
+        stale_albums: list[str] = []
+        for aext, aartist in aq.all():
+            aext_s = str(aext or "")
+            if not aext_s.startswith("dalbum:"):
+                continue
+            if aartist:
+                artist_refs.add(str(aartist))
+            if aext_s not in album_refs:
+                stale_albums.append(aext_s)
+        if stale_albums:
+            for i in range(0, len(stale_albums), 500):
+                chunk = stale_albums[i:i + 500]
+                dq = db.query(Album).filter(Album.external_id.in_(chunk))
+                if server_id:
+                    dq = dq.filter(Album.server_id == server_id)
+                out["albums"] += dq.delete(synchronize_session=False)
+        # После удаления альбомов их artist-ссылки больше не держат артиста.
+        still_artist_refs = {str(r[0]) for r in db.query(Album.artist_external_id)
+                             .filter(Album.artist_external_id.isnot(None)).distinct().all()
+                             if r[0]}
+        artist_refs = {r for r in artist_refs
+                       if r in still_artist_refs
+                       or r in {str(x[0]) for x in db.query(Track.artist_external_id)
+                                .filter(Track.artist_external_id.isnot(None)).distinct().all()
+                                if x[0]}}
+        rq = db.query(Artist.id, Artist.external_id, Artist.starred_at).filter(
+            Artist.external_id.like("dartist:%"))
+        if server_id:
+            rq = rq.filter(Artist.server_id == server_id)
+        stale_artist_ids: list[str] = []
+        for aid, aext, starred in rq.all():
+            aext_s = str(aext or "")
+            if not aext_s.startswith("dartist:"):
+                continue
+            if aext_s in artist_refs or starred:
+                continue
+            stale_artist_ids.append(str(aid))
+        if stale_artist_ids:
+            for i in range(0, len(stale_artist_ids), 500):
+                chunk = stale_artist_ids[i:i + 500]
+                out["artists"] += db.query(Artist).filter(
+                    Artist.id.in_(chunk)).delete(synchronize_session=False)
+        if out["albums"] or out["artists"]:
+            db.commit()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("prune_orphan_local_catalog failed: {}", e)
+        try:
+            db.rollback()
+        except Exception:
+            pass
+    return out
+
+
 def recannonicalize(
     db,
     dry_run: bool = True,
@@ -1252,9 +1333,20 @@ def recannonicalize(
             progress("merge", merged, total_tracks)
     if progress is not None and (groups_done == 0 or groups_done % 25 != 0):
         progress("merge", merged, total_tracks)
+    # 0.5.17: после перелива подчищаем осиротевшие локальные artists/albums
+    # (dalbum:/dartist:), иначе каталог выглядит задублированным до
+    # следующего reconcile со снимком Navidrome.
+    catalog_pruned = {"albums": 0, "artists": 0}
+    # Чистим даже при merged == 0: повторный запуск после уже завершённого
+    # перелива (или после обновления до 0.5.17) должен убрать осиротевшие
+    # локальные artists/albums, оставшиеся от прошлых слияний.
+    try:
+        catalog_pruned = prune_orphan_local_catalog(db)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("recannonicalize: prune local catalog failed: {}", e)
     logger.info(
-        "recannonicalize: {} pairs, {} tracks merged, {} features moved, {} failed, stopped={}",
-        len(plan), merged, feats, failed, stopped,
+        "recannonicalize: {} pairs, {} tracks merged, {} features moved, {} failed, stopped={}, catalog_pruned={}",
+        len(plan), merged, feats, failed, stopped, catalog_pruned,
     )
     return {
         "dry_run": False,
@@ -1270,4 +1362,5 @@ def recannonicalize(
         "stopped": stopped,
         "needs_review": len(review),
         "unmatchable": len(cands["unmatchable"]),
+        "catalog_pruned": catalog_pruned,
     }

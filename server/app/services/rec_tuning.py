@@ -82,8 +82,14 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "artist_cap": 2,
     },
     "character": {
-        # порог "прогретости" (лайков) для переключения пресетов весов
+        # порог "прогретости" (лайков) для переключения пресетов весов.
+        # 0.5.17: переключение плавное — от cold к warm по мере набора
+        # реальных лайков (ramp = effective_likes / likes_threshold).
         "likes_threshold": 50,
+        # 0.5.17: вес лайков мастера холодного старта (source='onboarding')
+        # в прогрессе прогрева. Онбординг помогает стартовать, но не заменяет
+        # реальные сигналы: 20 стартовых лайков = 5 «реальных» при 0.25.
+        "onboarding_like_weight": 0.25,
         "weights_cold": {"audio": 0.20, "genre": 0.30, "artist": 0.10,
                          "behavior": 0.10, "collab": 0.25, "novelty": 0.05},
         # 0.5.16: тёплая тоже даёт коллабу осмысленные 10% (было 5% — вклад
@@ -210,6 +216,11 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         # векторный добор: соседи сидов по звуку (тембр + 9-D + CLAP),
         # а не только по имени жанра. 0 = выключено.
         "radio_vector": 60,
+        # 0.5.17: единый anchor-движок. radio_clap — сколько соседей якоря
+        # брать k-NN по CLAP-матрице (0 = выключить CLAP-пул); anchor_weight —
+        # вес сходства с якорем в скоре радио (главный сигнал, вкус — добором).
+        "radio_clap": 120,
+        "anchor_weight": 0.35,
         # радио-якорь в волне: сколько соседей сида добирать в пул
         "radio_cluster_pool": 300,
         # MMR-финал отбора пачки: 0 = выключен (только капы), выше —
@@ -262,7 +273,8 @@ for _k, _lo, _hi in (
         ("radio_server", 0, 100), ("radio_cluster_pool", 0, 2000),
         ("radio_second_hop_artists", 0, 10), ("radio_second_hop", 0, 10),
         ("radio_bridge_similar", 0, 10),
-        ("radio_vector", 0, 500), ("mmr_lambda", 0.0, 1.0),
+        ("radio_vector", 0, 500), ("radio_clap", 0, 500),
+        ("mmr_lambda", 0.0, 1.0),
         ("wave_artist_cap", 1, 20), ("wave_genre_cap", 0, 50),
         ("wave_mood_cap", 0, 50), ("wave_cross_batch_cap", 0, 1)):
     _g2 = ("repeats" if _k in ("fatigue_days", "artist_cap")
@@ -283,6 +295,7 @@ for _k, _lo, _hi in (
         ("mood_arm_min", -1.0, 1.0), ("mood_arm_max", -1.0, 1.0),
         ("neg_weight", 0.0, 1.0), ("bonus_like", -1.0, 1.0),
         ("timbre_weight", 0.0, 1.0), ("knn_weight", 0.0, 1.0),
+        ("anchor_weight", 0.0, 1.0), ("onboarding_like_weight", 0.0, 1.0),
         ("mood_profile_weight", 0.0, 1.0),
         ("era_weight", 0.0, 1.0), ("depth", -1.0, 1.0),
         ("bonus_replay", -1.0, 1.0), ("bonus_complete", -1.0, 1.0),
@@ -520,6 +533,55 @@ def get_group(group: str, db=None,
     if group not in DEFAULTS:
         return {}
     return get_all(db, user_id).get(group, {})
+
+
+def warm_progress(real_likes: int | float, onboarding_likes: int | float,
+                  character: dict[str, Any] | None = None,
+                  db=None, user_id: str | None = None) -> dict[str, Any]:
+    """0.5.17: плавный прогрев слушателя вместо ступеньки на likes_threshold.
+
+    effective_likes = реальные лайки + onboarding_like_weight * лайки мастера;
+    ramp = effective_likes / likes_threshold (0..1). На ramp=0 веса точно
+    холодные, на ramp=1 — точно тёплые, между ними линейная смесь (wave._weights).
+    character=None + db -> читает актуальный тюнинг из БД.
+    """
+    ch = character
+    if ch is None:
+        try:
+            ch = (get_all(db, user_id).get("character") or {}) if db is not None else {}
+        except Exception:
+            ch = {}
+    ch = ch if isinstance(ch, dict) else {}
+    try:
+        th = float(ch.get("likes_threshold", 50) or 50)
+    except (TypeError, ValueError):
+        th = 50.0
+    th = max(1.0, th)
+    try:
+        ow = float(ch.get("onboarding_like_weight", 0.25))
+    except (TypeError, ValueError):
+        ow = 0.25
+    ow = max(0.0, min(1.0, ow))
+    try:
+        real = max(0.0, float(real_likes or 0))
+    except (TypeError, ValueError):
+        real = 0.0
+    try:
+        onb = max(0.0, float(onboarding_likes or 0))
+    except (TypeError, ValueError):
+        onb = 0.0
+    eff = real + ow * onb
+    ramp = max(0.0, min(1.0, eff / th))
+    stage = "cold" if ramp <= 0.05 else ("warm" if ramp >= 0.95 else "warming")
+    return {
+        "ramp": round(ramp, 4),
+        "effective_likes": round(eff, 2),
+        "real_likes": int(round(real)),
+        "onboarding_likes": int(round(onb)),
+        "threshold": int(round(th)),
+        "onboarding_weight": round(ow, 3),
+        "stage": stage,
+    }
 
 
 def is_auto(group: str, db=None) -> bool:

@@ -1392,6 +1392,16 @@ def user_profile(db, user_id: str, top_n: int = 50) -> dict[str, Any]:
                        1 for _a in agg.values()
                        if _a.get("fav") and not _a.get("onboarding_fav"))},
     }
+    # 0.5.17: плавный прогрев cold→warm (ramp/effective_likes/stage) — чтобы
+    # веб мог показать прогресс без знания внутренних формул волны.
+    try:
+        from app.services import rec_tuning as _rt_w
+        _cnt_w = full["counts"]
+        _cnt_w["warm"] = _rt_w.warm_progress(
+            _cnt_w.get("real_likes", 0), _cnt_w.get("onboarding_likes", 0),
+            db=db, user_id=str(user_id))
+    except Exception:
+        pass
     _req_store(db, "profile")[str(user_id)] = full
     _profile_cache_put(str(user_id), full)
     return _slice_top(full, top_n)

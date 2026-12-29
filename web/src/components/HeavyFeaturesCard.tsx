@@ -4,7 +4,7 @@ import useSWR from "swr";
 import { useEffect, useState } from "react";
 import { Badge, Button, Card, Input } from "@/components/ui";
 import { api } from "@/lib/api";
-import type { ClapSelftest, HeavyFeatureGroup, HeavyFeatures, HeavyVerify } from "@/lib/api";
+import type { ClapSelftest, HeavyFeatureGroup, HeavyFeatures, HeavyTagsGroup, HeavyVerify } from "@/lib/api";
 import { fmtErr, useToast } from "@/components/toasts";
 
 function Toggle({
@@ -50,12 +50,14 @@ function GroupHeader({
   hint,
   group,
   busy,
+  running,
   onToggle,
 }: {
   title: string;
   hint: string;
   group: HeavyFeatureGroup;
   busy: boolean;
+  running?: boolean;
   onToggle: (value: boolean) => void;
 }) {
   return (
@@ -70,7 +72,9 @@ function GroupHeader({
           ) : (
             <Badge>выключено</Badge>
           )}
-          {group.training ? <Badge tone="info">обучается</Badge> : null}
+          {group.training || running ? (
+            <Badge tone="info">{running ? "идёт" : "обучается"}</Badge>
+          ) : null}
         </div>
         <div className="text-xs text-muted mt-1">{hint}</div>
         {!group.available && group.error ? (
@@ -102,6 +106,10 @@ export default function HeavyFeaturesCard() {
   const [weight, setWeight] = useState("0.25");
   const [knn, setKnn] = useState("150");
   const [cooccur, setCooccur] = useState("100");
+  // 0.5.17: zero-shot CLAP-теги.
+  const [tagsLimit, setTagsLimit] = useState("0");
+  const [tagsForce, setTagsForce] = useState(false);
+  const [tagsBusy, setTagsBusy] = useState(false);
 
   useEffect(() => {
     if (!data || editing) return;
@@ -112,7 +120,7 @@ export default function HeavyFeaturesCard() {
     if (k.weight != null) setWeight(String(k.weight));
   }, [data, editing]);
 
-  async function save(group: "recall" | "ranker" | "warm", patch: Record<string, unknown>) {
+  async function save(group: "recall" | "ranker" | "warm" | "tags", patch: Record<string, unknown>) {
     setBusy(group);
     try {
       await api.saveHeavyFeatures({ [group]: patch });
@@ -148,6 +156,20 @@ export default function HeavyFeaturesCard() {
       toast(fmtErr(e), "err");
     } finally {
       setBusy(null);
+    }
+  }
+
+  async function backfillTags() {
+    setTagsBusy(true);
+    try {
+      const lim = Math.max(0, Number(tagsLimit) || 0);
+      const r = await api.backfillClapTags({ limit: lim, force: tagsForce });
+      toast(r.started ? "Разметка тегов запущена в фоне" : "Разметка тегов уже идёт", "ok");
+      mutate();
+    } catch (e: unknown) {
+      toast(fmtErr(e), "err");
+    } finally {
+      setTagsBusy(false);
     }
   }
 
@@ -195,7 +217,9 @@ export default function HeavyFeaturesCard() {
   const recall = data.recall;
   const ranker = data.ranker;
   const warm = data.warm;
+  const tags: HeavyTagsGroup = data.tags ?? { available: false, enabled: false };
   const rankerMetrics = (ranker.metrics ?? {}) as Record<string, unknown>;
+  const tagsLast = (tags.last ?? null) as Record<string, unknown> | null;
 
   return (
     <div className="space-y-4">
@@ -224,6 +248,10 @@ export default function HeavyFeaturesCard() {
               <Meta label="Sonic-анализ" value={`${verify.tracks.analyzed_pct}%`} />
               <Meta label="CLAP текст" value={`${verify.clap.text_count ?? 0} (${verify.clap.text_coverage_pct ?? 0}%)`} />
               <Meta label="CLAP аудио" value={`${verify.clap.count} (${verify.clap.coverage_pct}%)`} />
+              <Meta
+                label="CLAP-теги"
+                value={`${verify.tags?.tagged ?? 0} (${verify.tags?.coverage_pct ?? 0}%)`}
+              />
               <Meta label="RAM CLAP, ~МБ" value={verify.clap.ram_mb_est} />
               <Meta
                 label="feedback размечено"
@@ -319,6 +347,79 @@ export default function HeavyFeaturesCard() {
               Перезагрузить кэш
             </Button>
           </div>
+        </div>
+      </Card>
+
+      <Card>
+        <GroupHeader
+          title="CLAP-теги — zero-shot жанр/настроение/инструменты"
+          hint="Считаются из готовых аудио-эмбеддингов (clap_audio) по ~109 текстовым промптам: без декодирования аудио. Нужны для чипов «почему» и запасного пула радио по якорю; без них волна работает как раньше."
+          group={tags}
+          busy={tagsBusy || busy === "tags"}
+          running={!!tags.running}
+          onToggle={(v) => save("tags", { enabled: v })}
+        />
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-2 mt-3">
+          <Meta label="эмбеддингов clap_audio" value={tags.embeddings ?? 0} />
+          <Meta label="размечено треков" value={tags.tagged ?? 0} />
+          <Meta
+            label="покрытие эмбеддингов"
+            value={`${tags.coverage_pct ?? 0}%`}
+          />
+          <Meta label="среднее тегов на трек" value={tags.avg_tags ?? 0} />
+          <Meta label="промптов" value={tags.prompt_count ?? 0} />
+          <Meta label="строк в tag-индексе" value={tags.index_rows ?? 0} />
+          <Meta
+            label="последний запуск"
+            value={
+              tagsLast
+                ? `+${Number(tagsLast.created ?? 0)} за ${Math.round(Number(tagsLast.ms ?? 0) / 100) / 10} с`
+                : "—"
+            }
+          />
+          <Meta
+            label="промпты CLAP"
+            value={tags.prompt_ready ? "готовы" : tags.running ? "считаются…" : "не собраны"}
+          />
+        </div>
+        {tags.prompt_error && !tags.prompt_ready ? (
+          <div className="text-[11px] text-amber-600 mt-2 break-all">
+            {tags.prompt_error}. Нужен настоящий CLAP-текст (ONNX + токенизатор): теги из хеш-фолбэка были бы случайными.
+          </div>
+        ) : null}
+        {tags.error ? (
+          <div className="text-[11px] text-rose-500 mt-2 break-all">{tags.error}</div>
+        ) : null}
+        <div className="flex flex-wrap items-end gap-3 mt-3">
+          <label className="block w-36">
+            <div className="text-xs text-muted mb-1">Лимит (0 = все)</div>
+            <Input
+              type="number"
+              min={0}
+              value={tagsLimit}
+              onChange={(e) => setTagsLimit(e.target.value)}
+              disabled={!tags.available || !!tags.running}
+            />
+          </label>
+          <label className="flex items-center gap-1.5 text-xs text-muted pb-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={tagsForce}
+              onChange={(e) => setTagsForce(e.target.checked)}
+              disabled={!tags.available || !!tags.running}
+            />
+            пересчитать уже размеченные
+          </label>
+          <Button
+            variant="ghost"
+            onClick={backfillTags}
+            disabled={!tags.available || !!tags.running || tagsBusy}
+          >
+            {tags.running ? "Размечаю…" : "Собрать теги"}
+          </Button>
+          <span className="text-[11px] text-muted pb-2">
+            Только чтение готовых эмбеддингов → {tags.prompt_count ?? 0} промптов; аудио не декодируется.
+          </span>
         </div>
       </Card>
 

@@ -1223,6 +1223,16 @@ def _heavy_status(db: Session) -> dict:
         except Exception as e:  # noqa: BLE001
             out[name] = {"available": False, "enabled": False,
                          "error": str(e)[:240]}
+    # 0.5.17: CLAP-теги (zero-shot) — по умолчанию включены, но без
+    # собранных тегов сервис просто ничего не отдаёт (лёгкий статус).
+    try:
+        from app.services import clap_tags as _ct
+        tst = _ct.status(db)
+        out["tags"] = {"available": True, **tst,
+                       "enabled": bool((tst.get("flags") or {}).get("enabled"))}
+    except Exception as e:  # noqa: BLE001
+        out["tags"] = {"available": False, "enabled": False,
+                       "error": str(e)[:240]}
     return out
 
 
@@ -1249,6 +1259,14 @@ def save_heavy(payload: dict, db: Session = Depends(get_db)):
             _heavy_module(name).set_flags(db, patch)
         except Exception as e:  # noqa: BLE001
             raise HTTPException(400, f"{name}: {str(e)[:200]}")
+    # 0.5.17: настройки CLAP-тегов (enabled/min_score/max_tags/...).
+    _tags_patch = body.get("tags")
+    if isinstance(_tags_patch, dict):
+        try:
+            from app.services import clap_tags as _ct
+            _ct.set_flags(db, _tags_patch)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(400, f"tags: {str(e)[:200]}")
     return _heavy_status(db)
 
 
@@ -1270,6 +1288,39 @@ def heavy_recall_reload():
     except Exception as e:  # noqa: BLE001
         raise HTTPException(400, f"recall: {str(e)[:200]}")
     return {"ok": True}
+
+
+@router.post("/heavy/tags/backfill")
+def heavy_tags_backfill(payload: dict | None = None, db: Session = Depends(get_db)):
+    """0.5.17: zero-shot CLAP-теги по готовым аудио-эмбеддингам.
+
+    По умолчанию запускает в фоне (не блокирует HTTP). `{sync:true}` —
+    дождаться результата (для тестов/небольшой библиотеки), `limit` —
+    сколько треков разметить за раз, `force` — пересчитать уже размеченные.
+    """
+    body = payload or {}
+    try:
+        limit = max(0, int(body.get("limit") or 0))
+    except (TypeError, ValueError):
+        limit = 0
+    force = bool(body.get("force"))
+    sync = bool(body.get("sync"))
+    from app.services import clap_tags as _ct
+    if sync:
+        res = _ct.backfill(db, limit=limit, force=force)
+        try:
+            st = _ct.status(db)
+        except Exception:
+            st = {}
+        return {"ok": bool(res.get("ok")), "started": False,
+                "result": res, "status": st}
+    started = False
+    try:
+        started = bool(_ct.run_backfill_bg(limit=limit, force=force))
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, f"tags: {str(e)[:200]}")
+    return {"ok": True, "started": started,
+            "status": _ct.status(db)}
 
 
 @router.get("/heavy/verify")
@@ -1337,6 +1388,20 @@ def heavy_verify(db: Session = Depends(get_db)):
     except Exception as e:  # noqa: BLE001
         redis_res = {"ok": False, "error": str(e)[:200]}
 
+    tags_st: dict = {}
+    try:
+        from app.services import clap_tags as _ct_v
+        tags_st = _ct_v.status(db)
+    except Exception as e:  # noqa: BLE001
+        tags_st = {"error": str(e)[:200]}
+    if clap_n and int(tags_st.get("tagged") or 0) == 0:
+        warnings.append(
+            "CLAP-теги не собраны — запустите «Собрать теги» в «Тяжёлых "
+            "функциях» или `python -m app.backfill_clap_tags`.")
+    elif clap_n and float(tags_st.get("coverage_pct") or 0.0) < 50.0:
+        warnings.append(
+            f"CLAP-теги покрывают {float(tags_st.get('coverage_pct') or 0.0):.1f}% "
+            "аудио-эмбеддингов — доберите фоновой задачей.")
     if n_tracks and clap_n == 0 and clap_text_n == 0:
         warnings.append("CLAP не заполнен — k-NN канал recall не заработает.")
     elif n_tracks and clap_n == 0:
@@ -1378,6 +1443,10 @@ def heavy_verify(db: Session = Depends(get_db)):
                      "by_outcome": by_outcome,
                      "ranker_ready": ranker_ready,
                      "ranker_min_rows": 1500, "ranker_min_pos": 150},
+        "tags": {k: tags_st.get(k) for k in (
+            "model", "prompt_count", "prompt_ready", "prompt_error",
+            "embeddings", "tagged", "coverage_pct", "avg_tags",
+            "running", "last", "error", "categories")},
         "redis": redis_res,
         "warnings": warnings,
     }
