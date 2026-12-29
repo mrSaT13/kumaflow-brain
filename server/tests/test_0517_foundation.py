@@ -250,7 +250,10 @@ def test_clap_tags_tag_similar_and_anchor_neighbors_fallbacks(monkeypatch):
     got, src = _ct.anchor_neighbors(None, seed_ids=["s1"])
     assert src == "tags" and got == [("t_rock", 0.8)]
     # query_tags: настроение/занятие/эпоха мапятся в ключи таксономии.
-    assert "mood:calm" in _ct.query_tags("mood", "calm")
+    calm_tags = _ct.query_tags("mood", "calm")
+    assert "mood:calm" in calm_tags
+    assert "instrument:acoustic" in calm_tags
+    assert "acoustic" in _ct.semantic_prompt("mood", "calm")
     assert "era:1980s" in _ct.query_tags("decade", "1985")
     assert "energy:high" in _ct.query_tags("activity", "workout")
 
@@ -393,6 +396,47 @@ def test_anchor_clap_wrapper_and_tag_fallback(monkeypatch):
     ids, scores, src = _sr._anchor_clap(None, None, ["s"], limit=10)
     assert ids == ["t1", "t2"] and src == "clap:knn"
     assert scores["t1"] == 0.75 and scores["t2"] == 1.0
+
+
+def test_calm_semantic_pool_accepts_acoustic_with_discordant_labels(monkeypatch):
+    """«Спокойное»: акустика с ярлыком анализатора sad проходит по CLAP-пулу."""
+    db = _real_db()
+    try:
+        srv = _new_server(db)
+        u = _new_user(db, srv, "calm_acoustic_u")
+        t = _new_track(db, srv, "Acoustic Ballad", artist="Acoustic A",
+                       genre="folk")
+        # Анализатор ошибся/увидел грусть, темп выше грубого порога calm.
+        db.add(TrackFeatures(track_id=t.id, mood_labels=["sad"],
+                             mood_vector={"valence": 0.25, "energy": 0.3,
+                                          "arousal": 0.2, "dance": 0.2},
+                             energy=0.55, tempo_bpm=112, valence=0.25,
+                             arousal=0.2, danceability=0.2))
+        db.commit()
+        # Прямой фильтр без семантики трек бы отсёк, с semantic_ok — пропускает.
+        assert not _wave.mood_filter_passes(
+            db.get(TrackFeatures, t.id), "folk", {"calm", "relaxed"},
+            _wave.MOOD_TARGETS.get("calm"), _wave.MOOD_RADIUS,
+            limits=(_wave.MOOD_PRESETS["calm"], None))
+        assert _wave.mood_filter_passes(
+            db.get(TrackFeatures, t.id), "folk", {"calm", "relaxed"},
+            _wave.MOOD_TARGETS.get("calm"), _wave.MOOD_RADIUS,
+            limits=({}, None), semantic_ok=True)
+
+        # Волна с настройкой mood=calm сама зовёт CLAP-семантику и берёт пул.
+        monkeypatch.setattr(_ct, "enabled", lambda db=None: True)
+        monkeypatch.setattr(_ct, "anchor_neighbors",
+                            lambda *a, **kw: ([(t.id, 0.86), ("missing", 0.5)],
+                                              "text:clap_audio"))
+        res = _wave.wave_continue(db, u.id, queue=[], count=10,
+                                  settings={"mood": "calm"}, dry_run=True)
+        assert res["pool"]["extra_pool"] >= 1
+        assert res["pool"]["anchor_scores"] >= 1
+        hit = [r for r in res["tracks"] if r.get("track_id") == t.id]
+        assert hit, [(r.get("track_id"), r.get("reason")) for r in res["tracks"]]
+        assert (hit[0].get("comp") or {}).get("anchor_sim", 0) > 0
+    finally:
+        db.close()
 
 
 # ---------------------------------------------------------------------------

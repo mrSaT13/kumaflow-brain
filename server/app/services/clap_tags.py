@@ -165,6 +165,7 @@ TAGS: list[tuple[str, str, str, str]] = [
     ("instrument:cello", "instrument", "виолончель", "cello solo deep strings music"),
     ("instrument:clarinet", "instrument", "кларнет", "clarinet woodwind melody music"),
     ("instrument:harp", "instrument", "арфа", "harp gentle plucked strings music"),
+    ("instrument:acoustic", "instrument", "акустика", "acoustic unplugged music with acoustic guitar and soft vocals"),
 ]
 
 KEYS: list[str] = [t[0] for t in TAGS]
@@ -743,7 +744,9 @@ def status(db=None) -> dict:
 # ---------------------------------------------------------------------------
 
 MOOD_PROMPTS: dict[str, str] = {
-    "calm": "calm relaxing peaceful quiet music",
+    # «Спокойное» — это не только эмбиент: намеренно тянем акустику/фолк
+    # (гитара, мягкий вокал), чтобы запрос включал акустические треки.
+    "calm": "calm relaxing peaceful quiet acoustic music with soft vocals and acoustic guitar",
     "energetic": "energetic driving powerful upbeat music",
     "aggressive": "aggressive angry intense heavy music",
     "happy": "happy joyful cheerful upbeat music",
@@ -791,6 +794,18 @@ _ACTIVITY_TAGS: dict[str, list[str]] = {
 }
 
 
+# Расширение тег-запроса настроения: «спокойное» должно находить не только
+# эмбиент, но и акустику/фолк/мягкий вокал — сходство по тегам тогда тянет
+# акустические треки даже без CLAP-текстовой модели.
+_MOOD_TAG_EXPAND: dict[str, list[str]] = {
+    "calm": ["mood:calm", "mood:relaxing", "mood:peaceful", "energy:soft",
+             "energy:quiet", "instrument:acoustic", "instrument:guitar"],
+    "relaxed": ["mood:relaxing", "mood:calm", "energy:soft", "instrument:acoustic"],
+    "warm": ["mood:calm", "mood:relaxing", "instrument:acoustic", "mood:romantic"],
+    "dreamy": ["mood:dreamy", "mood:calm", "energy:soft"],
+}
+
+
 def query_tags(kind: str, ref: str) -> list[str]:
     """Теги-ключи для zero-shot запроса mood / activity / decade."""
     k = str(kind or "").strip().lower()
@@ -802,7 +817,10 @@ def query_tags(kind: str, ref: str) -> list[str]:
             code = _wave.norm_mood(r) or r.lower()
         except Exception:
             code = r.lower()
-        out = [f"mood:{code}"] if f"mood:{code}" in KEY_INDEX else []
+        out: list[str] = []
+        for key in [f"mood:{code}"] + list(_MOOD_TAG_EXPAND.get(code, [])):
+            if key in KEY_INDEX and key not in out:
+                out.append(key)
         alias = {
             "chill": "calm", "melancholic": "sad", "dance": "energetic",
             "focus": "calm", "party": "energetic", "relaxed": "calm",

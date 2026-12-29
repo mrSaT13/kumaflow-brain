@@ -1306,7 +1306,8 @@ def mood_filter_passes(feat, genre: str | None, want: set[str],
                        radius: float = MOOD_RADIUS, limits: tuple = (),
                        gvecs: dict[str, dict[str, float]] | None = None,
                        genre_auto: dict[str, str] | None = None,
-                       bridge_codes: set[str] | None = None) -> bool:
+                       bridge_codes: set[str] | None = None,
+                       semantic_ok: bool = False) -> bool:
     """Проходит ли трек пилюлю настроения.
 
     feat — TrackFeatures трека или None (анализа нет).
@@ -1337,6 +1338,11 @@ def mood_filter_passes(feat, genre: str | None, want: set[str],
     if feat is None:
         if not want:
             return True
+        # 0.5.17: CLAP-семантика (текст/теги) уже подтвердила настроение —
+        # трек без аудио-анализа не режем по жанру. Это открывает спокойную
+        # волну для акустики/фолка с рваными тегами.
+        if semantic_ok:
+            return True
         # Мост: слабый фолбэк для треков без аудио-анализа. Только добавляет
         # проход, никогда не исключает то, что прошло по жанру/ранее.
         if bridge_codes and (bridge_codes & want):
@@ -1347,11 +1353,14 @@ def mood_filter_passes(feat, genre: str | None, want: set[str],
         return gm in want
     if want and not (_mood_codes_of(feat) & want):
         # Звук важнее слов: трек, у которого слово чужое, но звук ровно в
-        # пилюле, проходит.
+        # пилюле, проходит. CLAP-семантика (semantic_ok) — второй свидетель:
+        # акустический трек, который анализатор назвал «sad», но CLAP уверенно
+        # относит к спокойному, остаётся в «Спокойном» (рамки занятия ниже
+        # всё равно проверяются).
         v = mood_vector(feat)
         if not v:
             v = (gvecs or {}).get(str(genre or '').strip().lower()) or {}
-        if not (target and v and mood_vec_dist(v, target) <= radius):
+        if not (semantic_ok or (target and v and mood_vec_dist(v, target) <= radius)):
             return False
     try:
         en = float(feat.energy) if feat.energy is not None else 0.5
@@ -4694,6 +4703,25 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                     if str(r[0]) not in _aexcl and str(r[0]) != _radio_anchor]
         except Exception:
             _anchor_artist_pool = []
+    # 0.5.17: если волна просит настроение/занятие/десятилетие, а внешний
+    # extra_pool не передан (обычная волна с пилюлей, не только anchor_radio) —
+    # сами добираем смысловой пул по CLAP-тексту/тегам. Для «Спокойного» это
+    # в том числе акустика/фолк, которые иначе могли не попасть в случайную
+    # выборку или быть отсеяны по жёстким мейкам настроения.
+    if not extra_pool and (target_mood or target_activity):
+        try:
+            from app.services import clap_tags as _ct_auto
+            if _ct_auto.enabled(db):
+                _ak = 'mood' if target_mood else 'activity'
+                _aref = target_mood if target_mood else target_activity
+                _apairs, _asrc = _ct_auto.anchor_neighbors(
+                    db, kind=_ak, ref=str(_aref), k=int(_lim.get('radio_clap', 120) or 120),
+                    wait=0.8)
+                if _apairs:
+                    extra_pool = [tid for tid, _ in _apairs]
+                    extra_scores = {tid: sim for tid, sim in _apairs}
+        except Exception:
+            pass
     # 0.5.17: единый anchor-движок. Соседи якоря по CLAP-матрице в RAM
     # (или по CLAP-тегам, если матрицы нет) + их косинус как ГЛАВНЫЙ сигнал
     # ранжирования; остальные каналы вкуса остаются добором (anchor_weight).
@@ -5087,14 +5115,21 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
         except Exception:
             _bridge_moods = {}
 
+        _sem_mood_ids = set(_extra_head) if mood else set()
+
         def _passes(c: str) -> bool:
             f = fm.get(c)
             _preset = MOOD_PRESETS.get(mood) or {} if mood else {}
+            _sem_ok = bool(mood and c in _sem_mood_ids)
+            # CLAP-семантика (текст/теги) — главный свидетель настроения:
+            # для таких кандидатов не применяем грубые числовые рамки пилюли,
+            # но жёсткие рамки занятия (сон/спорт/…) остаются.
             return mood_filter_passes(
                 f, _gm2.get(c), _want, _mood_target, MOOD_RADIUS,
-                limits=(_preset, _hard_act), gvecs=_gvecs,
-                genre_auto=_genre_auto,
-                bridge_codes=set(_bridge_moods.get(c) or ()) if f is None else None)
+                limits=(({} if _sem_ok else _preset), _hard_act),
+                gvecs=_gvecs, genre_auto=_genre_auto,
+                bridge_codes=set(_bridge_moods.get(c) or ()) if f is None else None,
+                semantic_ok=_sem_ok)
 
         # Раньше при нехватке прошедших треков фильтр откатывался ЦЕЛИКОМ
         # (`cand = _mood_backup`): «Спокойное» слышалось только в первой
