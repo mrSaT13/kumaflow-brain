@@ -1118,3 +1118,27 @@ class TrackTag(Base):
     model: Mapped[str] = mapped_column(String(64), primary_key=True)
     tags: Mapped[list] = mapped_column(JSONCol(), nullable=False, default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class TasteFeedback(Base):
+    """0.5.18: явные ручки вкуса из волны/плеера.
+
+    kind: artist | genre | mood | tag
+    weight: >0 «больше такого», <0 «меньше такого» / «не в этом вайбе»
+    (копятся по +1/-1, клампятся в сервисе). Применяется в score_candidates
+    как небольшой буст/штраф; не заменяет баны и основные каналы.
+    """
+
+    __tablename__ = "taste_feedback"
+
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("media_users.id", ondelete="CASCADE"), primary_key=True
+    )
+    kind: Mapped[str] = mapped_column(String(16), primary_key=True)
+    value: Mapped[str] = mapped_column(String(512), primary_key=True)
+    weight: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
+    )
+
+    __table_args__ = (Index("ix_taste_feedback_user_kind", "user_id", "kind"),)

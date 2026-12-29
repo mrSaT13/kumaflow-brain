@@ -135,6 +135,29 @@ async def lifespan(app: FastAPI):
 
         _logging.getLogger("kumaflow").warning("не удалось создать cron-задачи по умолчанию", exc_info=True)
     init_redis()
+    # 0.5.18: прогрев тяжёлых RAM-кэшей в фоне после старта, чтобы первый
+    # запрос волны/радио не был холодным (особенно важно мобильному клиенту).
+    try:
+        import threading as _threading
+
+        def _warm_wave_caches():
+            try:
+                from app.services import clap_tags as _ct_w
+                if _ct_w.enabled():
+                    _ct_w.get_index()
+            except Exception:
+                pass
+            try:
+                from app.services import recall as _rc_w
+                if _rc_w.enabled():
+                    _rc_w.get_matrix()
+            except Exception:
+                pass
+
+        _threading.Thread(target=_warm_wave_caches, daemon=True,
+                          name="wave-cache-warm").start()
+    except Exception:
+        pass
     try:
         yield
     finally:

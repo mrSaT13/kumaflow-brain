@@ -21,7 +21,7 @@ type WaveComp = {
 type WaveTag = { key: string; cat: string; label: string; score: number };
 
 type WaveTrack = {
-  track_id: string; title: string; artist_name?: string; score: number; reason: string;
+  track_id: string; title: string; artist_name?: string; genre?: string | null; score: number; reason: string;
   mood?: string | null; moods?: string[]; energy?: number | null; tempo?: number | null;
   cover_art_id?: string | null; comp?: WaveComp | null; like?: boolean | null;
   /** 0.5.16: ведущий канал скоринга + топ-3 канала и их веса (чипы «почему»). */
@@ -29,6 +29,8 @@ type WaveTrack = {
   score_breakdown?: Record<string, string | number>;
   /** 0.5.17: CLAP-теги для чипов «почему». */
   tags?: WaveTag[];
+  /** 0.5.18: канонический код настроения — для ручек вкуса. */
+  mood_code?: string | null;
 };
 
 type WaveCollabMeta = { enabled: boolean; applied: boolean; users: number; min_users: number; reason: string };
@@ -156,6 +158,8 @@ export default function WavePage() {
   const [queue, setQueue] = useState<WaveTrack[]>([]);
   const [playingIdx, setPlayingIdx] = useState(0);
   const [busy, setBusy] = useState(false);
+  // 0.5.18: ручки вкуса из волны (больше/меньше такого, не в этом вайбе).
+  const [fbBusy, setFbBusy] = useState(false);
   const [liveRefill, setLiveRefill] = useState(true);
   // Зеркало телефона: очередь пришла свежей публикацией с телефона —
   // показываем как есть, серверная докрутка её НЕ трогает (ни авто-рефилл,
@@ -320,6 +324,50 @@ export default function WavePage() {
   function noteMeta(r: WaveMeta) {
     if (r && (r.collab || r.pool || r.channel_mix || r.warm)) {
       setMeta({ collab: r.collab, pool: r.pool, channel_mix: r.channel_mix, warm: r.warm });
+    }
+  }
+
+  async function sendTasteFeedback(
+    kind: "artist" | "genre" | "mood" | "tag",
+    value: string | null | undefined,
+    action: "more" | "less" | "clear",
+    toastText?: string,
+  ) {
+    if (!userId || !value || fbBusy) return;
+    setFbBusy(true);
+    try {
+      await api.sendTasteFeedback({ user_id: userId, kind, value, action });
+      toast(toastText || (action === "more" ? "Будет больше такого" : "Будет меньше такого"), "ok");
+    } catch (e: unknown) {
+      toast(fmtErr(e), "err");
+    } finally {
+      setFbBusy(false);
+    }
+  }
+
+  async function notMyVibe(track: WaveTrack) {
+    if (!userId || fbBusy) return;
+    setFbBusy(true);
+    try {
+      const calls: Promise<unknown>[] = [];
+      const mood = (track.mood_code || track.mood || "").trim();
+      if (track.genre) {
+        calls.push(api.sendTasteFeedback({ user_id: userId, kind: "genre", value: track.genre, action: "less" }));
+      }
+      if (mood) {
+        calls.push(api.sendTasteFeedback({ user_id: userId, kind: "mood", value: mood, action: "less" }));
+      }
+      if (!calls.length && track.artist_name) {
+        calls.push(api.sendTasteFeedback({ user_id: userId, kind: "artist", value: track.artist_name, action: "less" }));
+      }
+      if (calls.length) {
+        await Promise.all(calls);
+        toast("Понял: меньше такого вайба", "ok");
+      }
+    } catch (e: unknown) {
+      toast(fmtErr(e), "err");
+    } finally {
+      setFbBusy(false);
     }
   }
 
@@ -984,6 +1032,36 @@ export default function WavePage() {
                 className="h-full rounded-full transition-all"
                 style={{ width: `${queue.length ? ((playingIdx + 1) / queue.length) * 100 : 0}%`, background: curLook.bg }}
               />
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span className="text-muted">Настроить волну:</span>
+              <button
+                type="button"
+                disabled={fbBusy || !cur.artist_name}
+                onClick={() => void sendTasteFeedback("artist", cur.artist_name, "more", "Будет больше такого артиста")}
+                className="rounded-full border border-border px-2 py-0.5 hover:bg-border/50 disabled:opacity-50"
+                title="Чаще поднимать этого артиста в волне"
+              >
+                + Больше такого
+              </button>
+              <button
+                type="button"
+                disabled={fbBusy || !cur.artist_name}
+                onClick={() => void sendTasteFeedback("artist", cur.artist_name, "less", "Будет меньше такого артиста")}
+                className="rounded-full border border-border px-2 py-0.5 hover:bg-border/50 disabled:opacity-50"
+                title="Реже поднимать этого артиста в волне"
+              >
+                − Меньше такого
+              </button>
+              <button
+                type="button"
+                disabled={fbBusy}
+                onClick={() => void notMyVibe(cur)}
+                className="rounded-full border border-amber-300 px-2 py-0.5 text-amber-700 dark:text-amber-300 hover:bg-amber-50/50 disabled:opacity-50"
+                title="Штраф жанру и настроению текущего трека (не бан)"
+              >
+                Не в этом вайбе
+              </button>
             </div>
             <div className="mt-2 flex items-center gap-2 flex-wrap">
               <span className="text-[11px] text-muted">

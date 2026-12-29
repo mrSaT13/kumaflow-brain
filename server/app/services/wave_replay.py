@@ -157,12 +157,75 @@ def _top_popular(pop: dict[str, int], exclude: set[str], k: int = 50) -> list[st
             if t not in exclude][:k]
 
 
-def _rrf(lists: list[list[str]], k: int = 50, c: int = 60) -> list[str]:
+def _rrf(lists: list[list[str]], k: int = 50, c: int = 60,
+         weights: list[float] | None = None) -> list[str]:
     acc: dict[str, float] = defaultdict(float)
-    for lst in lists:
+    for i, lst in enumerate(lists):
+        w = 1.0
+        if weights and i < len(weights):
+            try:
+                w = float(weights[i])
+            except (TypeError, ValueError):
+                w = 1.0
+        if w <= 0:
+            continue
         for rank, tid in enumerate(lst):
-            acc[tid] += 1.0 / (c + rank + 1)
+            acc[tid] += w / (c + rank + 1)
     return [t for t, _ in sorted(acc.items(), key=lambda kv: -kv[1])[:k]]
+
+
+def _hist_vec(index, hist_list: list[str], max_seeds: int = 8):
+    """Средний вектор последних знакомых треков истории по индексу (ids, M[, row_of])."""
+    try:
+        import numpy as _np
+        ids, M = index[0], index[1]
+        row_of = index[2] if len(index) > 2 and index[2] else {
+            str(t): i for i, t in enumerate(ids)}
+        rows = []
+        for tid in reversed(hist_list):
+            ri = row_of.get(str(tid))
+            if ri is not None:
+                rows.append(M[ri])
+                if len(rows) >= max_seeds:
+                    break
+        if not rows:
+            return None
+        q = _np.mean(_np.vstack(rows), axis=0).astype("float32")
+        n = float(_np.linalg.norm(q))
+        return (q / n) if n > 0 else None
+    except Exception:
+        return None
+
+
+def _index_neighbors(index, hist_list: list[str], exclude: set[str],
+                     k: int) -> list[str]:
+    """kNN по готовой матрице эмбеддингов/тегов от среднего истории пользователя."""
+    try:
+        import numpy as _np
+        q = _hist_vec(index, hist_list)
+        if q is None:
+            return []
+        ids, M = index[0], index[1]
+        sims = M @ q
+        kk = min(int(k) + len(exclude) + 4, sims.shape[0])
+        if kk <= 0:
+            return []
+        top = _np.argpartition(-sims, kk - 1)[:kk]
+        top = sorted((int(i) for i in top),
+                     key=lambda i: float(sims[i]), reverse=True)
+        out: list[str] = []
+        for i in top:
+            tid = str(ids[i])
+            if tid in exclude:
+                continue
+            if float(sims[i]) <= 0.0:
+                break
+            out.append(tid)
+            if len(out) >= k:
+                break
+        return out
+    except Exception:
+        return []
 
 
 # ---------------------------------------------------------------------------
@@ -200,7 +263,8 @@ def _avg_metrics(acc: dict[str, dict[str, float]], count: int) -> dict[str, floa
 
 def replay_from_sessions(sessions: list[dict[str, Any]],
                          top_k: int = 50,
-                         recent_exclude: int = _RECENT_EXCLUDE) -> dict[str, Any]:
+                         recent_exclude: int = _RECENT_EXCLUDE,
+                         clap_index=None, tag_index=None) -> dict[str, Any]:
     """Чистый расчёт по уже нарезанным сессиям (удобно тестировать).
 
     recent_exclude — сколько последних уникальных треков истории исключать
@@ -214,7 +278,15 @@ def replay_from_sessions(sessions: list[dict[str, Any]],
     for uid in by_user:
         by_user[uid].sort(key=lambda s: s["ts"] or datetime.min)
 
-    channels = ("popularity", "cooccur_user", "cooccur_global", "hybrid")
+    # 0.5.18: в replay добавляются реальные каналы волны — CLAP kNN и
+    # zero-shot теги (если индексы переданы). Без них поведение 1в1 как 0.5.16.
+    channels_list = ["popularity", "cooccur_user", "cooccur_global"]
+    if clap_index is not None:
+        channels_list.append("clap_knn")
+    if tag_index is not None:
+        channels_list.append("tags")
+    channels_list.append("hybrid")
+    channels = tuple(channels_list)
     acc: dict[str, dict[str, dict[str, float]]] = {ch: {} for ch in channels}
     evaluated = 0
     tested_users = 0
@@ -244,9 +316,31 @@ def replay_from_sessions(sessions: list[dict[str, Any]],
                                            k=top_k)
                 glob_rec = _pair_neighbors(g_pairs, g_pop, hist_list,
                                            exclude=rec_excl, k=top_k)
-                hyb_rec = _rrf([user_rec, glob_rec, pop_rec], k=top_k)
+                clap_rec = (_index_neighbors(clap_index, hist_list, rec_excl, top_k)
+                            if clap_index is not None else [])
+                tag_rec = (_index_neighbors(tag_index, hist_list, rec_excl, top_k)
+                           if tag_index is not None else [])
+                # 0.5.18: гибрид персонально-взвешенный — личный cooccur/CLAP/теги
+                # весят больше, чем глобальная популярность и чужие сессии.
+                # Без новых индексов веса те же, что и раньше (1:1:1).
+                if clap_index is None and tag_index is None:
+                    hyb_rec = _rrf([user_rec, glob_rec, pop_rec], k=top_k)
+                else:
+                    _lists = [user_rec, glob_rec, pop_rec]
+                    _w = [1.0, 0.35, 0.35]
+                    if clap_index is not None:
+                        _lists.append(clap_rec)
+                        _w.append(0.9)
+                    if tag_index is not None:
+                        _lists.append(tag_rec)
+                        _w.append(0.7)
+                    hyb_rec = _rrf(_lists, k=top_k, weights=_w)
                 recs = {"popularity": pop_rec, "cooccur_user": user_rec,
                         "cooccur_global": glob_rec, "hybrid": hyb_rec}
+                if clap_index is not None:
+                    recs["clap_knn"] = clap_rec
+                if tag_index is not None:
+                    recs["tags"] = tag_rec
                 for ch, rec in recs.items():
                     acc[ch][f"{uid}:{idx}"] = metrics_for(rec, target)
                 evaluated += 1
@@ -305,11 +399,33 @@ def run_replay(db, *, user_id: str | None = None, max_events: int = 120000,
     rows = q.order_by(PlayEvent.created_at.desc()).limit(
         max(1, int(max_events))).all()
     sessions = sessionize(list(reversed(rows)))
+    # 0.5.18: реальные каналы волны. Индексы read-only, ошибка/пустая база ->
+    # канал просто не добавляется (старые 4 канала остаются).
+    clap_index = None
+    tag_index = None
+    try:
+        from app.services import recall as _rc
+        got = _rc._load_matrix_sync("clap_audio")
+        if got and got[0] and got[1] is not None:
+            clap_index = got
+    except Exception:
+        clap_index = None
+    try:
+        from app.services import clap_tags as _ct
+        got = _ct._load_index_sync()
+        if got and got[0] and got[1] is not None:
+            ids, mat = got[0], got[1]
+            tag_index = (ids, mat, {str(t): i for i, t in enumerate(ids)})
+    except Exception:
+        tag_index = None
     res = replay_from_sessions(sessions, top_k=top_k,
-                               recent_exclude=recent_exclude)
+                               recent_exclude=recent_exclude,
+                               clap_index=clap_index, tag_index=tag_index)
     res["params"] = {"user_id": user_id, "max_events": int(max_events),
                      "top_k": int(top_k), "events_used": len(rows),
-                     "recent_exclude": recent_exclude}
+                     "recent_exclude": recent_exclude,
+                     "clap_knn": clap_index is not None,
+                     "tags": tag_index is not None}
     return res
 
 

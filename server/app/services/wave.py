@@ -1854,6 +1854,20 @@ def score_candidates(db, user_id: str, candidate_ids: list[str],
             except Exception:
                 pass
 
+    # 0.5.18: явные ручки вкуса («больше такого / меньше такого / не в этом вайбе»).
+    _fmap: dict[str, dict[str, float]] = {}
+    try:
+        from app.services import feedback_controls as _fbc
+        _fmap = _fbc.get_map(db, user_id)
+    except Exception:
+        _fmap = {}
+    _fc_tagmap: dict[str, list[dict]] = {}
+    if any(float(x or 0) for x in ((_fmap.get('tag') or {}).values())):
+        try:
+            from app.services import clap_tags as _ct_fb
+            _fc_tagmap = _ct_fb.tags_for(db, list(candidate_ids or []), limit=10)
+        except Exception:
+            _fc_tagmap = {}
     # Агрегаты поведения (playCount/replay для novelty, score для behavior)
     agg = _taste._user_track_aggregates(db, user_id)
 
@@ -1902,6 +1916,17 @@ def score_candidates(db, user_id: str, candidate_ids: list[str],
             neg_centroid = _np.mean(_np.vstack(_nv), axis=0)
     except Exception:
         neg_centroid = None
+    # 0.5.18: негативный CLAP-центроид (дизлайки + ранние скипы) — звуковой
+    # штраф работает и для треков без librosa-фич / с чужими жанровыми тегами.
+    neg_clap_centroid = None
+    if neg_ids:
+        try:
+            _ncm = _load_clap_map(db, list(neg_ids or [])[:80])
+            if _ncm:
+                neg_clap_centroid = _np.mean(
+                    _np.vstack(list(_ncm.values())), axis=0)
+        except Exception:
+            neg_clap_centroid = None
     # CLAP-центроиды (семантика аудио, не только librosa-тембр).
     # Нет эмбеддингов/анализа → None → вклад 0, волна как раньше.
     _cw_max = _tun_float(tun, 'character', 'clap_max', 0.3)
@@ -2258,6 +2283,15 @@ def score_candidates(db, user_id: str, candidate_ids: list[str],
                     neg_pen = max(0.0, float(_cosine(v, neg_centroid))) * _neg_w
             except Exception:
                 neg_pen = 0.0
+        neg_clap_pen = 0.0
+        if neg_clap_centroid is not None and tid in clap_map:
+            try:
+                neg_clap_pen = max(
+                    0.0, float(_cosine(clap_map[tid], neg_clap_centroid))
+                ) * _neg_w * 0.7
+            except Exception:
+                neg_clap_pen = 0.0
+        neg_pen += neg_clap_pen
         genre_s = 0.0
         if t.genre:
             genre_s = min(max(pref_g.get(str(t.genre).lower(), 0.0) / 10.0, 0.0), 1.0)
@@ -2648,6 +2682,35 @@ def score_candidates(db, user_id: str, candidate_ids: list[str],
                 pos_boost += 0.15 if _pst >= 3 else 0.10
         anchor_b = anchor_a + anchor_g + vibe_b + pos_boost
         anchor_sim = float(_asims.get(tid, 0.0)) if _aw > 0 else 0.0
+        # 0.5.18: ручки вкуса из волны/плеера (мягкий буст/штраф, не бан).
+        fb_b = 0.0
+        if _fmap:
+            try:
+                from app.services import feedback_controls as _fbc2
+                for _fk, _fv in (("artist", _cand_an), ("genre", _cand_gn)):
+                    _wfb = float((_fmap.get(_fk) or {}).get(_fv, 0.0) or 0.0)
+                    if _wfb > 0:
+                        fb_b += min(_wfb, 3.0) * _fbc2.GAIN.get(_fk, 0.0)
+                    elif _wfb < 0:
+                        fb_b -= min(-_wfb, 3.0) * _fbc2.PENALTY.get(_fk, 0.0)
+                _mw = _fmap.get("mood") or {}
+                for _mc in (_cms or []):
+                    _wfb = float(_mw.get(str(_mc).lower(), 0.0) or 0.0)
+                    if _wfb > 0:
+                        fb_b += min(_wfb, 3.0) * _fbc2.GAIN.get("mood", 0.0)
+                    elif _wfb < 0:
+                        fb_b -= min(-_wfb, 3.0) * _fbc2.PENALTY.get("mood", 0.0)
+                _tw_map = _fmap.get("tag") or {}
+                if _tw_map and _fc_tagmap.get(tid):
+                    for _tg in (_fc_tagmap.get(tid) or []):
+                        _tk = str(_tg.get("key") or "").lower()
+                        _wfb = float(_tw_map.get(_tk, 0.0) or 0.0)
+                        if _wfb > 0:
+                            fb_b += min(_wfb, 3.0) * _fbc2.GAIN.get("tag", 0.0)
+                        elif _wfb < 0:
+                            fb_b -= min(-_wfb, 3.0) * _fbc2.PENALTY.get("tag", 0.0)
+            except Exception:
+                fb_b = 0.0
         _taste_raw = (w['audio'] * audio + w['genre'] * genre_s +
                       w['artist'] * artist_s + w['behavior'] * behavior +
                       w.get('collab', 0.0) * collab + w['novelty'] * novelty +
@@ -2658,7 +2721,7 @@ def score_candidates(db, user_id: str, candidate_ids: list[str],
                       _jit_v +
                       _key_w * key_c + _cluster_w * cluster_c + _lyr_w * lyr_c +
                       _tw * timbre_c + _knn_w * knn_c +
-                      _era_w * decade_s + depth_c + _mpw * mood_prof_c)
+                      _era_w * decade_s + depth_c + _mpw * mood_prof_c) + fb_b
         total_raw = _taste_scale * _taste_raw + _aw * anchor_sim
         # Кламп 0..1 — ТОЛЬКО для показа. Раньше он же был и рангом: сумма
         # потолков (~2.6) упирает в 1.0 почти всю пачку, и порядок решался
@@ -2704,6 +2767,7 @@ def score_candidates(db, user_id: str, candidate_ids: list[str],
             'cluster': _taste_scale * _cluster_w * cluster_c,
             'anchor': max(0.0, anchor_b) * _taste_scale,
             'anchor_sim': _aw * anchor_sim,
+            'feedback': fb_b,
             'mood': _taste_scale * (max(0.0, mood_b) + _mpw * mood_prof_c
                      + (_mood_fit_w * _mfit if _mfit > 0 else 0.0)
                      + max(0.0, ctx) + max(0.0, srv_bonus)
@@ -2738,6 +2802,7 @@ def score_candidates(db, user_id: str, candidate_ids: list[str],
                              'cluster': round(cluster_c, 3),
                              'lyrics': round(lyr_c, 3),
                              'neg': round(neg_pen, 3),
+                             'neg_clap': round(neg_clap_pen, 3),
                              'srv': round(srv_bonus, 3),
                              'time': round(time_b, 3),
                              'arm': round(arm_b, 3),
@@ -2748,6 +2813,7 @@ def score_candidates(db, user_id: str, candidate_ids: list[str],
                              'skip': round(skip_p, 3),
                              'anchor': round(anchor_b - skip_g_pen, 3),
                              'anchor_sim': round(anchor_sim, 3),
+                             'feedback': round(fb_b, 3),
                              'mood_arm': round(mood_b, 3),
                              'mood_pen': round(mood_pen, 3),
                              'mood_fit': round(_mfit, 3),
@@ -3302,7 +3368,8 @@ def select_diverse(ranked: list[dict], n: int, *, artist_cap: int = 2,
                    vec_map: dict[str, dict[str, float]] | None = None,
                    spread_min: float = 0.0,
                    mmr_lambda: float = 0.0,
-                   used_artists: Counter | None = None) -> list[dict]:
+                   used_artists: Counter | None = None,
+                   clap_map: dict | None = None) -> list[dict]:
     """Отбор пачки с разнообразием вместо «просто топ по скору».
 
     Скоринг умеет штрафовать повтор артиста/жанра, но штраф — это мягко:
@@ -3348,6 +3415,7 @@ def select_diverse(ranked: list[dict], n: int, *, artist_cap: int = 2,
     if mood_cap is not None and mood_cap <= 0:
         mood_cap = None
     vec_map = vec_map or {}
+    clap_map = clap_map or {}
     idx_of = {id(r): i for i, r in enumerate(ranked)}
 
     def _score(r: dict) -> float:
@@ -3433,10 +3501,18 @@ def select_diverse(ranked: list[dict], n: int, *, artist_cap: int = 2,
         # и guard от тупиков — те же, что в обычном проходе; меняется только
         # критерий выбора (мягкий торг вместо первого годного по скору).
         # Муд-член — только без пилюли (mood_cap), как у капов.
+        def _dot(a, b) -> float:
+            try:
+                return float(sum(float(x) * float(y) for x, y in zip(a, b)))
+            except Exception:
+                return 0.0
+
         def _mmr_sim(r: dict) -> float:
             a = str(r.get('artist_name') or '')
             g = str(r.get('genre') or '').strip().lower()
             m = str(r.get('mood_code') or '')
+            tid = str(r.get('track_id') or '')
+            rv = clap_map.get(tid)
             s = 0.0
             for c in chosen:
                 v = 0.0
@@ -3446,6 +3522,12 @@ def select_diverse(ranked: list[dict], n: int, *, artist_cap: int = 2,
                     v += 0.3
                 if mood_cap and m and m == str(c.get('mood_code') or ''):
                     v += 0.2
+                # 0.5.18: звуковое разнообразие по CLAP — два разных артиста
+                # с одинаковым звуком больше не считаются «разными».
+                if rv is not None:
+                    cv = clap_map.get(str(c.get('track_id') or ''))
+                    if cv is not None:
+                        v += 0.7 * max(0.0, _dot(rv, cv))
                 if v > s:
                     s = v
             return s
@@ -5306,6 +5388,22 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                    .order_by(TrackDislike.created_at.desc()).limit(500).all()]
     except Exception:
         neg_ids = list(dis)[:500]
+    # 0.5.18: жёсткие негативы из свежих early_skip/disliked показов (не
+    # только явные дизлайки). Берём последние 120 уникальных треков.
+    try:
+        from app.db.models import RecommendationFeedback as _RF0
+        _fb_neg = [str(r[0]) for r in
+                   db.query(_RF0.track_id).filter(
+                       _RF0.user_id == str(user_id),
+                       _RF0.outcome.in_(("early_skip", "disliked")))
+                   .order_by(_RF0.served_at.desc()).limit(160).all()]
+        _seen_neg = set(neg_ids)
+        for _tid_n in _fb_neg:
+            if _tid_n and _tid_n not in _seen_neg:
+                _seen_neg.add(_tid_n)
+                neg_ids.append(_tid_n)
+    except Exception:
+        pass
     # Recency: последнее прослушивание кандидатов (затухание новизны).
     last_played: dict[str, Any] = {}
     try:
@@ -5530,7 +5628,8 @@ def wave_continue(db, user_id: str, queue: list[str] | None = None,
                                                    'wave_cross_batch_cap', 1)
                                        else None),
                          mmr_lambda=_tun_float(_sel_tun, 'playlists',
-                                               'mmr_lambda', 0.1))
+                                               'mmr_lambda', 0.1),
+                         clap_map=clap_map or None)
     _wtm.mark("select")
     # Провенанс для обучения: машинный код причины + признак добора из
     # отсеянного (попадёт в score_breakdown). По этим полям rec_feedback

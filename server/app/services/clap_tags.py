@@ -473,6 +473,10 @@ def backfill(db, *, limit: int = 0, batch: int = 1000, force: bool = False,
                 break
         try:
             invalidate()
+            if created:
+                _TAGS_EXIST["at"] = time.monotonic()
+                _TAGS_EXIST["val"] = True
+                _refresh_index_bg()
         except Exception:
             pass
     except Exception as e:  # noqa: BLE001
@@ -547,12 +551,14 @@ def tags_for(db, track_ids: list[str], limit: int = 6) -> dict[str, list[dict]]:
     try:
         from app.db.models import TrackTag
 
-        ids = list(dict.fromkeys(str(t) for t in track_ids if t))[:500]
-        rows = db.query(TrackTag.track_id, TrackTag.tags).filter(
-            TrackTag.model == MODEL, TrackTag.track_id.in_(ids)).all()
+        ids = list(dict.fromkeys(str(t) for t in track_ids if t))
         out: dict[str, list[dict]] = {}
-        for tid, tags in rows:
-            out[str(tid)] = _as_dicts(tags)[:max(1, int(limit))]
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            rows = db.query(TrackTag.track_id, TrackTag.tags).filter(
+                TrackTag.model == MODEL, TrackTag.track_id.in_(chunk)).all()
+            for tid, tags in rows:
+                out[str(tid)] = _as_dicts(tags)[:max(1, int(limit))]
         return out
     except Exception:
         return {}
@@ -696,6 +702,8 @@ def invalidate() -> None:
     with _TI_LOCK:
         _TI["at"] = 0.0
     _flags_cache["val"] = None
+    _TAGS_EXIST["at"] = 0.0
+    _TAGS_EXIST["val"] = None
 
 
 def status(db=None) -> dict:
@@ -789,6 +797,32 @@ ACTIVITY_PROMPTS: dict[str, str] = {
 # ---------------------------------------------------------------------------
 # Единый anchor-движок: соседи якоря по CLAP kNN / тегам / тексту
 # ---------------------------------------------------------------------------
+
+_TAGS_EXIST: dict = {"at": 0.0, "val": None}
+
+
+def has_tags(db=None) -> bool:
+    """Есть ли в БД вообще размеченные треки (кэш 60с; без тяжёлого count)."""
+    now = time.monotonic()
+    if _TAGS_EXIST["val"] is not None and now - _TAGS_EXIST["at"] < 60.0:
+        return bool(_TAGS_EXIST["val"])
+    val = False
+    try:
+        from app.db.models import TrackTag
+        if db is not None:
+            val = db.query(TrackTag.track_id).filter(
+                TrackTag.model == MODEL).first() is not None
+        else:
+            from app.db.database import session_scope
+            with session_scope() as s_:
+                val = s_.query(TrackTag.track_id).filter(
+                    TrackTag.model == MODEL).first() is not None
+    except Exception:
+        val = False
+    _TAGS_EXIST["at"] = now
+    _TAGS_EXIST["val"] = bool(val)
+    return bool(val)
+
 
 _ACTIVITY_TAGS: dict[str, list[str]] = {
     "work": ["mood:calm", "energy:soft", "vocal:instrumental"],
@@ -896,16 +930,9 @@ def anchor_neighbors(db, seed_ids: list[str] | None = None, *,
                 src = f"clap:{model or 'knn'}"
         except Exception:
             pairs = []
-    # 2) текст → аудио-эмбеддинги (настроение/занятие/эпоха)
-    if not pairs and kind and ref:
-        try:
-            text = semantic_prompt(kind, str(ref))
-            pairs, model = _rc.text_knn(db, text, k=kk, exclude=ex, wait=wait)
-            if pairs:
-                src = f"text:{model or 'knn'}"
-        except Exception:
-            pairs = []
-    # 3) теги: из запроса kind/ref или из тегов самих сидов
+    # 2) теги — быстрый путь без загрузки CLAP-текстовой модели в запросе.
+    # Для mood/activity/decade это главный источник (индекс 110 тегов уже в
+    # RAM после прогрева/бэкфилла); для сидов без kind — теги самих сидов.
     if not pairs:
         try:
             tags: dict[str, float] = {}
@@ -925,6 +952,24 @@ def anchor_neighbors(db, seed_ids: list[str] | None = None, *,
                     src = "tags"
         except Exception:
             pairs = []
+    # 3) текст → аудио-эмбеддинги CLAP: только если тегов в базе нет или
+    # индекс тегов реально не смог ответить (не «ещё грузится» — иначе первый
+    # запрос после рестарта блокировался бы на загрузке текстовой ONNX-модели).
+    if not pairs and kind and ref:
+        _tags_waiting = False
+        try:
+            with _TI_LOCK:
+                _tags_waiting = bool(_TI.get("loading")) and _TI.get("matrix") is None
+        except Exception:
+            _tags_waiting = False
+        if not (_tags_waiting or has_tags(db)):
+            try:
+                text = semantic_prompt(kind, str(ref))
+                pairs, model = _rc.text_knn(db, text, k=kk, exclude=ex, wait=wait)
+                if pairs:
+                    src = f"text:{model or 'knn'}"
+            except Exception:
+                pairs = []
     if not pairs:
         return [], ""
     out: list[tuple[str, float]] = []

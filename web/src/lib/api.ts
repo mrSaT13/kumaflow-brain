@@ -1009,6 +1009,18 @@ export const api = {
     const qs = q.toString();
     return http<WaveFeedback>(`/api/wave/feedback${qs ? `?${qs}` : ""}`);
   },
+  /** 0.5.18: явные ручки вкуса — «больше такого / меньше такого / не в этом вайбе». */
+  waveTasteFeedback: (user_id: string) =>
+    http<{ ok: boolean; user_id: string; feedback: Record<string, Record<string, number>> }>(
+      `/api/wave/taste-feedback?user_id=${encodeURIComponent(user_id)}`,
+    ),
+  sendTasteFeedback: (body: {
+    user_id: string; kind: "artist" | "genre" | "mood" | "tag"; value: string;
+    action: "more" | "less" | "clear";
+  }) =>
+    http<{ ok: boolean; user_id: string; kind: string; value: string; weight: number; feedback: Record<string, Record<string, number>> }>(
+      `/api/wave/taste-feedback`, { method: "POST", body: JSON.stringify(body) },
+    ),
   waveResume: (user_id: string, device_id?: string | null) => {
     const q = new URLSearchParams({ user_id });
     if (device_id) q.set("device", device_id);

@@ -992,6 +992,42 @@ def wave_feedback(user_id: str | None = None, request: Request = None, days: int
     return {'ok': True, **_rfb.summary(db, user_id=target, days=days, source=source)}
 
 
+@router.get('/taste-feedback')
+def wave_taste_feedback_get(user_id: str, request: Request,
+                            db: Session = Depends(get_db)):
+    """0.5.18: явные ручки вкуса пользователя (artist/genre/mood/tag)."""
+    from app.services import feedback_controls as _fc
+
+    check_body_user(getattr(request.state, "brain_token", None), user_id)
+    u = _require_user(db, user_id)
+    return {'ok': True, 'user_id': str(u.id),
+            'feedback': _fc.get_map(db, str(u.id))}
+
+
+@router.post('/taste-feedback')
+def wave_taste_feedback_post(payload: dict, request: Request,
+                             db: Session = Depends(get_db)):
+    """Записать сигнал: {user_id, kind, value, action: more|less|clear}.
+
+    «Больше такого» = +1, «меньше такого / не в этом вайбе» = -1 (кламп ±3);
+    clear снимает сигнал. Применяется в score_candidates мягким бустом/штрафом.
+    """
+    from app.services import feedback_controls as _fc
+
+    body = payload or {}
+    user_id = str(body.get('user_id') or '')
+    if not user_id:
+        raise HTTPException(400, 'user_id required')
+    check_body_user(getattr(request.state, "brain_token", None), user_id)
+    u = _require_user(db, user_id)
+    try:
+        res = _fc.set_signal(db, str(u.id), str(body.get('kind') or ''),
+                             body.get('value'), str(body.get('action') or ''))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {'ok': True, 'user_id': str(u.id), **res}
+
+
 @router.get('/live')
 def wave_live(user_id: str, request: Request, device: str | None = None,
               db: Session = Depends(get_db)):
