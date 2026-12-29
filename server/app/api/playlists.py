@@ -420,6 +420,45 @@ def generate_daily(payload: GenerateIn | None = None, request: Request = None, d
     }
 
 
+@router.post("/daily-mixes")
+def generate_daily_mixes(payload: dict, request: Request,
+                         db: Session = Depends(get_db)):
+    """0.5.19: несколько Daily Mix по CLAP-кластерам звука.
+
+    Body: {user_id, n=30, mixes=4}. Кластеризует CLAP-эмбеддинги любимых/
+    недавних треков пользователя (или выборку библиотеки на холодном старте)
+    и создаёт k плейлистов «Daily Mix N · <настроение/жанр>» с ближайшими по
+    звуку треками. Прошлые daily-mix этого пользователя заменяются.
+    """
+    _check_body_user(getattr(getattr(request, "state", None), "brain_token", None),
+                     (payload or {}).get("user_id"))
+    body = payload or {}
+    user_id = str(body.get("user_id") or "").strip()
+    if not user_id:
+        raise HTTPException(400, "user_id required")
+    u = _resolve_user(db, user_id)
+    if u is None:
+        raise HTTPException(404, "user not found")
+    try:
+        n = max(10, min(int(body.get("n") or 30), 50))
+        mixes = max(2, min(int(body.get("mixes") or 4), 6))
+    except (TypeError, ValueError):
+        n, mixes = 30, 4
+    from app.services.daily_mixes import build_daily_mixes
+
+    try:
+        res = build_daily_mixes(db, str(u.id), n=n, mixes=mixes)
+    except Exception as e:  # noqa: BLE001
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        raise HTTPException(500, f"daily-mixes failed: {str(e)[:300]}")
+    if not res.get("ok"):
+        raise HTTPException(503, str(res.get("error") or "daily-mixes unavailable"))
+    return res
+
+
 @router.post("/my-wave")
 def my_wave(payload: dict, request: Request, db: Session = Depends(get_db)):
     """«Моя волна» как у Яндекс Музыки: бесконечный персональный поток вкуса.

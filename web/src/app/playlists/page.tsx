@@ -72,6 +72,7 @@ export default function PlaylistsPage() {
     return () => clearInterval(t);
   }, [busyAny]);
   const [coldN, setColdN] = useState(30);
+  const [dmMixes, setDmMixes] = useState(4);
   const [aiQuery, setAiQuery] = useState("");
   const [plQuery, setPlQuery] = usePersisted<string>("kf:pl:q", "");
   const [plFilter, setPlFilter] = usePersisted<"all" | "auto" | "manual" | "hidden">("kf:pl:filter", "all");
@@ -89,6 +90,20 @@ export default function PlaylistsPage() {
     if (q && !p.name.toLowerCase().includes(q)) return false;
     return true;
   });
+
+  async function dailyMixes() {
+    if (!coldUser) { toast("Выбери пользователя для Daily Mix", "info"); return; }
+    setBusy("dailymixes");
+    try {
+      const r = await api.generateDailyMixes(coldUser, coldN || 30, dmMixes || 4);
+      mutate();
+      toast(`Daily Mix готовы: ${r.mixes} миксов · ${r.playlists.map((p) => p.name).join(", ")}`, "ok");
+    } catch (e: unknown) {
+      toast(fmtErr(e), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
 
   async function generate() {
     setBusy("generate");
@@ -244,6 +259,7 @@ export default function PlaylistsPage() {
               ai: "AI подбирает треки",
               wave: "Собираю вашу волну",
               weekly: "Ищу открытия недели",
+              dailymixes: "Собираю Daily Mix по CLAP-кластерам",
               clusters: "Пересобираю кластеры",
               export: "Выгружаю в Navidrome",
             }[busy] ?? "Работаю"}
@@ -325,6 +341,42 @@ export default function PlaylistsPage() {
               {busy === "clusters" ? "Запускаю…" : "Пересобрать кластеры"}
             </Button>
             )}
+          </div>
+        </Card>
+      </Section>
+
+      <Section title="Daily Mix по CLAP-кластерам">
+        <Card>
+          <div className="text-sm text-muted mb-3">
+            Несколько персональных миксов по звучанию: CLAP-эмбеддинги любимых и недавних треков кластеризуются,
+            каждый микс — ближайшие треки к своему кластеру (с именами из тегов). Старые Daily Mix пользователя заменяются.
+          </div>
+          <div className="flex flex-col md:flex-row gap-2 md:items-end">
+            <label className="block md:flex-1">
+              <div className="text-xs text-muted mb-1">Пользователь</div>
+              <select className="kuma-input" value={coldUser} onChange={(e) => setColdUser(e.target.value)}>
+                <option value="">Выбери пользователя…</option>
+                {(usersData?.users ?? []).map((u) => (
+                  <option key={u.id} value={u.id}>{u.username}</option>
+                ))}
+              </select>
+            </label>
+            <label className="block w-32">
+              <div className="text-xs text-muted mb-1">Миксов</div>
+              <select className="kuma-input" value={String(dmMixes)} onChange={(e) => setDmMixes(Number(e.target.value))}>
+                {[2, 3, 4, 5, 6].map((m) => (
+                  <option key={m} value={m}>{m}</option>
+                ))}
+              </select>
+            </label>
+            <Button onClick={dailyMixes} disabled={busyAny || !coldUser}>
+              {busy === "dailymixes"
+                ? <><RefreshCw className="w-4 h-4 animate-spin" /> Собираю…</>
+                : <><Sparkles className="w-4 h-4" /> Собрать Daily Mix</>}
+            </Button>
+          </div>
+          <div className="text-xs text-muted mt-2">
+            Нужны CLAP-эмбеддинги (recall уже включён). Для холодного старта без лайков кластеризуется выборка библиотеки.
           </div>
         </Card>
       </Section>

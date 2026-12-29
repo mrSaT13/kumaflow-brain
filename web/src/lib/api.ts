@@ -789,6 +789,11 @@ export const api = {
       `/api/playlists/generate-daily`,
       { method: "POST", body: JSON.stringify(user_id ? { n, user_id } : { n }) },
     ),
+  generateDailyMixes: (user_id: string, n = 30, mixes = 4) =>
+    http<{ ok: boolean; mode: string; mixes: number; seeds_used: number; playlists: { id: string; name: string; comment: string; tracks: number }[] }>(
+      `/api/playlists/daily-mixes`,
+      { method: "POST", body: JSON.stringify({ user_id, n, mixes }), timeoutMs: 120000 },
+    ),
   weeklyDiscovery: (user_id: string, n = 30) =>
     http<{ playlist_id: string; tracks: number; mode: string; explanations: { track_id: string; score: number; because_of_title?: string | null; genre_match?: boolean; mood?: string | null; text: string }[]; steps: { step: number; name: string; items: number }[]; pushed?: boolean; push?: PushResult }>(
       `/api/playlists/weekly-discovery`,
