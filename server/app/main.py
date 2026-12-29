@@ -97,6 +97,16 @@ async def lifespan(app: FastAPI):
     except Exception:
         pass
     pool_sync_task = asyncio.create_task(_pool_settings_sync_loop())
+    # 0.5.20: фоновый «изолят»-обновлятор тяжёлых read-only отчётов
+    # (overview/health/source-report/duplicates/покрытие Сонара). API читает
+    # готовые снимки и не считает тяжёлые COUNT'ы в HTTP-запросе.
+    snapshot_task = None
+    try:
+        from app.services import library_snapshot as _ls_bg
+
+        snapshot_task = asyncio.create_task(_ls_bg.snapshot_loop())
+    except Exception:
+        snapshot_task = None
     # зависшие задачи прошлого запуска (queued/running) — в failure, иначе
     # новые запуски той же фазы вечно упираются в 409 «уже выполняется»,
     # а анализ продолжает пропускать уже проанализированное (resume по факту).
@@ -164,6 +174,10 @@ async def lifespan(app: FastAPI):
         pool_sync_task.cancel()
         with suppress(asyncio.CancelledError):
             await pool_sync_task
+        if snapshot_task is not None:
+            snapshot_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await snapshot_task
         shutdown_redis()
 
 

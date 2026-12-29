@@ -104,10 +104,26 @@ def test_overview_cached_and_invalidated():
                           title="T2", artist_name="A", duration_sec=100))
         session.commit()
         again = lib_api.overview(session)
-        assert again["tracks"] == 1  # из TTL-кэша
+        assert again["tracks"] == 1  # из TTL-кэша / снимка
         lib_api.invalidate_read_caches("overview")
+        from app.services import library_snapshot as _ls
+        _ls.invalidate_snapshots(session, "overview")
         fresh = lib_api.overview(session)
         assert fresh["tracks"] == 2
+        assert "snapshot_at" in fresh and "snapshot_age_sec" in fresh
+        # Второй вызов после снимка не пересчитывает (возраст обновляется, данные те же).
+        session.add(Track(id="tr-cache-0000000000000000000000003", server_id=sid, external_id="cache-3",
+                          title="T3", artist_name="A", duration_sec=100))
+        session.commit()
+        cached_snap = lib_api.overview(session)
+        assert cached_snap["tracks"] == 2
+        # Фоновый обновлятор: refresh_due(force=True) пересчитывает снимки.
+        from app.services import library_snapshot as _ls2
+        up = _ls2.refresh_due(force=True)
+        assert "overview" in up
+        lib_api.invalidate_read_caches("overview")
+        fresh2 = lib_api.overview(session)
+        assert fresh2["tracks"] == 3
         # При ошибке расчёта отдаём прошлый удачный результат, а не 500.
         lib_api._cached_read("unit:key", 0.0, lambda: {"v": 1})
         assert lib_api._cached_read("unit:key", 0.0, lambda: (_ for _ in ()).throw(RuntimeError("db"))) == {"v": 1}

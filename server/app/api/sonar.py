@@ -85,8 +85,10 @@ def _ensure_enabled(db) -> None:
 @router.get("/")
 def sonar_status(db: Session = Depends(get_db)):
     from app.services import automation as _auto
-    from app.services import sonar as _sonar
-    cov = _sonar.coverage(db)
+    from app.services import library_snapshot as _ls
+    # 0.5.20: покрытие — из фонового снимка (count по 3.6M+ хэшей раньше
+    # занимал ~9 с на каждый GET /api/sonar).
+    cov = _ls.snapshot_get(db, "sonar", lambda: _ls.compute_sonar_coverage(db))
     return {"ok": True, "enabled": bool(_auto.sonar_enabled(db)),
             "coverage": cov}
 
