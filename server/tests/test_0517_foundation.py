@@ -487,6 +487,75 @@ def test_weights_smooth_ramp_endpoints_and_onboarding():
 
 
 # ---------------------------------------------------------------------------
+# 3b. Replay-бенчмарк из веба: last / baseline / Δ
+# ---------------------------------------------------------------------------
+
+def test_replay_job_saves_last_baseline_and_delta(monkeypatch):
+    from app.api import settings as _api_settings
+    from app.services import replay_job as _rj
+    from app.services import wave_replay as _wr
+
+    db = _real_db()
+    try:
+        _CREATED["app_keys"].extend([_rj.KEY_LAST, _rj.KEY_BASE, _rj.KEY_RUN])
+        calls = []
+
+        def fake_run(db_, *, user_id=None, max_events=120000, top_k=50):
+            calls.append((user_id, max_events, top_k))
+            shift = 0.1 if len(calls) == 1 else 0.2
+            return {
+                "version": "test", "generated_at": "2026-12-29T10:00:00Z",
+                "sessions_evaluated": 10, "users_evaluated": 2,
+                "best_channel": "hybrid",
+                "channels": {
+                    "popularity": {"recall@10": 0.1, "recall@20": 0.2,
+                                   "ndcg@10": 0.1},
+                    "hybrid": {"recall@10": shift, "recall@20": 0.4,
+                               "ndcg@10": shift},
+                },
+                "params": {"max_events": max_events, "top_k": top_k},
+            }
+
+        monkeypatch.setattr(_wr, "run_replay", fake_run)
+        r1 = _rj.run_sync(db, max_events=500, top_k=20, save_baseline=True)
+        assert calls[-1] == (None, 500, 20)
+        assert "delta_vs_baseline" not in r1
+        st = _rj.status(db)
+        assert st["has_baseline"] is True
+        assert st["last"]["channels"]["hybrid"]["recall@10"] == 0.1
+        assert st["baseline"]["channels"]["hybrid"]["recall@10"] == 0.1
+
+        r2 = _rj.run_sync(db, max_events=500, top_k=20)
+        assert abs(r2["delta_vs_baseline"]["hybrid"]["recall@10"] - 0.1) < 1e-9
+        st2 = _api_settings.heavy_replay_status(db)
+        assert st2["ok"] is True and st2["running"] is False
+        assert abs(st2["delta"]["hybrid"]["recall@10"] - 0.1) < 1e-9
+
+        # API: синхронный запуск + baseline из последнего + сброс baseline.
+        out = _api_settings.heavy_replay_run(
+            {"sync": True, "max_events": 50, "top_k": 5,
+             "save_baseline": True}, db)
+        assert out["ok"] is True and out["result"]["channels"]["hybrid"]["recall@10"] == 0.2
+        # max_events клампится снизу до 100, top_k — до 5
+        assert calls[-1] == (None, 100, 5)
+        _CREATED["app_keys"].append(_rj.KEY_BASE)
+        b = _api_settings.heavy_replay_baseline({"clear": True}, db)
+        assert b["ok"] is True and b["status"]["has_baseline"] is False
+        # baseline из последнего прогона
+        b2 = _api_settings.heavy_replay_baseline({}, db)
+        assert b2["ok"] is True and b2["status"]["has_baseline"] is True
+        # нет последнего прогона -> 400
+        _rj._save(db, _rj.KEY_LAST, None)
+        try:
+            _api_settings.heavy_replay_baseline({}, db)
+            raise AssertionError("expected 400 without last")
+        except Exception as e:  # HTTPException
+            assert getattr(e, "status_code", None) == 400
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
 # 4. Перелив: чистка осиротевших локальных artists/albums
 # ---------------------------------------------------------------------------
 

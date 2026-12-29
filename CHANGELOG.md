@@ -2,6 +2,30 @@
 
 Живой список изменений по версиям. Полный текст — в коммитах `main`.
 
+## 0.5.17.1
+
+- **Replay-бенчмарк волны теперь можно запускать из веба.**
+  В «Настройки → Эксперименты → Тяжёлые функции» появилась карточка
+  «Replay-бенчмарк волны»: `max_events`, `top_k`, необязательный `user_id`,
+  кнопка «Прогнать replay» (фоном, статус обновляется сам), таблица
+  `Recall@10 / Recall@20 / nDCG@10` по каналам
+  `popularity / cooccur_user / cooccur_global / hybrid` и колонка
+  `Δ nDCG@10` относительно baseline. Baseline сохраняется из последнего
+  прогона (чекбоксом при запуске или кнопкой «Сделать baseline из
+  последнего») и сбрасывается отдельно.
+- API (admin): `GET /api/settings/heavy/replay` — статус, последний прогон,
+  baseline и Δ; `POST /api/settings/heavy/replay` — запуск
+  (`{max_events, top_k, user_id?, save_baseline?, sync?}`), фоном или
+  синхронно для тестов; `POST /api/settings/heavy/replay/baseline` —
+  сохранить последний прогон как baseline или `{clear:true}`.
+- Результаты хранятся в `AppSetting` (`wave_replay_last`,
+  `wave_replay_baseline`, `wave_replay_run`), а не в памяти воркера —
+  последний прогон и baseline видны с любого uvicorn-воркера. Прогон
+  read-only по `PlayEvent`, тяжёлый — запускать на свободной базе.
+- Версия `0.5.17.1` — небольшой аддитивный релиз перед 0.5.18: сам
+  бенчмарк считается тем же `services/wave_replay.py`, меняется только
+  способ запуска и хранение результатов.
+
 ## 0.5.17
 
 Слух и якорь: zero-shot CLAP-теги без нового аудио-анализа, единый

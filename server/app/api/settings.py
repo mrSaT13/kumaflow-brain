@@ -1323,6 +1323,63 @@ def heavy_tags_backfill(payload: dict | None = None, db: Session = Depends(get_d
             "status": _ct.status(db)}
 
 
+@router.get("/heavy/replay")
+def heavy_replay_status(db: Session = Depends(get_db)):
+    """0.5.17.1: последний replay-бенчмарк волны, baseline и Δ по каналам."""
+    from app.services import replay_job as _rj
+    return _rj.status(db)
+
+
+@router.post("/heavy/replay")
+def heavy_replay_run(payload: dict | None = None, db: Session = Depends(get_db)):
+    """Запустить оффлайн replay-бенчмарк (read-only по PlayEvent).
+
+    По умолчанию в фоне (веб опрашивает GET /heavy/replay). `sync:true` —
+    дождаться результата (тесты/небольшая база). `save_baseline:true` —
+    записать этот прогон как baseline для следующих сравнений.
+    """
+    from app.services import replay_job as _rj
+
+    body = payload or {}
+    try:
+        max_events = int(body.get("max_events") or 120000)
+    except (TypeError, ValueError):
+        max_events = 120000
+    max_events = max(100, min(max_events, 500000))
+    try:
+        top_k = int(body.get("top_k") or 50)
+    except (TypeError, ValueError):
+        top_k = 50
+    top_k = max(5, min(top_k, 200))
+    user_id = str(body.get("user_id") or "").strip() or None
+    save_baseline = bool(body.get("save_baseline"))
+    if bool(body.get("sync")):
+        res = _rj.run_sync(db, user_id=user_id, max_events=max_events,
+                           top_k=top_k, save_baseline=save_baseline)
+        return {"ok": True, "started": False, "result": res,
+                "status": _rj.status(db)}
+    started = _rj.start_background(db, user_id=user_id, max_events=max_events,
+                                   top_k=top_k, save_baseline=save_baseline)
+    return {"ok": True, "started": started,
+            "already_running": not started, "status": _rj.status(db)}
+
+
+@router.post("/heavy/replay/baseline")
+def heavy_replay_baseline(payload: dict | None = None,
+                          db: Session = Depends(get_db)):
+    """Сохранить последний прогон как baseline или сбросить (`clear:true`)."""
+    from app.services import replay_job as _rj
+
+    body = payload or {}
+    try:
+        st = _rj.set_baseline(db, clear=bool(body.get("clear")))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, f"replay baseline: {str(e)[:200]}")
+    return {"ok": True, "status": st}
+
+
 @router.get("/heavy/verify")
 def heavy_verify(db: Session = Depends(get_db)):
     """Лёгкая read-only проверка готовности — без загрузки матрицы и обучения.

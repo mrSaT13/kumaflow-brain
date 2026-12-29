@@ -266,6 +266,38 @@ export type HeavyVerify = {
   warnings: string[];
 };
 
+export type WaveReplayChannelMetrics = Record<string, number>;
+
+export type WaveReplayResult = {
+  version?: string;
+  generated_at?: string;
+  sessions_evaluated?: number;
+  users_evaluated?: number;
+  best_channel?: string | null;
+  channels?: Record<string, WaveReplayChannelMetrics>;
+  params?: Record<string, unknown>;
+  delta_vs_baseline?: Record<string, WaveReplayChannelMetrics>;
+};
+
+export type WaveReplayStatus = {
+  ok: boolean;
+  running: boolean;
+  started_at?: string | null;
+  finished_at?: string | null;
+  error?: string;
+  params?: Record<string, unknown>;
+  last?: WaveReplayResult | null;
+  has_baseline?: boolean;
+  baseline?: {
+    generated_at?: string;
+    channels?: Record<string, WaveReplayChannelMetrics>;
+    sessions_evaluated?: number;
+    users_evaluated?: number;
+    params?: Record<string, unknown>;
+  } | null;
+  delta?: Record<string, WaveReplayChannelMetrics> | null;
+};
+
 export type DatabasePoolIdleTransaction = {
   pid?: number;
   usename?: string | null;
@@ -1227,6 +1259,26 @@ export const api = {
   backfillClapTags: (body: { limit?: number; force?: boolean; sync?: boolean } = {}) =>
     http<{ ok: boolean; started: boolean; result?: Record<string, unknown>; status?: Record<string, unknown> }>(
       `/api/settings/heavy/tags/backfill`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+  heavyReplayStatus: () => http<WaveReplayStatus>(`/api/settings/heavy/replay`),
+  runReplay: (body: {
+    max_events?: number;
+    top_k?: number;
+    user_id?: string;
+    save_baseline?: boolean;
+    sync?: boolean;
+  } = {}) =>
+    http<{
+      ok: boolean;
+      started?: boolean;
+      already_running?: boolean;
+      result?: WaveReplayResult;
+      status?: WaveReplayStatus;
+    }>(`/api/settings/heavy/replay`, { method: "POST", body: JSON.stringify(body) }),
+  saveReplayBaseline: (body: { clear?: boolean } = {}) =>
+    http<{ ok: boolean; status: WaveReplayStatus }>(
+      `/api/settings/heavy/replay/baseline`,
       { method: "POST", body: JSON.stringify(body) },
     ),
   saveMediaServer: (body: Record<string, string>) =>

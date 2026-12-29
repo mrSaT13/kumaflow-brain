@@ -4,7 +4,7 @@ import useSWR from "swr";
 import { useEffect, useState } from "react";
 import { Badge, Button, Card, Input } from "@/components/ui";
 import { api } from "@/lib/api";
-import type { ClapSelftest, HeavyFeatureGroup, HeavyFeatures, HeavyTagsGroup, HeavyVerify } from "@/lib/api";
+import type { ClapSelftest, HeavyFeatureGroup, HeavyFeatures, HeavyTagsGroup, HeavyVerify, WaveReplayStatus } from "@/lib/api";
 import { fmtErr, useToast } from "@/components/toasts";
 
 function Toggle({
@@ -110,6 +110,20 @@ export default function HeavyFeaturesCard() {
   const [tagsLimit, setTagsLimit] = useState("0");
   const [tagsForce, setTagsForce] = useState(false);
   const [tagsBusy, setTagsBusy] = useState(false);
+  // 0.5.17.1: replay-бенчмарк из веба (baseline + Δ по каналам).
+  const [replayBusy, setReplayBusy] = useState(false);
+  const [replayMaxEvents, setReplayMaxEvents] = useState("120000");
+  const [replayTopK, setReplayTopK] = useState("50");
+  const [replayUserId, setReplayUserId] = useState("");
+  const [replaySaveBaseline, setReplaySaveBaseline] = useState(false);
+  const {
+    data: replay,
+    mutate: mutateReplay,
+  } = useSWR<WaveReplayStatus>(
+    "/api/settings/heavy/replay",
+    () => api.heavyReplayStatus(),
+    { refreshInterval: 5000, shouldRetryOnError: false },
+  );
 
   useEffect(() => {
     if (!data || editing) return;
@@ -170,6 +184,44 @@ export default function HeavyFeaturesCard() {
       toast(fmtErr(e), "err");
     } finally {
       setTagsBusy(false);
+    }
+  }
+
+  async function runReplay() {
+    setReplayBusy(true);
+    try {
+      const r = await api.runReplay({
+        max_events: Math.max(100, Number(replayMaxEvents) || 120000),
+        top_k: Math.max(5, Number(replayTopK) || 50),
+        user_id: replayUserId.trim() || undefined,
+        save_baseline: replaySaveBaseline,
+      });
+      toast(
+        r.started
+          ? "Replay-бенчмарк запущен в фоне"
+          : r.already_running
+            ? "Replay уже идёт — дождись результата"
+            : "Replay выполнен",
+        "ok",
+      );
+      mutateReplay();
+    } catch (e: unknown) {
+      toast(fmtErr(e), "err");
+    } finally {
+      setReplayBusy(false);
+    }
+  }
+
+  async function replayBaseline(clear: boolean) {
+    setReplayBusy(true);
+    try {
+      await api.saveReplayBaseline(clear ? { clear: true } : {});
+      toast(clear ? "Baseline сброшен" : "Текущий прогон сохранён как baseline", "ok");
+      mutateReplay();
+    } catch (e: unknown) {
+      toast(fmtErr(e), "err");
+    } finally {
+      setReplayBusy(false);
     }
   }
 
@@ -421,6 +473,165 @@ export default function HeavyFeaturesCard() {
             Только чтение готовых эмбеддингов → {tags.prompt_count ?? 0} промптов; аудио не декодируется.
           </span>
         </div>
+      </Card>
+
+      <Card>
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <div className="text-sm font-semibold">Replay-бенчмарк волны</div>
+              {replay?.running ? (
+                <Badge tone="info">идёт</Badge>
+              ) : replay?.last ? (
+                <Badge tone="ok">есть результат</Badge>
+              ) : (
+                <Badge>не запускался</Badge>
+              )}
+              {replay?.has_baseline ? <Badge tone="info">baseline есть</Badge> : null}
+            </div>
+            <div className="text-xs text-muted mt-1">
+              Оффлайн-проверка каналов выдачи по истории PlayEvent (leave-future-out):
+              popularity / cooccur_user / cooccur_global / hybrid. Только чтение;
+              сохрани первый прогон как baseline и сравнивай следующие перед включением изменений.
+            </div>
+          </div>
+        </div>
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mt-3">
+          <label className="block">
+            <div className="text-xs text-muted mb-1">Событий (max_events)</div>
+            <Input
+              type="number"
+              min={100}
+              max={500000}
+              value={replayMaxEvents}
+              onChange={(e) => setReplayMaxEvents(e.target.value)}
+              disabled={!!replay?.running || replayBusy}
+            />
+          </label>
+          <label className="block">
+            <div className="text-xs text-muted mb-1">top_k</div>
+            <Input
+              type="number"
+              min={5}
+              max={200}
+              value={replayTopK}
+              onChange={(e) => setReplayTopK(e.target.value)}
+              disabled={!!replay?.running || replayBusy}
+            />
+          </label>
+          <label className="block md:col-span-2">
+            <div className="text-xs text-muted mb-1">user_id (пусто = все слушатели)</div>
+            <Input
+              value={replayUserId}
+              onChange={(e) => setReplayUserId(e.target.value)}
+              placeholder="необязательно"
+              disabled={!!replay?.running || replayBusy}
+            />
+          </label>
+        </div>
+        <div className="flex flex-wrap items-center gap-3 mt-3">
+          <Button onClick={runReplay} disabled={!!replay?.running || replayBusy}>
+            {replay?.running ? "Считаю…" : "Прогнать replay"}
+          </Button>
+          <label className="flex items-center gap-1.5 text-xs text-muted cursor-pointer">
+            <input
+              type="checkbox"
+              checked={replaySaveBaseline}
+              onChange={(e) => setReplaySaveBaseline(e.target.checked)}
+              disabled={!!replay?.running || replayBusy}
+            />
+            сохранить этот прогон как baseline
+          </label>
+          {replay?.last ? (
+            <Button
+              variant="ghost"
+              onClick={() => replayBaseline(false)}
+              disabled={!!replay?.running || replayBusy}
+            >
+              Сделать baseline из последнего
+            </Button>
+          ) : null}
+          {replay?.has_baseline ? (
+            <Button
+              variant="ghost"
+              onClick={() => replayBaseline(true)}
+              disabled={!!replay?.running || replayBusy}
+            >
+              Сбросить baseline
+            </Button>
+          ) : null}
+        </div>
+        {replay?.error ? (
+          <div className="text-[11px] text-rose-500 mt-2 break-all">{replay.error}</div>
+        ) : null}
+        {replay?.last ? (
+          <div className="mt-3">
+            <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-muted">
+              <span>
+                сессий: <b>{replay.last.sessions_evaluated ?? 0}</b>
+              </span>
+              <span>
+                слушателей: <b>{replay.last.users_evaluated ?? 0}</b>
+              </span>
+              <span>
+                лучший канал: <b>{replay.last.best_channel ?? "—"}</b>
+              </span>
+              {replay.last.generated_at ? (
+                <span>прогон: {String(replay.last.generated_at).replace("T", " ").slice(0, 19)}</span>
+              ) : null}
+              {replay.baseline?.generated_at ? (
+                <span>
+                  baseline: {String(replay.baseline.generated_at).replace("T", " ").slice(0, 19)}
+                </span>
+              ) : null}
+            </div>
+            <div className="overflow-x-auto mt-2">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="text-left text-muted border-b border-border">
+                    <th className="py-1.5 pr-3 font-medium">канал</th>
+                    <th className="py-1.5 px-2 font-medium text-right">Recall@10</th>
+                    <th className="py-1.5 px-2 font-medium text-right">Recall@20</th>
+                    <th className="py-1.5 px-2 font-medium text-right">nDCG@10</th>
+                    <th className="py-1.5 pl-2 font-medium text-right">Δ nDCG@10</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {Object.entries(replay.last.channels ?? {})
+                    .sort((a, b) => Number((b[1] || {})["ndcg@10"] ?? 0) - Number((a[1] || {})["ndcg@10"] ?? 0))
+                    .map(([ch, m]) => {
+                      const d = replay.delta?.[ch]?.["ndcg@10"];
+                      return (
+                        <tr key={ch} className="border-b border-border/50 last:border-0">
+                          <td className="py-1.5 pr-3 font-medium">{ch}</td>
+                          <td className="py-1.5 px-2 text-right tabular-nums">
+                            {Number(m?.["recall@10"] ?? 0).toFixed(4)}
+                          </td>
+                          <td className="py-1.5 px-2 text-right tabular-nums">
+                            {Number(m?.["recall@20"] ?? 0).toFixed(4)}
+                          </td>
+                          <td className="py-1.5 px-2 text-right tabular-nums">
+                            {Number(m?.["ndcg@10"] ?? 0).toFixed(4)}
+                          </td>
+                          <td
+                            className={`py-1.5 pl-2 text-right tabular-nums ${
+                              d == null ? "text-muted" : d > 0 ? "text-emerald-600" : d < 0 ? "text-rose-500" : "text-muted"
+                            }`}
+                          >
+                            {d == null ? "—" : `${d > 0 ? "+" : ""}${Number(d).toFixed(4)}`}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ) : (
+          <div className="text-[11px] text-muted mt-3">
+            Нажми «Прогнать replay» — расчёт идёт в фоне, результат появится здесь.
+          </div>
+        )}
       </Card>
 
       <Card>
