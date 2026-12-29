@@ -86,9 +86,28 @@ def _ensure_enabled(db) -> None:
 def sonar_status(db: Session = Depends(get_db)):
     from app.services import automation as _auto
     from app.services import library_snapshot as _ls
+    # 0.5.20.1: _sonar забыли импортировать в этой функции — GET /api/sonar
+    # падал с NameError (500), UI не видел fingerprinted/needs_rebuild и
+    # запускал «Сонар» без force-пересборки.
+    from app.services import sonar as _sonar
     # 0.5.20: покрытие — из фонового снимка (count по 3.6M+ хэшей раньше
     # занимал ~9 с на каждый GET /api/sonar).
-    cov = _ls.snapshot_get(db, "sonar", lambda: _ls.compute_sonar_coverage(db))
+    # 0.5.20.1: если снимок/расчёт почему-то падает — не отдаём 500 (без него
+    # UI не видит fingerprinted>0 и запускает «Сонар» без force-пересборки).
+    coverage_error = False
+    try:
+        cov = _ls.snapshot_get(db, "sonar", lambda: _ls.compute_sonar_coverage(db))
+    except Exception:
+        coverage_error = True
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        try:
+            cov = _sonar.coverage(db)
+        except Exception:
+            cov = {"tracks_total": 0, "fingerprinted": 0,
+                   "hashes_total": 0, "coverage_pct": 0.0}
     fpv = ""
     try:
         from app.db.models import AppSetting as _AS
@@ -101,11 +120,13 @@ def sonar_status(db: Session = Depends(get_db)):
     return {
         "ok": True, "enabled": bool(_auto.sonar_enabled(db)),
         "coverage": cov,
+        "coverage_error": coverage_error,
         "fingerprint_version": _sonar.FINGERPRINT_VERSION,
         "stored_fingerprint_version": fpv or None,
         # 0.5.20: новая формула отпечатков несовместима со старой — после
         # обновления нужна пересборка «Начать поиск» с force (см. /api/sonar/enroll?force=true).
-        "needs_rebuild": bool(cov.get("fingerprinted")) and fpv != _sonar.FINGERPRINT_VERSION,
+        "needs_rebuild": (bool(cov.get("fingerprinted")) and fpv != _sonar.FINGERPRINT_VERSION)
+        or coverage_error,
     }
 
 

@@ -114,14 +114,24 @@ export default function ScansPage() {
       else if (kind === "smart") res = await api.startSmart();
       else if (kind === "sonar") {
         let fingerprinted = 0;
+        let mustRebuild = false;
+        let statusUnknown = false;
         try {
           const st = await api.sonarStatus();
           fingerprinted = st.coverage?.fingerprinted ?? 0;
-        } catch {}
-        if (fingerprinted > 0) {
+          mustRebuild = !!st.needs_rebuild || !!st.coverage_error;
+        } catch {
+          // 0.5.20.1: статус недоступен — не запускаем обычный enroll вслепую
+          // (он бы пропустил старые несовместимые отпечатки). Предлагаем
+          // пересборку с удалением старых.
+          statusUnknown = true;
+        }
+        if (statusUnknown || fingerprinted > 0 || mustRebuild) {
           const ok = await confirm({
             title: "Пересобрать отпечатки Сонара?",
-            message: `Будут удалены все старые отпечатки (${fingerprinted}) и библиотека просканируется заново. Пока идёт сканирование, распознавание треков работать не будет.`,
+            message: statusUnknown
+              ? "Не удалось проверить статус отпечатков. Будут удалены все старые отпечатки и библиотека просканируется заново. Пока идёт сканирование, распознавание треков работать не будет."
+              : `Будут удалены все старые отпечатки (${fingerprinted}) и библиотека просканируется заново. Пока идёт сканирование, распознавание треков работать не будет.`,
             confirmText: "Удалить и пересобрать",
             danger: true,
           });

@@ -766,7 +766,7 @@ export const api = {
   clapSelftest: () =>
     http<ClapSelftest>(`/api/analysis/clap-selftest`, { method: "POST", body: "{}" }),
   sonarStatus: () =>
-    http<{ ok: boolean; enabled: boolean; coverage: { tracks_total: number; fingerprinted: number; hashes_total: number; coverage_pct: number } }>(`/api/sonar/`),
+    http<{ ok: boolean; enabled: boolean; coverage: { tracks_total: number; fingerprinted: number; hashes_total: number; coverage_pct: number }; coverage_error?: boolean; needs_rebuild?: boolean }>(`/api/sonar/`),
   sonarEnroll: (limit = 0, force = false) =>
     http<{ queued: boolean; run_id: string; limit?: number; rebuild?: boolean; cleared?: boolean }>(`/api/sonar/enroll?limit=${limit}${force ? "&force=true" : ""}`, { method: "POST" }),
   sonarDuplicates: (min_shared = 25) =>

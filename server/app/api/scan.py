@@ -374,6 +374,32 @@ def _retry_run(run: ScanRun, db: Session) -> ScanRun:
         # Бэкфиллы считают прогресс от размера библиотеки — задаём знаменатель
         # сразу, чтобы после «Повторить» не висело «N / 0».
         total = db.query(models.Track).count()
+    if run.phase == "sonar":
+        # 0.5.20.1: «Продолжить»/«Повторить» старого sonar-рана после смены
+        # алгоритма отпечатков не должно молча пропустить старые несовместимые
+        # отпечатки (обычный enroll их не трогает). Если версия не совпадает —
+        # чистим старые отпечатки и ставим актуальную версию.
+        try:
+            from app.db.models import AppSetting as _AS, AudioFingerprint as _AF
+            from app.services import sonar as _sn
+
+            had_old = db.query(_AF.track_id).first() is not None
+            vrow = db.get(_AS, "sonar_fingerprint_version")
+            fpv = (str(vrow.value.get("v") or "")
+                   if (vrow is not None and isinstance(vrow.value, dict)) else "")
+            if had_old and fpv != _sn.FINGERPRINT_VERSION:
+                if _sn.reset_fingerprints(db):
+                    if vrow is None:
+                        db.add(_AS(key="sonar_fingerprint_version",
+                                   value={"v": _sn.FINGERPRINT_VERSION}))
+                    else:
+                        vrow.value = {"v": _sn.FINGERPRINT_VERSION}
+                    db.commit()
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
     return _start_run(run.phase, fn, db, total=total, job_timeout=timeout,
                       job_kwargs=kw)
 

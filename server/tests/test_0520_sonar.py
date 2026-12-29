@@ -35,6 +35,36 @@ def _melody(seed: int, seconds: float = 18.0) -> _np.ndarray:
     return y / max(1e-6, float(_np.abs(y).max())) * 0.8
 
 
+def test_sonar_status_endpoint_works_and_flags_rebuild(monkeypatch):
+    """GET /api/sonar не должен падать 500 (был NameError _sonar) и обязан
+    показывать needs_rebuild при старой версии отпечатков."""
+    from app.api import sonar as api_sonar
+    from app.db.models import AppSetting
+    from app.services import library_snapshot as _ls
+
+    db = SessionLocal()
+    try:
+        init_db()
+        monkeypatch.setattr(_ls, "snapshot_get", lambda *a, **k: {
+            "tracks_total": 10, "fingerprinted": 4,
+            "hashes_total": 100, "coverage_pct": 40.0,
+        })
+        row = db.get(AppSetting, "sonar_fingerprint_version")
+        if row is None:
+            db.add(AppSetting(key="sonar_fingerprint_version", value={"v": "old"}))
+        else:
+            row.value = {"v": "old"}
+        db.commit()
+        res = api_sonar.sonar_status(db=db)
+        assert res["ok"] is True
+        assert res["coverage"]["fingerprinted"] == 4
+        assert res["fingerprint_version"] == _sonar.FINGERPRINT_VERSION
+        assert res["needs_rebuild"] is True
+        assert res["coverage_error"] is False
+    finally:
+        db.close()
+
+
 def test_expand_query_hash_tolerates_freq_and_dt():
     h = _sonar._pack_hash(20, 35, 10)
     keys = set(_sonar._expand_query_hash(h))
